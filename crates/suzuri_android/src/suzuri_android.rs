@@ -13,14 +13,19 @@
 #[cfg(target_os = "android")]
 mod entry {
     use android_activity::AndroidApp;
+    use futures::channel::oneshot::Sender;
     use std::{
         backtrace::Backtrace,
+        collections::HashMap,
         fs::{File, OpenOptions},
         io::Write,
         net::{SocketAddr, TcpStream},
-        path::PathBuf,
-        sync::Mutex,
-        time::Duration,
+        path::{Path, PathBuf},
+        sync::{
+            Mutex, OnceLock,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::{Duration, SystemTime},
     };
 
     /// Set at build time to mirror the log over TCP, which is how a debug build
@@ -57,6 +62,7 @@ mod entry {
         install_soft_keyboard(&app);
         install_clipboard(&app);
         install_url_opener(&app);
+        install_path_prompt_bridge(&app);
         install_key_character_map(&app);
 
         // The editor keeps its state next to the log. `DIRS`-style lookups do
@@ -181,6 +187,277 @@ mod entry {
             open_url(self.vm, self.activity, url)?;
             Ok(())
         }
+    }
+
+    /// Connects GPUI's file prompts to the activity's document pickers.
+    ///
+    /// A picker is a separate activity, so its answer arrives after the request
+    /// returns and travels back through the `nativePathPromptResult` export.
+    fn install_path_prompt_bridge(app: &AndroidApp) {
+        let vm = app.vm_as_ptr() as usize;
+        let activity = app.activity_as_ptr() as usize;
+        if DOCUMENT_ADDRESSES.set((vm, activity)).is_err() {
+            log::warn!("suzuri: the document addresses are already installed");
+        }
+        gpui_android::set_path_prompt_bridge(ActivityPathPrompt { vm, activity });
+    }
+
+    /// The VM and activity the write-back calls need, which its thread has no
+    /// request to carry.
+    static DOCUMENT_ADDRESSES: OnceLock<(usize, usize)> = OnceLock::new();
+
+    struct ActivityPathPrompt {
+        vm: usize,
+        activity: usize,
+    }
+
+    impl gpui_android::PathPromptBridge for ActivityPathPrompt {
+        fn pick_files(&self, multiple: bool, result: Sender<anyhow::Result<Option<Vec<PathBuf>>>>) {
+            let request = register_prompt(PendingPrompt::Files(result));
+            if let Err(error) = pick_documents(self.vm, self.activity, request, multiple) {
+                deliver_prompt(
+                    request,
+                    Err(format!("cannot show the document picker: {error}")),
+                    Vec::new(),
+                );
+            }
+        }
+
+        fn pick_new_file(
+            &self,
+            suggested_name: Option<String>,
+            result: Sender<anyhow::Result<Option<PathBuf>>>,
+        ) {
+            let request = register_prompt(PendingPrompt::NewPath(result));
+            match create_document(self.vm, self.activity, request, suggested_name.as_deref()) {
+                Ok(()) => {}
+                Err(error) => deliver_prompt(
+                    request,
+                    Err(format!("cannot show the save dialog: {error}")),
+                    Vec::new(),
+                ),
+            }
+        }
+    }
+
+    /// The prompt a picker's answer belongs to.
+    enum PendingPrompt {
+        Files(Sender<anyhow::Result<Option<Vec<PathBuf>>>>),
+        NewPath(Sender<anyhow::Result<Option<PathBuf>>>),
+    }
+
+    fn pending_prompts() -> &'static Mutex<HashMap<u64, PendingPrompt>> {
+        static PENDING: OnceLock<Mutex<HashMap<u64, PendingPrompt>>> = OnceLock::new();
+        PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn register_prompt(prompt: PendingPrompt) -> u64 {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        match pending_prompts().lock() {
+            Ok(mut pending) => {
+                pending.insert(request, prompt);
+            }
+            Err(_) => log::error!("suzuri: the pending prompt list is poisoned"),
+        }
+        request
+    }
+
+    /// Delivers a picker's answer, `Ok(None)` being a cancelled picker.
+    ///
+    /// `uris` holds the document each local copy stands for, in the same order
+    /// as the paths, so a later write to a copy can reach the document.
+    pub(super) fn deliver_prompt(
+        request: u64,
+        answer: Result<Option<Vec<PathBuf>>, String>,
+        uris: Vec<String>,
+    ) {
+        if let Ok(Some(paths)) = &answer {
+            track_documents(paths, &uris);
+        }
+        let prompt = match pending_prompts().lock() {
+            Ok(mut pending) => pending.remove(&request),
+            Err(_) => {
+                log::error!("suzuri: the pending prompt list is poisoned");
+                None
+            }
+        };
+        let delivered = match prompt {
+            Some(PendingPrompt::Files(sender)) => sender
+                .send(answer.map_err(|error| anyhow::anyhow!(error)))
+                .is_ok(),
+            Some(PendingPrompt::NewPath(sender)) => sender
+                .send(
+                    answer
+                        .map(|paths| paths.and_then(|paths| paths.into_iter().next()))
+                        .map_err(|error| anyhow::anyhow!(error)),
+                )
+                .is_ok(),
+            None => {
+                log::warn!("suzuri: no document picker is waiting on request {request}");
+                return;
+            }
+        };
+        if !delivered {
+            log::debug!("suzuri: the document picker's caller went away");
+        }
+    }
+
+    /// A document the picker handed over, and the local copy the editor edits.
+    struct SyncedDocument {
+        uri: String,
+        modified: Option<SystemTime>,
+    }
+
+    fn documents() -> &'static Mutex<HashMap<PathBuf, SyncedDocument>> {
+        static DOCUMENTS: OnceLock<Mutex<HashMap<PathBuf, SyncedDocument>>> = OnceLock::new();
+        DOCUMENTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn track_documents(paths: &[PathBuf], uris: &[String]) {
+        let mut changed = false;
+        match documents().lock() {
+            Ok(mut documents) => {
+                for (path, uri) in paths.iter().zip(uris) {
+                    let modified = std::fs::metadata(path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok();
+                    documents.insert(
+                        path.clone(),
+                        SyncedDocument {
+                            uri: uri.clone(),
+                            modified,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+            Err(_) => log::error!("suzuri: the document list is poisoned"),
+        }
+        if changed {
+            start_document_write_back();
+        }
+    }
+
+    /// Mirrors writes to a document's local copy into the document itself.
+    ///
+    /// The editor saves by writing a temporary file and renaming it over the
+    /// target, which replaces the file the copy was, so the copies are watched
+    /// through their modification times rather than through the filesystem: how
+    /// a save replaces the file then stops mattering.
+    fn start_document_write_back() {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        let Some((vm, activity)) = DOCUMENT_ADDRESSES.get().copied() else {
+            log::warn!("suzuri: cannot sync documents without the activity");
+            return;
+        };
+        if STARTED.set(()).is_err() {
+            return;
+        }
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let changed = match documents().lock() {
+                    Ok(mut documents) => {
+                        let mut changed = Vec::new();
+                        for (path, document) in documents.iter_mut() {
+                            let modified = std::fs::metadata(path)
+                                .and_then(|metadata| metadata.modified())
+                                .ok();
+                            if modified == document.modified {
+                                continue;
+                            }
+                            document.modified = modified;
+                            // A copy that vanished has nothing left to write back.
+                            if modified.is_some() {
+                                changed.push((path.clone(), document.uri.clone()));
+                            }
+                        }
+                        changed
+                    }
+                    Err(_) => {
+                        log::error!("suzuri: the document list is poisoned");
+                        Vec::new()
+                    }
+                };
+                for (path, uri) in changed {
+                    if let Err(error) = write_back(vm, activity, &path, &uri) {
+                        log::error!(
+                            "suzuri: cannot write {} back to {uri}: {error}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn write_back(vm: usize, activity: usize, path: &Path, uri: &str) -> jni::errors::Result<()> {
+        // SAFETY: the address belongs to the VM serving this process.
+        let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
+        vm.attach_current_thread(|env| {
+            let class = activity_class(env, activity)?;
+            let path = env.new_string(path.to_string_lossy().into_owned())?;
+            let uri = env.new_string(uri)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("writeBack"),
+                jni::jni_sig!((JString, JString) -> void),
+                &[
+                    jni::objects::JValue::Object(path.as_ref()),
+                    jni::objects::JValue::Object(uri.as_ref()),
+                ],
+            )?
+            .v()
+        })
+    }
+
+    fn pick_documents(
+        vm: usize,
+        activity: usize,
+        request: u64,
+        multiple: bool,
+    ) -> jni::errors::Result<()> {
+        // SAFETY: the address belongs to the VM serving this process.
+        let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
+        vm.attach_current_thread(|env| {
+            let class = activity_class(env, activity)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("pickDocuments"),
+                jni::jni_sig!((jlong, jboolean) -> void),
+                &[
+                    jni::objects::JValue::Long(request as jni::sys::jlong),
+                    jni::objects::JValue::Bool(multiple as jni::sys::jboolean),
+                ],
+            )?
+            .v()
+        })
+    }
+
+    fn create_document(
+        vm: usize,
+        activity: usize,
+        request: u64,
+        suggested_name: Option<&str>,
+    ) -> jni::errors::Result<()> {
+        // SAFETY: the address belongs to the VM serving this process.
+        let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
+        vm.attach_current_thread(|env| {
+            let class = activity_class(env, activity)?;
+            // An empty name is what the activity reads as "no suggestion".
+            let suggested_name = env.new_string(suggested_name.unwrap_or_default())?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("createDocument"),
+                jni::jni_sig!((jlong, JString) -> void),
+                &[
+                    jni::objects::JValue::Long(request as jni::sys::jlong),
+                    jni::objects::JValue::Object(suggested_name.as_ref()),
+                ],
+            )?
+            .v()
+        })
     }
 
     /// Connects hardware key presses to Java's `KeyCharacterMap`.
@@ -580,6 +857,52 @@ pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeDeleteSurroundingTex
 ) {
     jni_entry(unowned_env, |_env| {
         gpui_android::delete_surrounding_text(before_length, after_length);
+        Ok(())
+    });
+}
+
+// The document picker's answer: `paths` is null when it was cancelled or
+// failed, and `error` says which when it is set.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativePathPromptResult<'local>(
+    unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    request: jni::sys::jlong,
+    paths: jni::objects::JObjectArray<'local>,
+    uris: jni::objects::JObjectArray<'local>,
+    error: jni::objects::JString<'local>,
+) {
+    jni_entry(unowned_env, |env| {
+        let answer = if !error.is_null() {
+            Err(error.try_to_string(env)?)
+        } else if paths.is_null() {
+            Ok(None)
+        } else {
+            let length = paths.len(env)?;
+            let mut picked = Vec::with_capacity(length);
+            for index in 0..length {
+                let element = paths.get_element(env, index)?;
+                if element.is_null() {
+                    continue;
+                }
+                let element = env.cast_local::<jni::objects::JString>(element)?;
+                picked.push(std::path::PathBuf::from(element.try_to_string(env)?));
+            }
+            Ok(Some(picked))
+        };
+        let mut documents = Vec::new();
+        if !uris.is_null() {
+            for index in 0..uris.len(env)? {
+                let element = uris.get_element(env, index)?;
+                if element.is_null() {
+                    continue;
+                }
+                let element = env.cast_local::<jni::objects::JString>(element)?;
+                documents.push(element.try_to_string(env)?);
+            }
+        }
+        entry::deliver_prompt(request.max(0) as u64, answer, documents);
         Ok(())
     });
 }

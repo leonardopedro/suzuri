@@ -301,17 +301,36 @@ impl Platform for AndroidPlatform {
 
     fn prompt_for_paths(
         &self,
-        _options: PathPromptOptions,
+        options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        unsupported_prompt("file picker")
+        let Some(bridge) = super::path_prompt_bridge() else {
+            return unsupported_prompt("file picker");
+        };
+        // The system picker hands back documents, which are copied into the
+        // app's cache; a tree copy of an arbitrary folder is not something the
+        // editor can work with, so a folder request falls back to the in-app
+        // prompt.
+        if options.directories {
+            return failed_prompt(
+                "gpui android: the system picker opens files, not folders".to_string(),
+            );
+        }
+        let (sender, receiver) = oneshot::channel();
+        bridge.pick_files(options.multiple, sender);
+        receiver
     }
 
     fn prompt_for_new_path(
         &self,
         _directory: &Path,
-        _suggested_name: Option<&str>,
+        suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        unsupported_prompt("save dialog")
+        let Some(bridge) = super::path_prompt_bridge() else {
+            return unsupported_prompt("save dialog");
+        };
+        let (sender, receiver) = oneshot::channel();
+        bridge.pick_new_file(suggested_name.map(str::to_string), sender);
+        receiver
     }
 
     fn can_select_mixed_files_and_dirs(&self) -> bool {
@@ -551,14 +570,17 @@ impl PlatformKeyboardLayout for AndroidKeyboardLayout {
 }
 
 fn unsupported_prompt<T>(what: &str) -> oneshot::Receiver<Result<T>> {
+    failed_prompt(format!(
+        "gpui android: the {what} is not implemented on Android"
+    ))
+}
+
+/// A prompt that cannot be shown, which the caller reports to the user before
+/// falling back to the in-app path prompt.
+fn failed_prompt<T>(message: String) -> oneshot::Receiver<Result<T>> {
     let (sender, receiver) = oneshot::channel();
-    if sender
-        .send(Err(anyhow!(
-            "gpui android: the {what} is not implemented on Android"
-        )))
-        .is_err()
-    {
-        log::debug!("gpui android: {what} receiver was dropped");
+    if sender.send(Err(anyhow!(message))).is_err() {
+        log::debug!("gpui android: a prompt receiver was dropped");
     }
     receiver
 }

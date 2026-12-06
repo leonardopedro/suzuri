@@ -15,8 +15,10 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.util.Log;
 import android.util.SparseArray;
@@ -28,6 +30,15 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 public class SuzuriActivity extends NativeActivity {
     static {
@@ -178,6 +189,240 @@ public class SuzuriActivity extends NativeActivity {
         }
     }
 
+    // Document pickers. The system's file UI is an activity of its own, so the
+    // native side cannot show it and the results arrive here.
+    //
+    // The editor works on plain paths, while the picker hands back content URIs,
+    // which the filesystem does not expose. A pick therefore copies the document
+    // into the app's cache and the editor works on that copy; the native side
+    // keeps the URI and copies every later write back, so saving in the editor
+    // reaches the document the user chose.
+    private static final int REQUEST_OPEN_DOCUMENTS = 0x5355;
+    private static final int REQUEST_CREATE_DOCUMENT = REQUEST_OPEN_DOCUMENTS + 1;
+
+    private static boolean pickerOpen;
+    private static long pendingRequest;
+
+    // Called from the native side to pick documents to open.
+    public static void pickDocuments(long request, boolean multiple) {
+        SuzuriActivity activity = instance;
+        if (activity == null) {
+            nativePathPromptResult(request, null, null, "the activity is gone");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        if (multiple) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        activity.startPicker(request, intent, REQUEST_OPEN_DOCUMENTS);
+    }
+
+    // Called from the native side to choose where a new document is saved.
+    public static void createDocument(long request, String suggestedName) {
+        SuzuriActivity activity = instance;
+        if (activity == null) {
+            nativePathPromptResult(request, null, null, "the activity is gone");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        if (suggestedName != null && !suggestedName.isEmpty()) {
+            intent.putExtra(Intent.EXTRA_TITLE, suggestedName);
+        }
+        activity.startPicker(request, intent, REQUEST_CREATE_DOCUMENT);
+    }
+
+    private void startPicker(long request, Intent intent, int requestCode) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                // A second picker would replace the first one's result, which
+                // would leave its request waiting forever.
+                if (pickerOpen) {
+                    nativePathPromptResult(
+                            request, null, null, "a document picker is already open");
+                    return;
+                }
+                pickerOpen = true;
+                pendingRequest = request;
+                try {
+                    startActivityForResult(intent, requestCode);
+                } catch (ActivityNotFoundException error) {
+                    pickerOpen = false;
+                    nativePathPromptResult(
+                            request, null, null, "no application can pick documents: " + error);
+                }
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQUEST_OPEN_DOCUMENTS && requestCode != REQUEST_CREATE_DOCUMENT) {
+            super.onActivityResult(requestCode, resultCode, data);
+            return;
+        }
+        pickerOpen = false;
+        long request = pendingRequest;
+        if (resultCode != RESULT_OK || data == null) {
+            nativePathPromptResult(request, null, null, null);
+            return;
+        }
+
+        List<Uri> picked = new ArrayList<>();
+        if (requestCode == REQUEST_CREATE_DOCUMENT) {
+            if (data.getData() == null) {
+                nativePathPromptResult(request, null, null, "the picker returned no document");
+                return;
+            }
+            picked.add(data.getData());
+        } else {
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int index = 0; index < clip.getItemCount(); index++) {
+                    picked.add(clip.getItemAt(index).getUri());
+                }
+            } else if (data.getData() != null) {
+                picked.add(data.getData());
+            }
+        }
+
+        List<String> paths = new ArrayList<>();
+        List<String> uris = new ArrayList<>();
+        try {
+            for (Uri uri : picked) {
+                if (uri == null) {
+                    continue;
+                }
+                paths.add(
+                        requestCode == REQUEST_CREATE_DOCUMENT
+                                ? createDocumentCopy(uri)
+                                : importDocument(uri));
+                uris.add(uri.toString());
+            }
+        } catch (IOException | RuntimeException error) {
+            Log.w("Suzuri", "cannot open the picked documents", error);
+            nativePathPromptResult(request, null, null, error.toString());
+            return;
+        }
+        nativePathPromptResult(
+                request, paths.toArray(new String[0]), uris.toArray(new String[0]), null);
+    }
+
+    private String importDocument(Uri uri) throws IOException {
+        keepPermission(uri);
+        File file = uniqueDocument(displayName(uri));
+        try (InputStream input = getContentResolver().openInputStream(uri);
+                OutputStream output = new FileOutputStream(file)) {
+            if (input == null) {
+                throw new IOException("no input stream for " + uri);
+            }
+            copy(input, output);
+        }
+        return file.getAbsolutePath();
+    }
+
+    private String createDocumentCopy(Uri uri) throws IOException {
+        keepPermission(uri);
+        File file = uniqueDocument(displayName(uri));
+        if (!file.createNewFile()) {
+            throw new IOException("cannot create the local copy at " + file);
+        }
+        return file.getAbsolutePath();
+    }
+
+    private void keepPermission(Uri uri) {
+        try {
+            getContentResolver()
+                    .takePersistableUriPermission(
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (SecurityException error) {
+            // Providers that grant a one-shot permission fail here, which only
+            // costs the write-back once the activity is recreated.
+            Log.w("Suzuri", "cannot keep the permission for " + uri, error);
+        }
+    }
+
+    private String displayName(Uri uri) {
+        try (Cursor cursor =
+                getContentResolver()
+                        .query(
+                                uri,
+                                new String[] {OpenableColumns.DISPLAY_NAME},
+                                null,
+                                null,
+                                null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                String name = cursor.getString(0);
+                if (name != null && !name.isEmpty()) {
+                    return new File(name).getName();
+                }
+            }
+        } catch (RuntimeException error) {
+            Log.w("Suzuri", "cannot read the name of " + uri, error);
+        }
+        String segment = uri.getLastPathSegment();
+        return segment == null ? "document" : new File(segment).getName();
+    }
+
+    private File documentsDirectory() {
+        File directory = new File(getCacheDir(), "documents");
+        if (!directory.isDirectory() && !directory.mkdirs()) {
+            Log.w("Suzuri", "cannot create " + directory);
+        }
+        return directory;
+    }
+
+    private File uniqueDocument(String name) {
+        String base = name;
+        String extension = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            base = name.substring(0, dot);
+            extension = name.substring(dot);
+        }
+        File candidate = new File(documentsDirectory(), name);
+        for (int copy = 2; candidate.exists(); copy++) {
+            candidate = new File(documentsDirectory(), base + " (" + copy + ")" + extension);
+        }
+        return candidate;
+    }
+
+    // Called from the native side after the editor wrote to a document's local
+    // copy, to copy that text into the document the user chose.
+    public static void writeBack(String path, String uri) {
+        SuzuriActivity activity = instance;
+        if (activity == null || path == null || uri == null) {
+            return;
+        }
+        try (InputStream input = new FileInputStream(path);
+                OutputStream output =
+                        activity.getContentResolver().openOutputStream(Uri.parse(uri), "wt")) {
+            if (output == null) {
+                throw new IOException("no output stream for " + uri);
+            }
+            copy(input, output);
+        } catch (IOException | RuntimeException error) {
+            // The local copy keeps the user's text, so a failed write is
+            // reported rather than dropped, and the next save retries it.
+            Log.w("Suzuri", "cannot write back to " + uri, error);
+        }
+    }
+
+    private static void copy(InputStream input, OutputStream output) throws IOException {
+        byte[] buffer = new byte[64 * 1024];
+        int read;
+        while ((read = input.read(buffer)) > 0) {
+            output.write(buffer, 0, read);
+        }
+        output.flush();
+    }
+
     // Called from the native side for the character a hardware key types.
     //
     // The NDK's key events carry a key code but no character, so the mapping
@@ -211,6 +456,12 @@ public class SuzuriActivity extends NativeActivity {
     private static native void nativeDeleteSurroundingText(int beforeLength, int afterLength);
 
     private static native void nativeKeyEvent(int keyCode, boolean down, int metaState);
+
+    // `paths` is null when the picker was cancelled or failed, and `error` says
+    // which when it is not null. `uris` holds the document each local copy
+    // stands for, in the same order.
+    private static native void nativePathPromptResult(
+            long request, String[] paths, String[] uris, String error);
 
     private static final class InputView extends View {
         InputView(Context context) {

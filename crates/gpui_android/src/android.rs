@@ -11,8 +11,10 @@ mod input;
 pub(super) mod platform;
 mod window;
 
+use futures::channel::oneshot;
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::Rc,
     sync::OnceLock,
 };
@@ -187,6 +189,39 @@ pub(super) fn open_url(url: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Asks the system for the documents a user picks to open or save.
+///
+/// Both pickers are activities, so the platform cannot open them on its own and
+/// the host installs this the same way it installs the clipboard bridge. The
+/// answer arrives through the sender, which the picker's result uses long after
+/// the request returns; `Ok(None)` is a cancelled picker. The paths are local
+/// files the editor can read and write, not the documents themselves.
+pub trait PathPromptBridge: Send + Sync {
+    fn pick_files(
+        &self,
+        multiple: bool,
+        result: oneshot::Sender<anyhow::Result<Option<Vec<PathBuf>>>>,
+    );
+
+    fn pick_new_file(
+        &self,
+        suggested_name: Option<String>,
+        result: oneshot::Sender<anyhow::Result<Option<PathBuf>>>,
+    );
+}
+
+static PATH_PROMPTS: OnceLock<Box<dyn PathPromptBridge>> = OnceLock::new();
+
+pub fn set_path_prompt_bridge(bridge: impl PathPromptBridge + 'static) {
+    if PATH_PROMPTS.set(Box::new(bridge)).is_err() {
+        log::warn!("gpui android: a path prompt bridge is already installed");
+    }
+}
+
+pub(super) fn path_prompt_bridge() -> Option<&'static dyn PathPromptBridge> {
+    PATH_PROMPTS.get().map(|bridge| bridge.as_ref())
 }
 
 /// Maps a hardware key press to the character it types.

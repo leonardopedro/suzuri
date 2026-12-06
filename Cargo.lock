@@ -18437,6 +18437,7 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "anyhow",
+ "futures 0.3.34",
  "gpui_android",
  "jni 0.22.4",
  "log",

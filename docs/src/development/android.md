@@ -309,6 +309,31 @@ application for the scheme logs the miss from `openUrl` instead of letting
 an embedder without this activity — falls back to the platform's `open_urls`
 callback.
 
+### File and save dialogs
+
+The editor reads and writes plain paths, and the system's picker hands back
+`content://` URIs, which no filesystem call can open. `SuzuriActivity` therefore
+copies what the user picks into `cache/documents` with `ACTION_OPEN_DOCUMENT`,
+creates an empty copy there for `ACTION_CREATE_DOCUMENT`, and returns each local
+path together with the URI of the document it stands for.
+`crates/suzuri_android` installs a `gpui_android::PathPromptBridge` that starts
+both pickers and keeps the pairs, and a thread it starts compares the copies'
+modification times twice a second and copies a changed copy back through
+`ContentResolver`, so saving in the editor reaches the document the user chose.
+Timestamps rather than an inotify or `FileObserver` watch: a save writes a
+temporary file and renames it over the target, which loses a watch on the
+inode, and the only `FileObserver` callback the current platform jar offers
+arrived in API 29.
+
+The copies live in the cache, so Android may delete a document the editor still
+has open while it is in the background; read it back from the picked location
+before relying on it after a long spell away from the app.
+
+Choosing a folder is not supported, because a tree picker would have to mirror
+an arbitrary directory tree into the cache. `prompt_for_paths` with
+`directories` set reports that, and the workspace falls back to its in-app path
+prompt just as it does when a desktop portal is missing.
+
 ### TLS verification
 
 `rustls-platform-verifier` loads `org.rustls.platformverifier.CertificateVerifier`
@@ -373,8 +398,8 @@ the first extension installs over HTTPS.
 
 ### Not implemented in the backend yet
 
-- File and save dialogs, credential storage, thermal status, and keeping the
-  screen awake. Each logs rather than silently pretending to work.
+- Credential storage, thermal status, and keeping the screen awake. Each logs
+  rather than silently pretending to work.
 
 ## Licensing
 
