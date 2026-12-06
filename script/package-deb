@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+help_info() {
+  echo "
+  Usage: ${0##*/} [options]
+  Build a Debian package from the Linux release bundle.
+
+  Options:
+    -h, --help        Display this help and exit.
+    --bundle PATH     Package an existing suzuri-linux-<arch>.tar.gz instead of building.
+    --output PATH     Write the .deb here (default: target/release/suzuri_<version>_<arch>.deb).
+
+  Environment:
+    DEB_MAINTAINER    Maintainer field (default: Suzuri maintainers <noreply@github.com>).
+    DEB_HOMEPAGE      Homepage field (default: https://github.com/leonardopedro/suzuri).
+  "
+}
+
+bundle=""
+output=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -h|--help)
+      help_info
+      exit 0
+      ;;
+    --bundle)
+      [[ $# -ge 2 ]] || { echo "--bundle needs a path" >&2; exit 1; }
+      bundle=$2
+      shift 2
+      ;;
+    --output)
+      [[ $# -ge 2 ]] || { echo "--output needs a path" >&2; exit 1; }
+      output=$2
+      shift 2
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      help_info >&2
+      exit 1
+      ;;
+  esac
+done
+
+channel=$(<crates/zed/RELEASE_CHANNEL)
+version=$(script/get-crate-version zed)
+deb_version="$version"
+if [[ "$channel" != "stable" ]]; then
+  deb_version="${version}+${channel}"
+fi
+arch=$(dpkg --print-architecture)
+maintainer="${DEB_MAINTAINER:-Suzuri maintainers <noreply@github.com>}"
+homepage="${DEB_HOMEPAGE:-https://github.com/leonardopedro/suzuri}"
+
+if [[ -z "$bundle" ]]; then
+  script/bundle-linux --skip-sentry
+  bundle="target/release/suzuri-linux-$(uname -m).tar.gz"
+fi
+if [[ ! -f "$bundle" ]]; then
+  echo "Bundle not found: $bundle" >&2
+  exit 1
+fi
+if [[ -z "$output" ]]; then
+  output="target/release/suzuri_${deb_version}_${arch}.deb"
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/extract"
+tar -xzf "$bundle" -C "$work/extract"
+
+# The tarball's top-level folder is user-facing in install.sh and on macOS;
+# here the contents are relocated into the system hierarchy instead.
+app_dir="$work/extract/suzuri.app"
+for path in bin/suzuri libexec/zed-editor licenses.md; do
+  if [[ ! -f "$app_dir/$path" ]]; then
+    echo "Bundle is missing $path" >&2
+    exit 1
+  fi
+done
+
+root="$work/root"
+mkdir -p "$root/DEBIAN" \
+  "$root/usr/bin" \
+  "$root/usr/lib/suzuri/bin" \
+  "$root/usr/lib/suzuri/libexec" \
+  "$root/usr/lib/suzuri/lib" \
+  "$root/usr/share/applications" \
+  "$root/usr/share/doc/suzuri" \
+  "$root/usr/share/icons/hicolor"
+
+install -m 755 "$app_dir/bin/suzuri" "$root/usr/lib/suzuri/bin/suzuri"
+install -m 755 "$app_dir/libexec/zed-editor" "$root/usr/lib/suzuri/libexec/zed-editor"
+if compgen -G "$app_dir/lib/*" >/dev/null; then
+  cp -a "$app_dir/lib/." "$root/usr/lib/suzuri/lib/"
+fi
+
+while IFS= read -r -d '' icon; do
+  relative=${icon#"$app_dir/share/"}
+  mkdir -p "$root/usr/share/$(dirname "$relative")"
+  install -m 644 "$icon" "$root/usr/share/$relative"
+done < <(find "$app_dir/share/icons" -type f -print0)
+
+while IFS= read -r -d '' desktop; do
+  install -m 644 "$desktop" "$root/usr/share/applications/"
+done < <(find "$app_dir/share/applications" -type f -name '*.desktop' -print0)
+
+# The runtime variable keeps a dpkg-managed install from replacing itself in
+# ~/.local. exec preserves the real executable path used by the CLI to locate
+# ../libexec/zed-editor.
+cat >"$root/usr/bin/suzuri" <<'EOF'
+#!/bin/sh
+export ZED_UPDATE_EXPLANATION="${ZED_UPDATE_EXPLANATION:-Install updates with your package manager.}"
+exec /usr/lib/suzuri/bin/suzuri "$@"
+EOF
+chmod 755 "$root/usr/bin/suzuri"
+
+install -m 644 "$app_dir/licenses.md" "$root/usr/share/doc/suzuri/licenses.md"
+install -m 644 LICENSE-GPL "$root/usr/share/doc/suzuri/LICENSE-GPL"
+install -m 644 LICENSE-APACHE "$root/usr/share/doc/suzuri/LICENSE-APACHE"
+cat >"$root/usr/share/doc/suzuri/copyright" <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: suzuri
+Source: https://github.com/leonardopedro/suzuri
+
+Files: *
+Copyright: Suzuri contributors
+License: GPL-3+
+ Suzuri is free software: you can redistribute it and/or modify it under
+ the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option)
+ any later version.
+ .
+ The full license text is in LICENSE-GPL in this directory and at
+ /usr/share/common-licenses/GPL-3. Some third-party code in the bundled
+ binaries carries its own licenses, listed in licenses.md.
+EOF
+
+# The bundle ships most of the editor's libraries, but bundle-linux excludes
+# libc, libgcc_s, libm, libasound and the GLib family, which must come from
+# the system. These are the runtime counterparts of script/linux's dev
+# packages; alternatives cover the Debian/Ubuntu 64-bit-time_t renames.
+depends='libc6, libgcc-s1, libasound2 | libasound2t64, libglib2.0-0 | libglib2.0-0t64, libgobject-2.0-0 | libgobject-2.0-0t64, libgio-2.0-0 | libgio-2.0-0t64, libgmodule-2.0-0 | libgmodule-2.0-0t64, libpcre2-8-0, libmount1, libblkid1, libselinux1, libffi8 | libffi7 | libffi6, zlib1g'
+
+missing=$(LD_LIBRARY_PATH="$root/usr/lib/suzuri/lib" ldd "$root/usr/lib/suzuri/libexec/zed-editor" \
+  | sed -n 's/^[[:space:]]*\(.*\) => not found$/\1/p')
+if [[ -n "$missing" ]]; then
+  echo "The bundled editor still needs libraries not present on this system:" >&2
+  echo "$missing" | sed 's/^/    /' >&2
+  exit 1
+fi
+
+cat >"$root/DEBIAN/control" <<EOF
+Package: suzuri
+Version: $deb_version
+Section: editors
+Priority: optional
+Architecture: $arch
+Depends: $depends
+Recommends: libvulkan1, libva2, pipewire, xdg-desktop-portal
+Maintainer: $maintainer
+Homepage: $homepage
+Installed-Size: $(du -sk "$root" | cut -f1)
+Description: code editor with an integrated writing environment
+ Suzuri adds a writing environment to Zed without giving up the code editor:
+ live markdown preview, Typst and LaTeX rendering, and a PDF pane, all over
+ plain markdown on your own machine.
+EOF
+
+find "$root" -type d -exec chmod 755 {} +
+chmod 644 "$root/usr/share/doc/suzuri/copyright"
+
+mkdir -p "$(dirname "$output")"
+dpkg-deb --root-owner-group -Zxz --build "$root" "$output"
+echo "Created $output"
