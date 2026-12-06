@@ -16,20 +16,28 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.Selection;
+import android.text.TextWatcher;
 import android.util.Log;
 import android.util.SparseArray;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -55,17 +63,57 @@ public class SuzuriActivity extends NativeActivity {
     // and the native run loop is replaced with it.
     private static SuzuriActivity instance;
 
-    private InputView inputView;
+    private InputProxy inputView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         instance = this;
 
-        inputView = new InputView(this);
+        inputView = new InputProxy(this);
         ViewGroup content = (ViewGroup) findViewById(android.R.id.content);
         if (content != null) {
             content.addView(inputView, new ViewGroup.LayoutParams(1, 1));
+        }
+
+        View decorView = getWindow().getDecorView();
+        decorView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+                dispatchWindowInsets(insets);
+                return view.onApplyWindowInsets(insets);
+            }
+        });
+        decorView.requestApplyInsets();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            WindowInsets current = getWindow().getDecorView().getRootWindowInsets();
+            if (current != null) {
+                dispatchWindowInsets(current);
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void dispatchWindowInsets(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Insets safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            nativeWindowInsetsChanged(
+                    safe.left, safe.top, safe.right, safe.bottom,
+                    ime.left, ime.top, ime.right, ime.bottom);
+        } else {
+            nativeWindowInsetsChanged(
+                    insets.getSystemWindowInsetLeft(),
+                    insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(),
+                    insets.getSystemWindowInsetBottom(),
+                    0, 0, 0, 0);
         }
     }
 
@@ -81,7 +129,7 @@ public class SuzuriActivity extends NativeActivity {
     //
     // The native run loop is not the Java main thread, and every method below
     // touches the view hierarchy, so the work is posted to the UI thread.
-    public static void showSoftKeyboard() {
+    public static void showSoftKeyboard(long session) {
         SuzuriActivity activity = instance;
         if (activity == null) {
             return;
@@ -89,25 +137,27 @@ public class SuzuriActivity extends NativeActivity {
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                activity.showSoftKeyboardOnUiThread();
+                activity.showSoftKeyboardOnUiThread(session);
             }
         });
     }
 
-    private void showSoftKeyboardOnUiThread() {
+    private void showSoftKeyboardOnUiThread(long nextSession) {
         if (inputView == null) {
             return;
         }
+        inputView.reset(nextSession);
         InputMethodManager manager = getSystemService(InputMethodManager.class);
         if (manager == null) {
             return;
         }
         inputView.requestFocus();
+        manager.restartInput(inputView);
         manager.showSoftInput(inputView, 0);
     }
 
     // Called from the native side when GPUI dismisses the soft keyboard.
-    public static void hideSoftKeyboard() {
+    public static void hideSoftKeyboard(long session) {
         SuzuriActivity activity = instance;
         if (activity == null) {
             return;
@@ -115,19 +165,21 @@ public class SuzuriActivity extends NativeActivity {
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                activity.hideSoftKeyboardOnUiThread();
+                activity.hideSoftKeyboardOnUiThread(session);
             }
         });
     }
 
-    private void hideSoftKeyboardOnUiThread() {
+    private void hideSoftKeyboardOnUiThread(long nextSession) {
         if (inputView == null) {
             return;
         }
+        inputView.reset(nextSession);
         InputMethodManager manager = getSystemService(InputMethodManager.class);
         if (manager != null) {
             manager.hideSoftInputFromWindow(inputView.getWindowToken(), 0);
         }
+        inputView.clearFocus();
         // Returning focus to the native content view sends hardware keys back
         // through the input queue the editor reads.
         ViewGroup content = (ViewGroup) findViewById(android.R.id.content);
@@ -139,6 +191,31 @@ public class SuzuriActivity extends NativeActivity {
                     break;
                 }
             }
+        }
+    }
+
+    // Called from the native side when the active IME composition must be reset.
+    public static void resetComposition(long session) {
+        SuzuriActivity activity = instance;
+        if (activity == null) {
+            return;
+        }
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                activity.resetCompositionOnUiThread(session);
+            }
+        });
+    }
+
+    private void resetCompositionOnUiThread(long nextSession) {
+        if (inputView == null) {
+            return;
+        }
+        inputView.reset(nextSession);
+        InputMethodManager manager = getSystemService(InputMethodManager.class);
+        if (manager != null) {
+            manager.restartInput(inputView);
         }
     }
 
@@ -443,19 +520,31 @@ public class SuzuriActivity extends NativeActivity {
         return map.get(keyCode, metaState);
     }
 
-    private static native void nativeCommitText(String text);
+    private static native void nativeCommitText(long session, String text);
 
     private static native String nativeGetTextBeforeCursor(int length);
 
     private static native String nativeGetTextAfterCursor(int length);
 
-    private static native void nativeSetComposingText(String text);
+    private static native void nativeSetComposingText(
+            long session, String text, int selectionStart, int selectionEnd);
 
-    private static native void nativeFinishComposingText();
+    private static native void nativeFinishComposingText(long session);
 
-    private static native void nativeDeleteSurroundingText(int beforeLength, int afterLength);
+    private static native void nativeDeleteSurroundingText(
+            long session, int beforeLength, int afterLength, boolean codePoints);
 
     private static native void nativeKeyEvent(int keyCode, boolean down, int metaState);
+
+    private static native void nativeWindowInsetsChanged(
+            int safeLeft,
+            int safeTop,
+            int safeRight,
+            int safeBottom,
+            int imeLeft,
+            int imeTop,
+            int imeRight,
+            int imeBottom);
 
     // `paths` is null when the picker was cancelled or failed, and `error` says
     // which when it is not null. `uris` holds the document each local copy
@@ -463,115 +552,300 @@ public class SuzuriActivity extends NativeActivity {
     private static native void nativePathPromptResult(
             long request, String[] paths, String[] uris, String error);
 
-    private static final class InputView extends View {
-        InputView(Context context) {
+    // Adapted from gpui-mobile's `GpuiInputActivity.java` (Copyright Balamurali
+    // Pandranki, licensed under Apache-2.0): an invisible EditText stages
+    // multistage IME composition and batch edits locally before forwarding
+    // committed or composing runs to the native editor.
+    private final class InputProxy extends EditText {
+        private long session;
+        private int depth;
+        private boolean marked;
+
+        InputProxy(Context context) {
             super(context);
             setFocusable(true);
             setFocusableInTouchMode(true);
-            // The view exists only to own the input connection, so it must not
-            // take any visible space or intercept touches.
             setAlpha(0f);
+            setBackground(null);
+            setPadding(0, 0, 0, 0);
+            setSingleLine(false);
+            setCursorVisible(false);
             setClickable(false);
-        }
-
-        @Override
-        public boolean onCheckIsTextEditor() {
-            return true;
-        }
-
-        @Override
-        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            setLongClickable(false);
+            setTextIsSelectable(false);
             // `TYPE_TEXT_FLAG_NO_SUGGESTIONS` has to stay off: it tells the IME
-            // to skip composing text and auto-commit every key, which disables
-            // the pinyin and autocorrect composition that reaches the editor
-            // through `setComposingText`.
-            outAttrs.inputType =
-                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
-            outAttrs.imeOptions =
+            // to skip composing text and auto-commit every key.
+            setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+            setImeOptions(
                     EditorInfo.IME_ACTION_NONE
                             | EditorInfo.IME_FLAG_NO_FULLSCREEN
-                            | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
-            outAttrs.initialSelStart = 0;
-            outAttrs.initialSelEnd = 0;
-            return new SuzuriInputConnection(this);
+                            | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            addTextChangedListener(new TextWatcher() {
+                @Override
+                public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+                @Override
+                public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+                @Override
+                public void afterTextChanged(Editable text) {
+                    if (depth == 0) {
+                        depth++;
+                        endEdit();
+                    }
+                }
+            });
+        }
+
+        void reset(long nextSession) {
+            depth++;
+            getText().clear();
+            marked = false;
+            session = nextSession;
+            depth = 0;
+        }
+
+        private void endEdit() {
+            if (--depth != 0) {
+                return;
+            }
+            Editable text = getText();
+            boolean composing = BaseInputConnection.getComposingSpanStart(text) >= 0;
+            if (composing) {
+                nativeSetComposingText(
+                        session,
+                        text.toString(),
+                        Math.max(0, Selection.getSelectionStart(text)),
+                        Math.max(0, Selection.getSelectionEnd(text)));
+                marked = true;
+            } else if (marked || text.length() > 0) {
+                nativeCommitText(session, text.toString());
+                marked = false;
+                depth++;
+                text.clear();
+                depth--;
+            }
         }
 
         // While this view holds focus the input queue does not reach the native
-        // activity, so forward hardware keys to the editor instead of dropping
-        // them.
+        // activity, so forward hardware keys unless backspace is editing active
+        // composition text inside the proxy.
         @Override
         public boolean onKeyDown(int keyCode, KeyEvent event) {
+            if (keyCode == KeyEvent.KEYCODE_DEL && (marked || getText().length() > 0)) {
+                return super.onKeyDown(keyCode, event);
+            }
             nativeKeyEvent(keyCode, true, event.getMetaState());
             return true;
         }
 
         @Override
         public boolean onKeyUp(int keyCode, KeyEvent event) {
+            if (keyCode == KeyEvent.KEYCODE_DEL && (marked || getText().length() > 0)) {
+                return super.onKeyUp(keyCode, event);
+            }
             nativeKeyEvent(keyCode, false, event.getMetaState());
             return true;
         }
-    }
-
-    // The editor tracks marked (composing) text itself, so the connection
-    // forwards IME edits rather than staging them locally.
-    private static final class SuzuriInputConnection extends BaseInputConnection {
-        SuzuriInputConnection(View targetView) {
-            super(targetView, false);
-        }
-
-        // The IME decides whether a backspace has anything to delete, and how
-        // much, by asking for the text around the cursor. Answering null, as
-        // `BaseInputConnection` does for a non-editable view, makes LatinIME
-        // drop the keypress entirely.
-        @Override
-        public CharSequence getTextBeforeCursor(int length, int flags) {
-            return nativeGetTextBeforeCursor(length);
-        }
 
         @Override
-        public CharSequence getTextAfterCursor(int length, int flags) {
-            return nativeGetTextAfterCursor(length);
-        }
-
-        @Override
-        public boolean commitText(CharSequence text, int newCursorPosition) {
-            if (text != null) {
-                nativeCommitText(text.toString());
+        public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+            if (keyCode == KeyEvent.KEYCODE_BACK
+                    && event.getAction() == KeyEvent.ACTION_UP
+                    && marked) {
+                nativeFinishComposingText(session);
+                reset(session);
             }
-            return true;
+            return super.onKeyPreIme(keyCode, event);
         }
 
         @Override
-        public boolean setComposingText(CharSequence text, int newCursorPosition) {
-            nativeSetComposingText(text == null ? "" : text.toString());
-            return true;
-        }
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            InputConnection base = super.onCreateInputConnection(outAttrs);
+            if (base == null) {
+                return null;
+            }
+            outAttrs.imeOptions |=
+                    EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+            final long connectionSession = session;
+            return new InputConnectionWrapper(base, false) {
+                @Override
+                public boolean beginBatchEdit() {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    depth++;
+                    return super.beginBatchEdit();
+                }
 
-        @Override
-        public boolean finishComposingText() {
-            nativeFinishComposingText();
-            return true;
-        }
+                @Override
+                public boolean endBatchEdit() {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    boolean result = super.endBatchEdit();
+                    if (depth > 0) {
+                        endEdit();
+                    }
+                    return result;
+                }
 
-        @Override
-        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
-            nativeDeleteSurroundingText(beforeLength, afterLength);
-            return true;
-        }
+                @Override
+                public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    depth++;
+                    try {
+                        return super.setComposingText(text, newCursorPosition);
+                    } finally {
+                        endEdit();
+                    }
+                }
 
-        @Override
-        public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
-            nativeDeleteSurroundingText(beforeLength, afterLength);
-            return true;
-        }
+                @Override
+                public boolean setComposingRegion(int start, int end) {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    depth++;
+                    try {
+                        return super.setComposingRegion(start, end);
+                    } finally {
+                        endEdit();
+                    }
+                }
 
-        @Override
-        public boolean sendKeyEvent(KeyEvent event) {
-            nativeKeyEvent(
-                    event.getKeyCode(),
-                    event.getAction() == KeyEvent.ACTION_DOWN,
-                    event.getMetaState());
-            return true;
+                @Override
+                public boolean finishComposingText() {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    depth++;
+                    try {
+                        return super.finishComposingText();
+                    } finally {
+                        endEdit();
+                    }
+                }
+
+                @Override
+                public boolean commitText(CharSequence text, int newCursorPosition) {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    depth++;
+                    try {
+                        return super.commitText(text, newCursorPosition);
+                    } finally {
+                        endEdit();
+                    }
+                }
+
+                @Override
+                public boolean setSelection(int start, int end) {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    depth++;
+                    try {
+                        return super.setSelection(start, end);
+                    } finally {
+                        endEdit();
+                    }
+                }
+
+                @Override
+                public CharSequence getTextBeforeCursor(int length, int flags) {
+                    if (connectionSession != session) {
+                        return null;
+                    }
+                    if (getText().length() == 0 && !marked) {
+                        return nativeGetTextBeforeCursor(length);
+                    }
+                    return super.getTextBeforeCursor(length, flags);
+                }
+
+                @Override
+                public CharSequence getTextAfterCursor(int length, int flags) {
+                    if (connectionSession != session) {
+                        return null;
+                    }
+                    if (getText().length() == 0 && !marked) {
+                        return nativeGetTextAfterCursor(length);
+                    }
+                    return super.getTextAfterCursor(length, flags);
+                }
+
+                @Override
+                public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    if (getText().length() == 0 && !marked) {
+                        nativeDeleteSurroundingText(session, beforeLength, afterLength, false);
+                        return true;
+                    }
+                    depth++;
+                    try {
+                        return super.deleteSurroundingText(beforeLength, afterLength);
+                    } finally {
+                        endEdit();
+                    }
+                }
+
+                @Override
+                public boolean deleteSurroundingTextInCodePoints(
+                        int beforeLength, int afterLength) {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    if (getText().length() == 0 && !marked) {
+                        nativeDeleteSurroundingText(session, beforeLength, afterLength, true);
+                        return true;
+                    }
+                    depth++;
+                    try {
+                        return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
+                    } finally {
+                        endEdit();
+                    }
+                }
+
+                @Override
+                public boolean sendKeyEvent(KeyEvent event) {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    if (event.getKeyCode() == KeyEvent.KEYCODE_DEL
+                            && (marked || getText().length() > 0)) {
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                            deleteSurroundingText(1, 0);
+                        }
+                        return true;
+                    }
+                    nativeKeyEvent(
+                            event.getKeyCode(),
+                            event.getAction() == KeyEvent.ACTION_DOWN,
+                            event.getMetaState());
+                    return true;
+                }
+
+                @Override
+                public boolean performEditorAction(int action) {
+                    if (connectionSession != session) {
+                        return false;
+                    }
+                    finishComposingText();
+                    if (action == EditorInfo.IME_ACTION_DONE) {
+                        hideSoftKeyboardOnUiThread(session);
+                    } else {
+                        nativeKeyEvent(KeyEvent.KEYCODE_ENTER, true, 0);
+                        nativeKeyEvent(KeyEvent.KEYCODE_ENTER, false, 0);
+                    }
+                    return true;
+                }
+            };
         }
     }
 }

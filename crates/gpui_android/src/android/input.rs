@@ -6,19 +6,53 @@
 //! why no synthetic mouse events are produced here.
 
 use super::platform::AndroidPlatformState;
+use crate::android_helpers::{MouseTracker, PointerButton, TapCandidate};
 use android_activity::{
     InputStatus,
-    input::{InputEvent, KeyAction, KeyEvent, Keycode, MetaState, MotionAction, MotionEvent},
+    input::{
+        Axis, Button, ButtonState, InputEvent, KeyAction, KeyEvent, Keycode, MetaState,
+        MotionAction, MotionEvent, Source, ToolType,
+    },
 };
-use gpui::{Capslock, Modifiers, TouchPhase, point, px};
+use gpui::{Capslock, Modifiers, MouseButton, NavigationDirection, ScrollDelta, TouchPhase, point, px};
 use std::{
-    collections::VecDeque,
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+
+#[derive(Default)]
+struct TouchIdAllocator {
+    next_id: u64,
+    active_pointers: HashMap<i32, u64>,
+}
+
+impl TouchIdAllocator {
+    fn touch_id_for_event(&mut self, pointer_id: i32, phase: TouchPhase) -> Option<u64> {
+        match phase {
+            TouchPhase::Started => {
+                // Android reuses pointer IDs after a finger lifts, so assign a
+                // fresh monotonic ID per contact for GPUI's gesture recognizer.
+                let touch_id = self.next_id;
+                self.next_id = self.next_id.wrapping_add(1);
+                self.active_pointers.insert(pointer_id, touch_id);
+                Some(touch_id)
+            }
+            TouchPhase::Moved => self.active_pointers.get(&pointer_id).copied(),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.active_pointers.remove(&pointer_id),
+        }
+    }
+}
+
+thread_local! {
+    static TOUCH_IDS: RefCell<TouchIdAllocator> = RefCell::new(TouchIdAllocator::default());
+    static MOUSE_TRACKER: RefCell<MouseTracker> = RefCell::new(MouseTracker::default());
+    static TAP_CANDIDATE: RefCell<TapCandidate> = RefCell::new(TapCandidate::default());
+}
 
 pub(super) fn dispatch(platform: &AndroidPlatformState, event: &InputEvent<'_>) -> InputStatus {
     match event {
@@ -34,10 +68,25 @@ pub(super) fn dispatch(platform: &AndroidPlatformState, event: &InputEvent<'_>) 
 /// events are queued here and applied by the run loop on the thread that owns
 /// GPUI.
 pub(crate) enum TextInput {
-    Commit(String),
-    SetComposing(String),
-    FinishComposing,
-    Delete { before: usize, after: usize },
+    Commit {
+        session: u64,
+        text: String,
+    },
+    SetComposing {
+        session: u64,
+        text: String,
+        selection_start: usize,
+        selection_end: usize,
+    },
+    FinishComposing {
+        session: u64,
+    },
+    Delete {
+        session: u64,
+        before: usize,
+        after: usize,
+        code_points: bool,
+    },
     Key {
         key_code: u32,
         down: bool,
@@ -45,9 +94,53 @@ pub(crate) enum TextInput {
     },
 }
 
+impl TextInput {
+    fn session(&self) -> Option<u64> {
+        match self {
+            Self::Commit { session, .. }
+            | Self::SetComposing { session, .. }
+            | Self::FinishComposing { session }
+            | Self::Delete { session, .. } => Some(*session),
+            Self::Key { .. } => None,
+        }
+    }
+}
+
 static PENDING: Mutex<VecDeque<TextInput>> = Mutex::new(VecDeque::new());
+static IME_SESSION: AtomicU64 = AtomicU64::new(0);
+static IME_COMPOSING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn new_ime_session() -> u64 {
+    let session = IME_SESSION.fetch_add(1, Ordering::AcqRel) + 1;
+    match PENDING.lock() {
+        Ok(mut pending) => {
+            pending.retain(|item| matches!(item, TextInput::Key { .. }));
+        }
+        Err(_) => log::error!("gpui android: the text input queue is poisoned"),
+    }
+    IME_COMPOSING.store(false, Ordering::Release);
+    session
+}
+
+pub(super) fn is_composing() -> bool {
+    IME_COMPOSING.load(Ordering::Acquire)
+}
+
+pub(super) fn finish_composition(window: &super::window::AndroidWindowState) {
+    if !IME_COMPOSING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    window.unmark_text();
+    let session = new_ime_session();
+    super::reset_soft_keyboard_composition(session);
+}
 
 pub(super) fn enqueue_text_input(event: TextInput) {
+    if let Some(session) = event.session()
+        && session != IME_SESSION.load(Ordering::Acquire)
+    {
+        return;
+    }
     match PENDING.lock() {
         Ok(mut pending) => pending.push_back(event),
         Err(_) => {
@@ -73,32 +166,47 @@ pub(super) fn take_text_input() -> Option<TextInput> {
 }
 
 pub(super) fn dispatch_text(platform: &AndroidPlatformState, event: TextInput) {
+    if let Some(session) = event.session()
+        && session != IME_SESSION.load(Ordering::Acquire)
+    {
+        return;
+    }
     let Some(window) = platform.primary_window() else {
         return;
     };
     match event {
-        TextInput::Commit(text) => {
+        TextInput::Commit { text, .. } => {
             log::debug!("gpui android: IME committed {text:?}");
-            window.insert_text(&text);
+            IME_COMPOSING.store(false, Ordering::Release);
+            window.commit_text(&text);
         }
-        TextInput::SetComposing(text) => {
+        TextInput::SetComposing {
+            text,
+            selection_start,
+            selection_end,
+            ..
+        } => {
             log::debug!("gpui android: IME composing {text:?}");
-            window.set_composing_text(&text);
+            IME_COMPOSING.store(!text.is_empty(), Ordering::Release);
+            let start = selection_start.min(selection_end);
+            let end = selection_start.max(selection_end);
+            window.set_composing_text(&text, Some(start..end));
         }
-        TextInput::FinishComposing => {
+        TextInput::FinishComposing { .. } => {
             log::debug!("gpui android: IME finished composing");
+            IME_COMPOSING.store(false, Ordering::Release);
             window.unmark_text();
         }
-        TextInput::Delete { before, after } => {
-            log::debug!("gpui android: IME deleted {before} before, {after} after");
-            // The editor owns its text, so a deletion is expressed as the
-            // keystrokes that perform it rather than as a range edit.
-            for _ in 0..before {
-                send_keystroke(&window, "backspace");
-            }
-            for _ in 0..after {
-                send_keystroke(&window, "delete");
-            }
+        TextInput::Delete {
+            before,
+            after,
+            code_points,
+            ..
+        } => {
+            log::debug!(
+                "gpui android: IME deleted {before} before, {after} after (code_points={code_points})"
+            );
+            window.delete_surrounding_text(before, after, code_points);
         }
         TextInput::Key {
             key_code,
@@ -207,17 +315,20 @@ pub(super) fn answer_text_query(platform: &AndroidPlatformState) {
     TEXT_QUERY_ANSWERED.notify_all();
 }
 
-fn send_keystroke(window: &super::window::AndroidWindowState, key: &str) {
-    let keystroke = gpui::Keystroke {
-        modifiers: Modifiers::default(),
-        key: key.into(),
-        key_char: None,
-    };
-    window.key_down(keystroke.clone(), false);
-    window.key_up(keystroke);
-}
-
 fn handle_motion(platform: &AndroidPlatformState, event: &MotionEvent<'_>) -> InputStatus {
+    if is_mouse_motion(event) {
+        return handle_mouse_motion(platform, event);
+    }
+    if event.action() == MotionAction::Down {
+        // Flush queued IME edits and close any active composition before a tap
+        // can move the caret or switch focus.
+        while let Some(queued) = take_text_input() {
+            dispatch_text(platform, queued);
+        }
+        if let Some(window) = platform.primary_window() {
+            finish_composition(&window);
+        }
+    }
     let Some(window) = platform.primary_window() else {
         return InputStatus::Unhandled;
     };
@@ -235,6 +346,13 @@ fn handle_motion(platform: &AndroidPlatformState, event: &MotionEvent<'_>) -> In
         _ => return InputStatus::Unhandled,
     };
     let changed_index = event.pointer_index();
+    let touch_slop = f32::from(gpui::GestureTuning::default().touch_slop);
+    if matches!(
+        event.action(),
+        MotionAction::PointerDown | MotionAction::Cancel | MotionAction::Outside
+    ) {
+        TAP_CANDIDATE.with(|candidate| candidate.borrow_mut().cancel());
+    }
     // MotionEvent coordinates are device pixels, while GPUI lays the window out
     // in logical pixels, so a hit test done without this division lands at the
     // wrong element (or outside the window) on every scaled display.
@@ -247,21 +365,251 @@ fn handle_motion(platform: &AndroidPlatformState, event: &MotionEvent<'_>) -> In
         } else {
             common_phase
         };
+        let Some(touch_id) = TOUCH_IDS
+            .with(|allocator| allocator.borrow_mut().touch_id_for_event(pointer.pointer_id(), phase))
+        else {
+            continue;
+        };
         let position = point(
             px(pointer.x() / scale_factor),
             px(pointer.y() / scale_factor),
         );
+        let position_tuple = (f32::from(position.x), f32::from(position.y));
         // Android reports pressure normalized to the device maximum, matching
         // the 0..=1 range GPUI expects.
-        let force = Some(pointer.pressure().clamp(0.0, 1.0));
-        window.touch(
-            pointer.pointer_id() as u64,
-            phase,
-            position,
-            force.filter(|force| *force > 0.0),
-        );
+        let force = Some(pointer.pressure().clamp(0.0, 1.0)).filter(|force| *force > 0.0);
+
+        match phase {
+            TouchPhase::Started => {
+                if event.action() == MotionAction::Down {
+                    TAP_CANDIDATE.with(|candidate| {
+                        candidate
+                            .borrow_mut()
+                            .start(pointer.pointer_id(), position_tuple);
+                    });
+                }
+                window.touch(touch_id, phase, position, force);
+            }
+            TouchPhase::Moved => {
+                TAP_CANDIDATE.with(|candidate| {
+                    candidate.borrow_mut().move_pointer(
+                        pointer.pointer_id(),
+                        position_tuple,
+                        touch_slop,
+                    );
+                });
+                window.touch(touch_id, phase, position, force);
+            }
+            TouchPhase::Ended => {
+                let completes_tap = TAP_CANDIDATE.with(|candidate| {
+                    candidate
+                        .borrow_mut()
+                        .end(pointer.pointer_id(), position_tuple, touch_slop)
+                });
+                let show_count_before = window.soft_keyboard_show_count();
+                let dispatch_result = window.touch(touch_id, phase, position, force);
+                // Dismissing the keyboard via Back leaves the editor focused,
+                // so a subsequent tap inside it will not trigger FocusGained.
+                if completes_tap
+                    && !dispatch_result.default_prevented
+                    && window.soft_keyboard_show_count() == show_count_before
+                    && window.targets_text_input(position)
+                {
+                    window.show_soft_keyboard();
+                }
+            }
+            TouchPhase::Cancelled => {
+                TAP_CANDIDATE.with(|candidate| candidate.borrow_mut().cancel());
+                window.touch(touch_id, phase, position, force);
+            }
+        }
     }
     InputStatus::Handled
+}
+
+fn is_mouse_motion(event: &MotionEvent<'_>) -> bool {
+    if matches!(
+        event.action(),
+        MotionAction::HoverMove
+            | MotionAction::HoverEnter
+            | MotionAction::HoverExit
+            | MotionAction::Scroll
+            | MotionAction::ButtonPress
+            | MotionAction::ButtonRelease
+    ) {
+        return true;
+    }
+    if matches!(event.source(), Source::Mouse | Source::MouseRelative) {
+        return true;
+    }
+    event.pointer_count() > 0 && event.pointer_at_index(0).tool_type() == ToolType::Mouse
+}
+
+fn handle_mouse_motion(platform: &AndroidPlatformState, event: &MotionEvent<'_>) -> InputStatus {
+    if event.pointer_count() == 0 {
+        return InputStatus::Unhandled;
+    }
+    if matches!(
+        event.action(),
+        MotionAction::Down | MotionAction::ButtonPress
+    ) {
+        while let Some(queued) = take_text_input() {
+            dispatch_text(platform, queued);
+        }
+        if let Some(window) = platform.primary_window() {
+            finish_composition(&window);
+        }
+    }
+    let Some(window) = platform.primary_window() else {
+        return InputStatus::Unhandled;
+    };
+
+    let current_modifiers = modifiers(event.meta_state());
+    window.update_modifiers(current_modifiers, capslock(event.meta_state()));
+
+    let pointer = event.pointer_at_index(0);
+    let scale_factor = window.scale_factor().max(f32::EPSILON);
+    let position = point(
+        px(pointer.x() / scale_factor),
+        px(pointer.y() / scale_factor),
+    );
+    let position_tuple = (f32::from(position.x), f32::from(position.y));
+    let now = Instant::now();
+
+    match event.action() {
+        MotionAction::HoverEnter | MotionAction::HoverMove => {
+            let pressed = MOUSE_TRACKER
+                .with(|tracker| tracker.borrow().primary_pressed())
+                .map(to_gpui_button);
+            window.mouse_move(position, pressed, current_modifiers);
+        }
+        MotionAction::HoverExit => {
+            let pressed = MOUSE_TRACKER
+                .with(|tracker| tracker.borrow().primary_pressed())
+                .map(to_gpui_button);
+            window.mouse_exit(position, pressed, current_modifiers);
+        }
+        MotionAction::Scroll => {
+            const LINES_PER_NOTCH: f32 = 3.0;
+            let horizontal = pointer.axis_value(Axis::Hscroll);
+            let vertical = pointer.axis_value(Axis::Vscroll);
+            if horizontal != 0.0 || vertical != 0.0 {
+                let delta = if current_modifiers.shift && horizontal == 0.0 {
+                    ScrollDelta::Lines(point(vertical * LINES_PER_NOTCH, 0.0))
+                } else {
+                    ScrollDelta::Lines(point(
+                        -horizontal * LINES_PER_NOTCH,
+                        vertical * LINES_PER_NOTCH,
+                    ))
+                };
+                window.scroll_wheel(position, delta, current_modifiers);
+            }
+        }
+        MotionAction::ButtonPress => {
+            if let Some(button) = map_action_button(event.action_button())
+                && let Some(click_count) = MOUSE_TRACKER
+                    .with(|tracker| tracker.borrow_mut().press(button, position_tuple, now))
+            {
+                window.mouse_down(
+                    to_gpui_button(button),
+                    position,
+                    current_modifiers,
+                    click_count,
+                );
+            }
+        }
+        MotionAction::ButtonRelease => {
+            if let Some(button) = map_action_button(event.action_button())
+                && let Some(click_count) =
+                    MOUSE_TRACKER.with(|tracker| tracker.borrow_mut().release(button))
+            {
+                window.mouse_up(
+                    to_gpui_button(button),
+                    position,
+                    current_modifiers,
+                    click_count,
+                );
+            }
+        }
+        MotionAction::Down => {
+            for button in pressed_buttons(event.button_state()) {
+                if let Some(click_count) = MOUSE_TRACKER
+                    .with(|tracker| tracker.borrow_mut().press(button, position_tuple, now))
+                {
+                    window.mouse_down(
+                        to_gpui_button(button),
+                        position,
+                        current_modifiers,
+                        click_count,
+                    );
+                }
+            }
+        }
+        MotionAction::Move => {
+            let pressed = MOUSE_TRACKER
+                .with(|tracker| tracker.borrow().primary_pressed())
+                .map(to_gpui_button);
+            window.mouse_move(position, pressed, current_modifiers);
+        }
+        MotionAction::Up | MotionAction::Cancel | MotionAction::Outside => {
+            let released = MOUSE_TRACKER.with(|tracker| tracker.borrow_mut().release_all());
+            for (button, click_count) in released {
+                window.mouse_up(
+                    to_gpui_button(button),
+                    position,
+                    current_modifiers,
+                    click_count,
+                );
+            }
+        }
+        _ => return InputStatus::Unhandled,
+    }
+    InputStatus::Handled
+}
+
+fn map_action_button(button: Button) -> Option<PointerButton> {
+    match button {
+        Button::Primary => Some(PointerButton::Left),
+        Button::Secondary => Some(PointerButton::Right),
+        Button::Tertiary => Some(PointerButton::Middle),
+        Button::Back => Some(PointerButton::Back),
+        Button::Forward => Some(PointerButton::Forward),
+        _ => None,
+    }
+}
+
+fn pressed_buttons(state: ButtonState) -> Vec<PointerButton> {
+    let mut buttons = Vec::new();
+    if state.primary() {
+        buttons.push(PointerButton::Left);
+    }
+    if state.secondary() {
+        buttons.push(PointerButton::Right);
+    }
+    if state.teriary() {
+        buttons.push(PointerButton::Middle);
+    }
+    if state.back() {
+        buttons.push(PointerButton::Back);
+    }
+    if state.forward() {
+        buttons.push(PointerButton::Forward);
+    }
+    if buttons.is_empty() {
+        // Synthetic tools like `adb shell input mouse tap` omit ButtonState bits.
+        buttons.push(PointerButton::Left);
+    }
+    buttons
+}
+
+fn to_gpui_button(button: PointerButton) -> MouseButton {
+    match button {
+        PointerButton::Left => MouseButton::Left,
+        PointerButton::Right => MouseButton::Right,
+        PointerButton::Middle => MouseButton::Middle,
+        PointerButton::Back => MouseButton::Navigate(NavigationDirection::Back),
+        PointerButton::Forward => MouseButton::Navigate(NavigationDirection::Forward),
+    }
 }
 
 fn handle_key(platform: &AndroidPlatformState, event: &KeyEvent<'_>) -> InputStatus {

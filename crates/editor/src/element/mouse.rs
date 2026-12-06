@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use collections::HashMap;
 use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{
-    AnyElement, App, AvailableSpace, ClickEvent, Context, DispatchPhase, Element, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
-    ParentElement, Pixels, PressureStage, ScrollDelta, ScrollEvent, Window, anchored, deferred,
-    point, px,
+    AnyElement, App, AvailableSpace, ClickEvent, Context, DispatchPhase, Element, Entity,
+    LongPressEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent,
+    MousePressureEvent, MouseUpEvent, ParentElement, Pixels, PressureStage, ScrollDelta,
+    ScrollEvent, TouchPhase, Window, anchored, deferred, point, px,
 };
 use multi_buffer::MultiBufferRow;
 use project::DisableAiSettings;
@@ -475,6 +475,17 @@ impl EditorElement {
 
                         Self::mouse_moved(editor, event, &position_map, split_side, window, cx)
                     });
+                }
+            }
+        });
+
+        window.on_mouse_event({
+            let position_map = layout.position_map.clone();
+            let editor = self.editor.clone();
+
+            move |event: &LongPressEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    Self::long_press(&editor, event, &position_map, window, cx);
                 }
             }
         });
@@ -1049,44 +1060,8 @@ impl EditorElement {
 
         let point_for_position = position_map.point_for_position(event.position);
         let text_hitbox = &position_map.text_hitbox;
-
-        let scroll_delta = {
-            let text_bounds = text_hitbox.bounds;
-            let mut scroll_delta = gpui::Point::<f32>::default();
-            let vertical_margin = position_map.line_height.min(text_bounds.size.height / 3.0);
-            let top = text_bounds.origin.y + vertical_margin;
-            let bottom = text_bounds.bottom_left().y - vertical_margin;
-            if event.position.y < top {
-                scroll_delta.y = -scale_vertical_mouse_autoscroll_delta(top - event.position.y);
-            }
-            if event.position.y > bottom {
-                scroll_delta.y = scale_vertical_mouse_autoscroll_delta(event.position.y - bottom);
-            }
-
-            // We need horizontal width of text
-            let style = editor.style.clone().unwrap_or_default();
-            let font_id = window.text_system().resolve_font(&style.text.font());
-            let font_size = style.text.font_size.to_pixels(window.rem_size());
-            let em_width = window
-                .text_system()
-                .em_width(font_id, font_size)
-                .unwrap_or(font_size);
-
-            let scroll_margin_x = EditorSettings::get_global(cx).horizontal_scroll_margin;
-
-            let scroll_space: Pixels = scroll_margin_x * em_width;
-
-            let left = text_bounds.origin.x + scroll_space;
-            let right = text_bounds.top_right().x - scroll_space;
-
-            if event.position.x < left {
-                scroll_delta.x = -scale_horizontal_mouse_autoscroll_delta(left - event.position.x);
-            }
-            if event.position.x > right {
-                scroll_delta.x = scale_horizontal_mouse_autoscroll_delta(event.position.x - right);
-            }
-            scroll_delta
-        };
+        let scroll_delta =
+            Self::drag_scroll_delta(editor, event.position, position_map, window, cx);
 
         if !editor.has_pending_selection() {
             let drop_anchor = position_map
@@ -1165,6 +1140,120 @@ impl EditorElement {
                 window,
                 cx,
             );
+        }
+    }
+
+    fn drag_scroll_delta(
+        editor: &Editor,
+        position: gpui::Point<Pixels>,
+        position_map: &PositionMap,
+        window: &mut Window,
+        cx: &App,
+    ) -> gpui::Point<f32> {
+        let text_bounds = position_map.text_hitbox.bounds;
+        let mut scroll_delta = gpui::Point::<f32>::default();
+        let vertical_margin = position_map.line_height.min(text_bounds.size.height / 3.0);
+        let top = text_bounds.origin.y + vertical_margin;
+        let bottom = text_bounds.bottom_left().y - vertical_margin;
+        if position.y < top {
+            scroll_delta.y = -scale_vertical_mouse_autoscroll_delta(top - position.y);
+        }
+        if position.y > bottom {
+            scroll_delta.y = scale_vertical_mouse_autoscroll_delta(position.y - bottom);
+        }
+
+        let style = editor.style.clone().unwrap_or_default();
+        let font_id = window.text_system().resolve_font(&style.text.font());
+        let font_size = style.text.font_size.to_pixels(window.rem_size());
+        let em_width = window
+            .text_system()
+            .em_width(font_id, font_size)
+            .unwrap_or(font_size);
+
+        let scroll_margin_x = EditorSettings::get_global(cx).horizontal_scroll_margin;
+        let scroll_space: Pixels = scroll_margin_x * em_width;
+
+        let left = text_bounds.origin.x + scroll_space;
+        let right = text_bounds.top_right().x - scroll_space;
+
+        if position.x < left {
+            scroll_delta.x = -scale_horizontal_mouse_autoscroll_delta(left - position.x);
+        }
+        if position.x > right {
+            scroll_delta.x = scale_horizontal_mouse_autoscroll_delta(position.x - right);
+        }
+        scroll_delta
+    }
+
+    fn long_press(
+        editor_entity: &Entity<Editor>,
+        event: &LongPressEvent,
+        position_map: &PositionMap,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match event.phase {
+            TouchPhase::Started => {
+                if window.default_prevented() || !position_map.text_hitbox.is_hovered(window) {
+                    return;
+                }
+                let point_for_position = position_map.point_for_position(event.start_position);
+                editor_entity.update(cx, |editor, cx| {
+                    editor.selection_drag_state = SelectionDragState::None;
+                    editor.select(
+                        SelectPhase::Begin {
+                            position: point_for_position.nearest_valid,
+                            add: false,
+                            click_count: 2,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                window.capture_long_press(editor_entity);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            TouchPhase::Moved => {
+                if !window.has_long_press_capture(editor_entity) {
+                    return;
+                }
+                editor_entity.update(cx, |editor, cx| {
+                    if editor.has_pending_selection() && !editor.has_autoscroll_request() {
+                        let point_for_position = position_map.point_for_position(event.position);
+                        let scroll_delta = Self::drag_scroll_delta(
+                            editor,
+                            event.position,
+                            position_map,
+                            window,
+                            cx,
+                        );
+                        editor.select(
+                            SelectPhase::Update {
+                                position: point_for_position.nearest_valid,
+                                goal_column: point_for_position.exact_unclipped.column(),
+                                scroll_delta,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                });
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if !window.has_long_press_capture(editor_entity) {
+                    return;
+                }
+                editor_entity.update(cx, |editor, cx| {
+                    if editor.has_pending_selection() {
+                        editor.select(SelectPhase::End, window, cx);
+                    }
+                });
+                window.prevent_default();
+                cx.stop_propagation();
+            }
         }
     }
 

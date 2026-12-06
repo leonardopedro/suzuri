@@ -306,6 +306,7 @@ impl ApplicationMenu {
 
     pub fn all_menus_shown(&self, cx: &mut Context<Self>) -> bool {
         show_menus(cx)
+            || cfg!(target_os = "android")
             || self.entries.iter().any(|entry| entry.handle.is_deployed())
             || self.pending_menu_open.is_some()
             // In accessible mode, keep the full menu bar expanded so every menu

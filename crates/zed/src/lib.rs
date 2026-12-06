@@ -832,6 +832,8 @@ fn main_run(args: Args) {
         notifications::init(app_state.client.clone(), app_state.user_store.clone(), cx);
         #[cfg(not(target_os = "android"))]
         collab_ui::init(&app_state, cx);
+        #[cfg(target_os = "android")]
+        title_bar::init(cx);
         git_ui::init(cx);
         feedback::init(cx);
         markdown_preview::init(cx);

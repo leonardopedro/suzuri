@@ -7713,6 +7713,7 @@ dependencies = [
  "libc",
  "log",
  "ndk",
+ "ndk-sys",
  "parking_lot",
  "raw-window-handle",
  "uuid",

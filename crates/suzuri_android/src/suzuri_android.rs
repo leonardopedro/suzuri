@@ -114,21 +114,53 @@ mod entry {
 
     /// Connects GPUI's soft keyboard requests to the activity's Java methods.
     ///
-    /// The activity owns the view that carries the `InputConnection`, so raising
-    /// and dismissing the keyboard has to go through it. The handler runs on the
-    /// thread that asks for the keyboard, which is not the Java thread, so it
-    /// attaches before calling in.
+    /// The activity owns the `EditText` that carries the `InputConnection`, so
+    /// raising, dismissing, and resetting composition go through it.
     fn install_soft_keyboard(app: &AndroidApp) {
-        // Raw pointers are not `Send`, and the handler outlives this call, so
-        // the addresses travel as integers and are only used while the activity
-        // is alive.
-        let vm = app.vm_as_ptr() as usize;
-        let activity = app.activity_as_ptr() as usize;
-        gpui_android::set_soft_keyboard_handler(move |show| {
-            if let Err(error) = call_soft_keyboard(vm, activity, show) {
-                log::error!("cannot change the soft keyboard state: {error}");
-            }
+        gpui_android::set_soft_keyboard_bridge(ActivitySoftKeyboard {
+            vm: app.vm_as_ptr() as usize,
+            activity: app.activity_as_ptr() as usize,
         });
+    }
+
+    struct ActivitySoftKeyboard {
+        vm: usize,
+        activity: usize,
+    }
+
+    enum SoftKeyboardAction {
+        Show,
+        Hide,
+        ResetComposition,
+    }
+
+    impl gpui_android::SoftKeyboardBridge for ActivitySoftKeyboard {
+        fn show(&self, session: u64) {
+            if let Err(error) =
+                call_soft_keyboard(self.vm, self.activity, SoftKeyboardAction::Show, session)
+            {
+                log::error!("cannot show the soft keyboard: {error}");
+            }
+        }
+
+        fn hide(&self, session: u64) {
+            if let Err(error) =
+                call_soft_keyboard(self.vm, self.activity, SoftKeyboardAction::Hide, session)
+            {
+                log::error!("cannot hide the soft keyboard: {error}");
+            }
+        }
+
+        fn reset_composition(&self, session: u64) {
+            if let Err(error) = call_soft_keyboard(
+                self.vm,
+                self.activity,
+                SoftKeyboardAction::ResetComposition,
+                session,
+            ) {
+                log::error!("cannot reset IME composition: {error}");
+            }
+        }
     }
 
     /// Connects GPUI's clipboard reads and writes to the activity's Java methods.
@@ -397,7 +429,7 @@ mod entry {
         let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
         vm.attach_current_thread(|env| {
             let class = activity_class(env, activity)?;
-            let path = env.new_string(path.to_string_lossy().into_owned())?;
+            let path = env.new_string(path.to_string_lossy().as_ref())?;
             let uri = env.new_string(uri)?;
             env.call_static_method(
                 class,
@@ -586,28 +618,28 @@ mod entry {
         })
     }
 
-    fn call_soft_keyboard(vm: usize, activity: usize, show: bool) -> jni::errors::Result<()> {
+    fn call_soft_keyboard(
+        vm: usize,
+        activity: usize,
+        action: SoftKeyboardAction,
+        session: u64,
+    ) -> jni::errors::Result<()> {
         // SAFETY: both addresses belong to the activity serving this process.
         let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
         vm.attach_current_thread(|env| {
             let class = activity_class(env, activity)?;
-            if show {
-                env.call_static_method(
-                    class,
-                    jni::jni_str!("showSoftKeyboard"),
-                    jni::jni_sig!(() -> void),
-                    &[],
-                )?
-                .v()
-            } else {
-                env.call_static_method(
-                    class,
-                    jni::jni_str!("hideSoftKeyboard"),
-                    jni::jni_sig!(() -> void),
-                    &[],
-                )?
-                .v()
-            }
+            let method = match action {
+                SoftKeyboardAction::Show => jni::jni_str!("showSoftKeyboard"),
+                SoftKeyboardAction::Hide => jni::jni_str!("hideSoftKeyboard"),
+                SoftKeyboardAction::ResetComposition => jni::jni_str!("resetComposition"),
+            };
+            env.call_static_method(
+                class,
+                method,
+                jni::jni_sig!((jlong) -> void),
+                &[jni::objects::JValue::Long(session as jni::sys::jlong)],
+            )?
+            .v()
         })
     }
 
@@ -775,10 +807,11 @@ fn jni_entry<'local>(
 pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeCommitText<'local>(
     unowned_env: jni::EnvUnowned<'local>,
     _class: jni::objects::JClass<'local>,
+    session: jni::sys::jlong,
     text: jni::objects::JString<'local>,
 ) {
     jni_entry(unowned_env, |env| {
-        gpui_android::commit_text(text.try_to_string(env)?);
+        gpui_android::commit_text(session.max(0) as u64, text.try_to_string(env)?);
         Ok(())
     });
 }
@@ -827,10 +860,18 @@ pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeGetTextAfterCursor<'
 pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeSetComposingText<'local>(
     unowned_env: jni::EnvUnowned<'local>,
     _class: jni::objects::JClass<'local>,
+    session: jni::sys::jlong,
     text: jni::objects::JString<'local>,
+    selection_start: jni::sys::jint,
+    selection_end: jni::sys::jint,
 ) {
     jni_entry(unowned_env, |env| {
-        gpui_android::set_composing_text(text.try_to_string(env)?);
+        gpui_android::set_composing_text(
+            session.max(0) as u64,
+            text.try_to_string(env)?,
+            selection_start,
+            selection_end,
+        );
         Ok(())
     });
 }
@@ -840,9 +881,10 @@ pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeSetComposingText<'lo
 pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeFinishComposingText<'local>(
     unowned_env: jni::EnvUnowned<'local>,
     _class: jni::objects::JClass<'local>,
+    session: jni::sys::jlong,
 ) {
     jni_entry(unowned_env, |_env| {
-        gpui_android::finish_composing_text();
+        gpui_android::finish_composing_text(session.max(0) as u64);
         Ok(())
     });
 }
@@ -852,11 +894,18 @@ pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeFinishComposingText<
 pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeDeleteSurroundingText<'local>(
     unowned_env: jni::EnvUnowned<'local>,
     _class: jni::objects::JClass<'local>,
+    session: jni::sys::jlong,
     before_length: jni::sys::jint,
     after_length: jni::sys::jint,
+    code_points: jni::sys::jboolean,
 ) {
     jni_entry(unowned_env, |_env| {
-        gpui_android::delete_surrounding_text(before_length, after_length);
+        gpui_android::delete_surrounding_text(
+            session.max(0) as u64,
+            before_length,
+            after_length,
+            code_points,
+        );
         Ok(())
     });
 }
@@ -918,6 +967,29 @@ pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeKeyEvent<'local>(
 ) {
     jni_entry(unowned_env, |_env| {
         gpui_android::send_key_event(key_code, down, meta_state);
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_suzuri_SuzuriActivity_nativeWindowInsetsChanged<'local>(
+    unowned_env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    safe_left: jni::sys::jint,
+    safe_top: jni::sys::jint,
+    safe_right: jni::sys::jint,
+    safe_bottom: jni::sys::jint,
+    ime_left: jni::sys::jint,
+    ime_top: jni::sys::jint,
+    ime_right: jni::sys::jint,
+    ime_bottom: jni::sys::jint,
+) {
+    jni_entry(unowned_env, |_env| {
+        gpui_android::update_window_insets(
+            [safe_left, safe_top, safe_right, safe_bottom],
+            [ime_left, ime_top, ime_right, ime_bottom],
+        );
         Ok(())
     });
 }

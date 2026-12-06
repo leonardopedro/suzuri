@@ -74,16 +74,21 @@ What the crate does:
 
 - `ALooper` run loop on the `android_main` thread, with foreground work queued
   onto it and background work on a small thread pool, so GPUI's executors work
-  unchanged.
+  unchanged. Frame delivery is paced by an `AChoreographer` vsync thread and
+  `FramePacer` so animations and flings match the display refresh rate instead
+  of spinning under `Mailbox` presentation.
 - Surface lifecycle across activity recreation: the renderer is created once and
   `WgpuRenderer::unconfigure_surface`/`replace_surface` move it between native
   windows, keeping the device, pipelines, and glyph atlas.
-- Touch input for every pointer, which GPUI recognizes into taps, scrolls, long
-  presses, and drags. `MotionEvent` coordinates are device pixels, so they are
-  divided by the window's scale factor before they reach GPUI's logical layout;
-  without that, hit testing lands on the wrong element on every scaled display.
-  Hardware key events carry modifier and capslock state, and the system back
-  action goes through `set_back_handler`/`set_back_enabled`.
+- Touch input for every pointer with monotonic `TouchId` allocation so reused
+  NDK pointer IDs never collide, which GPUI recognizes into taps, scrolls, long
+  presses, and drags. `Platform::gestures()` supplies `ScrollPhysics::android()`
+  so post-release momentum follows AOSP's `OverScroller` friction spline.
+  `MotionEvent` coordinates are device pixels, so they are divided by the
+  window's scale factor before they reach GPUI's logical layout; without that,
+  hit testing lands on the wrong element on every scaled display. Hardware key
+  events carry modifier and capslock state, and the system back action goes
+  through `set_back_handler`/`set_back_enabled`.
 - Window resize, safe-area/IME inset hooks, appearance from the night-mode
   configuration, and frame requests paced by the activity.
 
@@ -204,24 +209,33 @@ things the native activity cannot provide on its own.
 ### Soft keyboard
 
 `app.suzuri.SuzuriActivity` extends `android.app.NativeActivity` and adds an
-invisible, focusable `View` to the window. `InputMethodManager` asks the focused
-view for an `InputConnection`, and that connection forwards what the IME does to
-the native editor through static native methods:
+invisible, focusable `EditText` (`InputProxy`) to the window.
+`InputMethodManager` asks the focused view for an `InputConnection` (wrapped
+in an `InputConnectionWrapper`), which stages multistage composition and batch
+edits locally before forwarding them to the native editor through session-tagged
+static native methods:
 
-- `commitText` and `setComposingText` become `replace_text_in_range` and
-  `replace_and_mark_text_in_range` on the focused `InputHandler`, so committed
-  text and composing text (pinyin candidates, autocorrect previews) both arrive.
-- `deleteSurroundingText` becomes the backspace and delete keystrokes the editor
-  already handles, since the editor owns its text and its selection.
-- `sendKeyEvent` and the view's own `onKeyDown`/`onKeyUp` become GPUI key events,
-  because a focused Java view otherwise hides hardware keys from the native
-  input queue.
+- `setComposingText`, `setComposingRegion`, `finishComposingText`, `commitText`,
+  `setSelection`, and `beginBatchEdit`/`endBatchEdit` drive `InputProxy`'s
+  editable buffer and emit `replace_and_mark_text_in_range`,
+  `replace_text_in_range`, and `unmark_text` on the focused `InputHandler`, so
+  committed text, cursor placement within composing runs, and composing text
+  (pinyin candidates, autocorrect previews) all arrive cleanly.
+- `deleteSurroundingText` and `deleteSurroundingTextInCodePoints` either edit
+  active composing text locally or query a bounded window around the caret and
+  delete exact UTF-16 vs. Unicode code-point counts while rounding outward
+  across surrogate pairs.
+- `sendKeyEvent` and the proxy's `onKeyDown`/`onKeyUp` forward hardware keys to
+  GPUI (except when `KEYCODE_DEL` is editing active composing text inside the
+  proxy), and `performEditorAction` commits composition and either hides the
+  keyboard on `IME_ACTION_DONE` or dispatches Enter.
 
 GPUI's `PlatformWindow::show_soft_keyboard`/`hide_soft_keyboard` go through
-`gpui_android::set_soft_keyboard_handler`, which `crates/suzuri_android` wires to
-`SuzuriActivity.showSoftKeyboard`/`hideSoftKeyboard`. The IME calls those from
-the Java thread while window state lives on the run loop's thread, so text is
-queued in `gpui_android` and applied between `poll_events` iterations.
+`gpui_android::set_soft_keyboard_bridge`, which `crates/suzuri_android` wires to
+`SuzuriActivity.showSoftKeyboard`/`hideSoftKeyboard`/`resetComposition` with
+session IDs. The IME calls those from the Java thread while window state lives
+on the run loop's thread, so text is queued in `gpui_android` and applied
+between `poll_events` iterations (and flushed before `MotionAction::Down`).
 
 Three details make the connection work at all:
 
@@ -285,6 +299,14 @@ skipped, and the CJK collections are the reason that limit has to clear 24 MB:
 24 MB, so an 8 MB cap turned every Chinese, Japanese, and Korean character in
 the editor into a missing glyph box even though the IME's own candidate bar
 rendered them fine.
+
+On Android 13+, `/system/fonts/NotoColorEmoji.ttf` uses `COLR` v1 outlines,
+which `swash` cannot rasterize. The font loader checks `font_has_cbdt_tables`
+and skips a system `NotoColorEmoji.ttf` that lacks `CBDT` tables, falling back
+to `assets/fonts/NotoColorEmoji.ttf` via the NDK `AAssetManager`. Pass
+`--emoji-font` (or `SUZURI_ANDROID_EMOJI_FONT`) to `script/package-apk` to
+bundle a CBDT `NotoColorEmoji.ttf` uncompressed (`-0 ttf`); the release workflow
+downloads Google's Noto Color Emoji v2.047 release and verifies its SHA-256.
 
 ### Clipboard
 
@@ -383,18 +405,13 @@ the first extension installs over HTTPS.
    `adb shell content call --uri content://com.emthin.pad.ime --method compose
    --arg <text>` (and `finish`/`commit`), and it replaces the pending run in
    place as the string grows, renders CJK through the bundled fonts, and commits
-   an emoji as one character — a blank one, since no emoji font ships. What is
-   still untested is a real pinyin IME on the touch path: taps injected with
+   an emoji as one character. With the CBDT `NotoColorEmoji.ttf` asset bundled
+   (`--emoji-font`), emoji render in color on Android 13+ as well. What is still
+   untested is a real pinyin IME on the touch path: taps injected with
    `adb shell input tap` never reached Shiyu's keyboard in Waydroid, so its
    candidate bar could not be driven. Text Shiyu commits does land (`年` arrives
    and backspace removes it), so only the composition preview is unobserved
    with a real IME.
-3. `deleteSurroundingText` and `deleteSurroundingTextInCodePoints` share one
-   native entry point and both are replayed as that many backspaces, although
-   Android counts the first in UTF-16 units and the second in code points, and a
-   backspace removes a grapheme. The counts therefore only agree while the text
-   is one code unit per grapheme; the AOSP keyboard's backspace arrives as a key
-   event instead, so nothing tested here has reached the path.
 
 ### Not implemented in the backend yet
 
@@ -403,16 +420,19 @@ the first extension installs over HTTPS.
 
 ## Licensing
 
-`crates/gpui_android` is original code under this repository's Apache-2.0/GPL-3.0
-terms, so no third-party notice is required for it.
+`crates/gpui_android` is mostly original code under this repository's
+Apache-2.0/GPL-3.0 terms. `crates/gpui_android/src/frame_pacer.rs`,
+`crates/gpui_android/src/android/frame_source.rs`,
+`crates/gpui_android/src/android_helpers.rs`, and the `InputProxy` IME bridge in
+`crates/zed/android/java/app/suzuri/SuzuriActivity.java` include code adapted
+from [gpui-mobile](https://github.com/itsbalamurali/gpui-mobile) (Copyright
+Balamurali Pandranki) under its Apache-2.0 license option, with attribution and
+modification notices preserved in those files.
+
+If `--emoji-font` bundles Google's `NotoColorEmoji.ttf`, that font is licensed
+under `OFL-1.1`.
 
 `crates/zed/android/java/org/rustls/platformverifier` is derived from
 `rustls-platform-verifier`'s Android component, which is dual licensed
 `MIT OR Apache-2.0`; the source files carry a header recording that. The Java
 port is only consumed through that crate's documented JNI contract.
-
-If gpui-mobile code is ever copied in, note that it is offered under
-`GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0`. Suzuri is
-GPL-3.0-or-later/Apache-2.0, so the GPL option is compatible, but vendoring
-requires keeping its copyright notices and license texts alongside the adapted
-files and recording that they were modified.

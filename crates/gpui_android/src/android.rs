@@ -7,16 +7,21 @@
 mod application;
 mod dispatcher;
 mod display;
+mod frame_source;
 mod input;
 pub(super) mod platform;
 mod window;
 
 use futures::channel::oneshot;
+use parking_lot::Mutex;
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub use application::install_app;
@@ -76,24 +81,38 @@ pub fn current_platform(_headless: bool) -> Rc<dyn gpui::Platform> {
 
 /// Inserts text a soft keyboard committed, such as the result of tapping a
 /// key or accepting a suggestion.
-pub fn commit_text(text: String) {
-    input::enqueue_text_input(input::TextInput::Commit(text));
+pub fn commit_text(session: u64, text: String) {
+    input::enqueue_text_input(input::TextInput::Commit { session, text });
 }
 
 /// Shows the text an IME is still composing, such as a pinyin candidate.
-pub fn set_composing_text(text: String) {
-    input::enqueue_text_input(input::TextInput::SetComposing(text));
+pub fn set_composing_text(
+    session: u64,
+    text: String,
+    selection_start: i32,
+    selection_end: i32,
+) {
+    let start = selection_start.max(0) as usize;
+    let end = selection_end.max(0) as usize;
+    input::enqueue_text_input(input::TextInput::SetComposing {
+        session,
+        text,
+        selection_start: start.min(end),
+        selection_end: start.max(end),
+    });
 }
 
-pub fn finish_composing_text() {
-    input::enqueue_text_input(input::TextInput::FinishComposing);
+pub fn finish_composing_text(session: u64) {
+    input::enqueue_text_input(input::TextInput::FinishComposing { session });
 }
 
 /// Deletes text around the cursor on behalf of an IME.
-pub fn delete_surrounding_text(before: i32, after: i32) {
+pub fn delete_surrounding_text(session: u64, before: i32, after: i32, code_points: bool) {
     input::enqueue_text_input(input::TextInput::Delete {
+        session,
         before: before.max(0) as usize,
         after: after.max(0) as usize,
+        code_points,
     });
 }
 
@@ -117,16 +136,24 @@ pub fn send_key_event(key_code: i32, down: bool, meta_state: i32) {
     });
 }
 
-static SOFT_KEYBOARD: OnceLock<Box<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
+/// Controls the host's soft keyboard and composition session.
+///
+/// The Java side owns the `EditText` that carries the `InputConnection`, so
+/// only the host can raise, dismiss, or reset it.
+pub trait SoftKeyboardBridge: Send + Sync {
+    fn show(&self, session: u64);
+
+    fn hide(&self, session: u64);
+
+    fn reset_composition(&self, session: u64);
+}
+
+static SOFT_KEYBOARD: OnceLock<Box<dyn SoftKeyboardBridge>> = OnceLock::new();
 
 /// Installs the host's soft keyboard controller.
-///
-/// The Java side owns the view that carries the `InputConnection`, so only the
-/// host knows how to raise it. The handler is called with `true` to show the
-/// keyboard and `false` to hide it.
-pub fn set_soft_keyboard_handler(handler: impl Fn(bool) + Send + Sync + 'static) {
-    if SOFT_KEYBOARD.set(Box::new(handler)).is_err() {
-        log::warn!("gpui android: a soft keyboard handler is already installed");
+pub fn set_soft_keyboard_bridge(bridge: impl SoftKeyboardBridge + 'static) {
+    if SOFT_KEYBOARD.set(Box::new(bridge)).is_err() {
+        log::warn!("gpui android: a soft keyboard bridge is already installed");
     }
 }
 
@@ -255,24 +282,62 @@ pub(super) fn key_character(key_code: u32, meta_state: u32, device_id: i32) -> O
     Some(character)
 }
 
-pub(super) fn show_soft_keyboard(show: bool) {
-    if let Some(handler) = SOFT_KEYBOARD.get() {
-        handler(show);
+pub(super) fn show_soft_keyboard(session: u64) {
+    if let Some(bridge) = SOFT_KEYBOARD.get() {
+        bridge.show(session);
         return;
     }
-    // Without a host handler, android-activity can still raise the keyboard for
+    // Without a host bridge, android-activity can still raise the keyboard for
     // the decor view, which lets a system IME cover the screen even though it
     // cannot reach a text field.
     match application::current_app() {
-        Some(app) => {
-            if show {
-                app.show_soft_input(true);
-            } else {
-                app.hide_soft_input(false);
-            }
-        }
+        Some(app) => app.show_soft_input(true),
         None => log::warn!("gpui android: cannot control the soft keyboard without an activity"),
     }
+}
+
+pub(super) fn hide_soft_keyboard(session: u64) {
+    if let Some(bridge) = SOFT_KEYBOARD.get() {
+        bridge.hide(session);
+        return;
+    }
+    match application::current_app() {
+        Some(app) => app.hide_soft_input(false),
+        None => log::warn!("gpui android: cannot control the soft keyboard without an activity"),
+    }
+}
+
+pub(super) fn reset_soft_keyboard_composition(session: u64) {
+    if let Some(bridge) = SOFT_KEYBOARD.get() {
+        bridge.reset_composition(session);
+    }
+}
+
+static WINDOW_INSETS: Mutex<([i32; 4], [i32; 4])> = Mutex::new(([0; 4], [0; 4]));
+static WINDOW_INSETS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub fn update_window_insets(safe_area: [i32; 4], ime: [i32; 4]) {
+    let mut stored = WINDOW_INSETS.lock();
+    if *stored == (safe_area, ime) {
+        return;
+    }
+    *stored = (safe_area, ime);
+    drop(stored);
+    WINDOW_INSETS_DIRTY.store(true, Ordering::Release);
+    if let Some(waker) = platform::dispatcher().and_then(|dispatcher| dispatcher.waker()) {
+        waker.wake();
+    }
+}
+
+pub(super) fn latest_window_insets() -> ([i32; 4], [i32; 4]) {
+    *WINDOW_INSETS.lock()
+}
+
+pub(super) fn take_window_insets_update() -> Option<([i32; 4], [i32; 4])> {
+    if !WINDOW_INSETS_DIRTY.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    Some(*WINDOW_INSETS.lock())
 }
 
 /// Routes `log::*` output to logcat. Safe to call more than once.

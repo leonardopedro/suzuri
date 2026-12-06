@@ -4,21 +4,23 @@
 //! the renderer is created once and its surface is torn down and rebuilt across
 //! activity recreation. Everything else in the window is process-lived state.
 
-use super::{AndroidDisplay, CallbackSlot, dispatcher::AndroidDispatcher};
+use super::{AndroidDisplay, CallbackSlot};
 use anyhow::{Context as _, anyhow};
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, Bounds, Capslock, DevicePixels, DispatchEventResult,
-    KeyDownEvent, KeyUpEvent, Modifiers, Pixels, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, Scene, Size, TextInputStateChange, TouchEvent, TouchPhase,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams,
-    WindowVisibility, px,
+    AnyWindowHandle, AppLifecyclePhase, Bounds, Capslock, DevicePixels, DispatchEventResult, Edges,
+    KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    Scene, ScrollDelta, ScrollEvent, ScrollSource, Size, TextInputStateChange, TouchEvent,
+    TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets,
+    WindowParams, WindowVisibility, px,
 };
 use gpui_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, HasDisplayHandle, HasWindowHandle};
 use std::{
     cell::{Cell, RefCell},
+    ops::Range,
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -57,7 +59,6 @@ impl AndroidWindow {
     pub(super) fn new(
         handle: AnyWindowHandle,
         _options: WindowParams,
-        dispatcher: Arc<AndroidDispatcher>,
         gpu_context: GpuContext,
         native_window: NativeWindow,
         scale_factor: f32,
@@ -74,10 +75,10 @@ impl AndroidWindow {
             origin: Point::default(),
             size: to_logical_size(drawable_size, scale_factor),
         };
+        let (safe_area, ime) = super::latest_window_insets();
         Ok(Self {
             state: Rc::new(AndroidWindowState {
                 handle,
-                dispatcher,
                 gpu_context,
                 native_window: RefCell::new(Some(native_window)),
                 renderer: RefCell::new(Some(renderer)),
@@ -113,8 +114,12 @@ impl AndroidWindow {
                 visual_viewport_changed: CallbackSlot::default(),
                 back_handler: CallbackSlot::default(),
                 back_enabled: Cell::new(false),
-                insets: RefCell::new(WindowInsets::default()),
+                raw_insets: Cell::new((safe_area, ime)),
+                insets: RefCell::new(window_insets_from_raw(safe_area, ime, scale_factor)),
+                insets_changed: CallbackSlot::default(),
                 ime_bounds: Cell::new(Bounds::default()),
+                in_text_input: Cell::new(false),
+                soft_keyboard_show_count: Cell::new(0),
             }),
         })
     }
@@ -126,7 +131,6 @@ impl AndroidWindow {
 
 pub(super) struct AndroidWindowState {
     handle: AnyWindowHandle,
-    dispatcher: Arc<AndroidDispatcher>,
     gpu_context: GpuContext,
     native_window: RefCell<Option<NativeWindow>>,
     renderer: RefCell<Option<WgpuRenderer>>,
@@ -162,8 +166,12 @@ pub(super) struct AndroidWindowState {
     visual_viewport_changed: CallbackSlot<Box<dyn FnMut()>>,
     back_handler: CallbackSlot<Box<dyn FnMut()>>,
     back_enabled: Cell<bool>,
+    raw_insets: Cell<([i32; 4], [i32; 4])>,
     insets: RefCell<WindowInsets>,
+    insets_changed: CallbackSlot<Box<dyn FnMut(WindowInsets)>>,
     ime_bounds: Cell<Bounds<Pixels>>,
+    in_text_input: Cell<bool>,
+    soft_keyboard_show_count: Cell<u64>,
 }
 
 impl AndroidWindowState {
@@ -173,6 +181,14 @@ impl AndroidWindowState {
 
     pub(super) fn is_active(&self) -> bool {
         self.is_active.get()
+    }
+
+    pub(super) fn has_surface(&self) -> bool {
+        !self.closed.get() && self.native_window.borrow().is_some()
+    }
+
+    pub(super) fn mark_frame_pending(&self) {
+        self.frame_pending.set(true);
     }
 
     pub(super) fn display(&self) -> Rc<AndroidDisplay> {
@@ -188,6 +204,22 @@ impl AndroidWindowState {
             return;
         }
         self.update_geometry(self.drawable_size.get());
+        let (safe_area, ime) = self.raw_insets.get();
+        self.set_raw_insets(safe_area, ime);
+    }
+
+    pub(super) fn set_raw_insets(&self, safe_area: [i32; 4], ime: [i32; 4]) {
+        self.raw_insets.set((safe_area, ime));
+        let next = window_insets_from_raw(safe_area, ime, self.scale_factor.get());
+        let mut current = self.insets.borrow_mut();
+        if *current == next {
+            return;
+        }
+        *current = next.clone();
+        drop(current);
+        self.insets_changed.with(|callback| callback(next));
+        self.visual_viewport_changed.with(|callback| callback());
+        self.request_frame();
     }
 
     /// Recreates the GPU surface for a native window the activity just created
@@ -233,6 +265,7 @@ impl AndroidWindowState {
         self.native_window.replace(Some(native_window));
         self.update_geometry(drawable_size);
         self.frame_pending.set(true);
+        super::frame_source::resume();
     }
 
     /// Drops the GPU surface while keeping the renderer's device and atlas, so
@@ -263,7 +296,7 @@ impl AndroidWindowState {
         let size = bounds.size;
         self.resize.with(|callback| callback(size, scale_factor));
         self.visual_viewport_changed.with(|callback| callback());
-        self.frame_pending.set(true);
+        self.request_frame();
     }
 
     pub(super) fn set_active(&self, active: bool) {
@@ -271,7 +304,7 @@ impl AndroidWindowState {
             return;
         }
         self.active_status_change.with(|callback| callback(active));
-        self.frame_pending.set(true);
+        self.request_frame();
     }
 
     pub(super) fn set_visibility(&self, visibility: WindowVisibility) {
@@ -284,9 +317,7 @@ impl AndroidWindowState {
 
     pub(super) fn request_frame(&self) {
         self.frame_pending.set(true);
-        if let Some(waker) = self.dispatcher.waker() {
-            waker.wake();
-        }
+        super::frame_source::schedule_frame();
     }
 
     /// Delivers a queued frame request to GPUI, which draws from the callback.
@@ -309,7 +340,13 @@ impl AndroidWindowState {
         self.input.with(|callback| callback(event)).unwrap_or_default()
     }
 
-    pub(super) fn touch(&self, id: u64, phase: TouchPhase, position: Point<Pixels>, force: Option<f32>) {
+    pub(super) fn touch(
+        &self,
+        id: u64,
+        phase: TouchPhase,
+        position: Point<Pixels>,
+        force: Option<f32>,
+    ) -> DispatchEventResult {
         self.mouse_position.set(position);
         self.handle_input(gpui::PlatformInput::Touch(TouchEvent {
             id: gpui::TouchId(id),
@@ -317,6 +354,114 @@ impl AndroidWindowState {
             position,
             predicted_position: None,
             force,
+        }))
+    }
+
+    pub(super) fn soft_keyboard_show_count(&self) -> u64 {
+        self.soft_keyboard_show_count.get()
+    }
+
+    pub(super) fn show_soft_keyboard(&self) {
+        self.soft_keyboard_show_count
+            .set(self.soft_keyboard_show_count.get().wrapping_add(1));
+        let session = super::input::new_ime_session();
+        super::show_soft_keyboard(session);
+    }
+
+    pub(super) fn targets_text_input(&self, position: Point<Pixels>) -> bool {
+        let mut targets = false;
+        self.with_input_handler(|handler| {
+            targets = handler.query_accepts_text_input()
+                && handler
+                    .element_bounds()
+                    .is_some_and(|bounds| bounds.contains(&position));
+        });
+        targets
+    }
+
+    pub(super) fn set_hovered(&self, hovered: bool) {
+        if self.is_hovered.replace(hovered) == hovered {
+            return;
+        }
+        self.hover_status_change.with(|callback| callback(hovered));
+    }
+
+    pub(super) fn mouse_down(
+        &self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        click_count: usize,
+    ) {
+        self.mouse_position.set(position);
+        self.set_hovered(true);
+        self.handle_input(gpui::PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        }));
+    }
+
+    pub(super) fn mouse_up(
+        &self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        click_count: usize,
+    ) {
+        self.mouse_position.set(position);
+        self.handle_input(gpui::PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+        }));
+    }
+
+    pub(super) fn mouse_move(
+        &self,
+        position: Point<Pixels>,
+        pressed_button: Option<MouseButton>,
+        modifiers: Modifiers,
+    ) {
+        self.mouse_position.set(position);
+        self.set_hovered(true);
+        self.handle_input(gpui::PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button,
+            modifiers,
+        }));
+    }
+
+    pub(super) fn mouse_exit(
+        &self,
+        position: Point<Pixels>,
+        pressed_button: Option<MouseButton>,
+        modifiers: Modifiers,
+    ) {
+        self.set_hovered(false);
+        self.handle_input(gpui::PlatformInput::MouseExited(MouseExitEvent {
+            position,
+            pressed_button,
+            modifiers,
+        }));
+    }
+
+    pub(super) fn scroll_wheel(
+        &self,
+        position: Point<Pixels>,
+        delta: ScrollDelta,
+        modifiers: Modifiers,
+    ) {
+        self.mouse_position.set(position);
+        self.handle_input(gpui::PlatformInput::Scroll(ScrollEvent {
+            position,
+            delta,
+            modifiers,
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         }));
     }
 
@@ -348,20 +493,91 @@ impl AndroidWindowState {
         self.handle_input(gpui::PlatformInput::KeyUp(KeyUpEvent { keystroke }));
     }
 
-    /// Inserts text the soft keyboard committed.
+    /// Inserts text typed by a hardware key.
     pub(super) fn insert_text(&self, text: &str) {
         self.with_input_handler(|handler| handler.replace_text_in_range(None, text));
     }
 
+    /// Commits text from the soft keyboard and clears any active composition.
+    pub(super) fn commit_text(&self, text: &str) {
+        self.with_text_input_guard(|| {
+            self.with_input_handler(|handler| {
+                handler.replace_text_in_range(None, text);
+                handler.unmark_text();
+            });
+        });
+    }
+
     /// Shows the IME's in-progress text without committing it.
-    pub(super) fn set_composing_text(&self, text: &str) {
-        self.with_input_handler(|handler| {
-            handler.replace_and_mark_text_in_range(None, text, None)
+    pub(super) fn set_composing_text(&self, text: &str, selected_range: Option<Range<usize>>) {
+        self.with_text_input_guard(|| {
+            self.with_input_handler(|handler| {
+                handler.replace_and_mark_text_in_range(None, text, selected_range);
+            });
         });
     }
 
     pub(super) fn unmark_text(&self) {
-        self.with_input_handler(|handler| handler.unmark_text());
+        self.with_text_input_guard(|| {
+            self.with_input_handler(|handler| handler.unmark_text());
+        });
+    }
+
+    /// Deletes UTF-16 units or Unicode code points around the caret without
+    /// pulling the whole buffer across the input handler.
+    pub(super) fn delete_surrounding_text(&self, before: usize, after: usize, code_points: bool) {
+        if before == 0 && after == 0 {
+            return;
+        }
+        self.with_text_input_guard(|| {
+            self.with_input_handler(|handler| {
+                let Some(selection) = handler.selected_text_range(false) else {
+                    return;
+                };
+                let window_range = crate::android_helpers::local_deletion_window(
+                    selection.range.clone(),
+                    before,
+                    after,
+                    code_points,
+                );
+                let mut adjusted = None;
+                let Some(text) = handler.text_for_range(window_range.clone(), &mut adjusted) else {
+                    return;
+                };
+                let base = adjusted.map_or(window_range.start, |range| range.start);
+                let text_utf16_len = text.encode_utf16().count();
+                let local_selection = selection
+                    .range
+                    .start
+                    .saturating_sub(base)
+                    .min(text_utf16_len)
+                    ..selection
+                        .range
+                        .end
+                        .saturating_sub(base)
+                        .min(text_utf16_len);
+                let local_delete = crate::android_helpers::deletion_range(
+                    &text,
+                    local_selection,
+                    before,
+                    after,
+                    code_points,
+                );
+                let document_range = base.saturating_add(local_delete.start)
+                    ..base.saturating_add(local_delete.end);
+                if document_range.start < document_range.end {
+                    handler.replace_text_in_range(Some(document_range), "");
+                }
+            });
+        });
+    }
+
+    fn with_text_input_guard(&self, run: impl FnOnce()) {
+        // Editor updates emit SelectionChanged/ContentChanged synchronously;
+        // guarding prevents our own IME edit from resetting composition.
+        let previous = self.in_text_input.replace(true);
+        run();
+        self.in_text_input.set(previous);
     }
 
     /// Reads the text on both sides of the caret, which is what the IME asks
@@ -425,7 +641,7 @@ impl AndroidWindowState {
             return;
         }
         self.appearance_changed.with(|callback| callback());
-        self.frame_pending.set(true);
+        self.request_frame();
     }
 
     /// Runs the system back handler when the application claims it, returning
@@ -698,25 +914,37 @@ impl gpui::PlatformWindow for AndroidWindow {
     }
 
     fn show_soft_keyboard(&self) {
-        super::show_soft_keyboard(true);
+        self.state.show_soft_keyboard();
     }
 
     fn hide_soft_keyboard(&self) {
-        super::show_soft_keyboard(false);
+        if super::input::is_composing() {
+            self.state.unmark_text();
+        }
+        let session = super::input::new_ime_session();
+        super::hide_soft_keyboard(session);
     }
 
     // On a touch device a text field has to raise the keyboard as soon as it
     // takes focus, because nothing else in the editor asks for it.
     fn text_input_state_changed(&self, change: TextInputStateChange) {
         match change {
-            TextInputStateChange::FocusGained => super::show_soft_keyboard(true),
-            TextInputStateChange::FocusLost => super::show_soft_keyboard(false),
-            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
+            TextInputStateChange::FocusGained => self.show_soft_keyboard(),
+            TextInputStateChange::FocusLost => self.hide_soft_keyboard(),
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {
+                if !self.state.in_text_input.get() && super::input::is_composing() {
+                    super::input::finish_composition(&self.state);
+                }
+            }
         }
     }
 
     fn insets(&self) -> WindowInsets {
         self.state.insets.borrow().clone()
+    }
+
+    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
+        self.state.insets_changed.set(callback);
     }
 
     fn set_back_handler(&self, callback: Box<dyn FnMut()>) {
@@ -741,6 +969,28 @@ fn to_logical_size(size: Size<DevicePixels>, scale_factor: f32) -> Size<Pixels> 
         px(size.width.0 as f32 / scale_factor),
         px(size.height.0 as f32 / scale_factor),
     )
+}
+
+fn window_insets_from_raw(safe_area: [i32; 4], ime: [i32; 4], scale_factor: f32) -> WindowInsets {
+    let [safe_left, safe_top, safe_right, safe_bottom] =
+        crate::android_helpers::scale_insets(safe_area, scale_factor);
+    let [ime_left, ime_top, ime_right, ime_bottom] =
+        crate::android_helpers::scale_insets(ime, scale_factor);
+    WindowInsets {
+        safe_area: Edges {
+            top: px(safe_top),
+            right: px(safe_right),
+            bottom: px(safe_bottom),
+            left: px(safe_left),
+        },
+        ime: Edges {
+            top: px(ime_top),
+            right: px(ime_right),
+            bottom: px(ime_bottom),
+            left: px(ime_left),
+        },
+        ..WindowInsets::default()
+    }
 }
 
 fn surface_config(size: Size<DevicePixels>) -> WgpuSurfaceConfig {

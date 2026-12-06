@@ -71,6 +71,7 @@ pub(super) fn run(platform: &std::rc::Rc<AndroidPlatformState>, on_finish_launch
     };
 
     platform.dispatcher.set_waker(app.create_waker());
+    super::frame_source::install();
     platform
         .application
         .finish_launching
@@ -80,16 +81,22 @@ pub(super) fn run(platform: &std::rc::Rc<AndroidPlatformState>, on_finish_launch
     loop {
         input::answer_text_query(platform);
         deliver_text_input(platform);
-        while platform.dispatcher.run_foreground_tasks() {
+        if let Some((safe_area, ime)) = super::take_window_insets_update() {
+            platform.update_insets(safe_area, ime);
+        }
+        while platform.dispatcher.run_foreground_tasks() {}
+
+        let can_draw = platform.has_drawable_window();
+        if can_draw && super::frame_source::take_frame() {
             platform.deliver_frames();
         }
-        platform.deliver_frames();
 
         if platform.application.quitting() {
             break;
         }
 
-        app.poll_events(None, |event| match event {
+        let timeout = super::frame_source::poll_timeout(can_draw);
+        app.poll_events(Some(timeout), |event| match event {
             PollEvent::Main(event) => handle_main_event(platform, &app, event, &mut launched),
             _ => {}
         });
@@ -126,7 +133,7 @@ fn handle_main_event(
                     on_finish_launching();
                 }
             }
-            platform.request_frames();
+            platform.resume_frames();
         }
         MainEvent::TerminateWindow { .. } => {
             platform.detach_native_windows();
@@ -149,6 +156,7 @@ fn handle_main_event(
         }
         MainEvent::Resume { .. } => {
             platform.set_lifecycle(AppLifecyclePhase::Foreground);
+            platform.resume_frames();
         }
         MainEvent::Pause => {
             platform.set_lifecycle(AppLifecyclePhase::Background);

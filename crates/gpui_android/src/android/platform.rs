@@ -10,10 +10,10 @@ use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
-    CursorStyle, ForegroundExecutor, Keymap, Menu, MenuItem, OperatingSystem, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformInfo, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTarget, PlatformTextSystem, PowerMode, Task, ThermalState, WindowAppearance,
-    WindowParams,
+    CursorStyle, ForegroundExecutor, Keymap, Menu, MenuItem, OperatingSystem, OwnedMenu,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformInfo, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PowerMode, Task, ThermalState,
+    WindowAppearance, WindowParams,
 };
 use gpui_wgpu::{CosmicTextSystem, GpuContext};
 use std::{
@@ -44,6 +44,7 @@ pub(super) struct AndroidPlatformState {
     displays_changed: CallbackSlot<Box<dyn FnMut()>>,
     keyboard_layout_changed: CallbackSlot<Box<dyn FnMut()>>,
     thermal_state_changed: CallbackSlot<Box<dyn FnMut()>>,
+    menus: RefCell<Vec<OwnedMenu>>,
 }
 
 impl Default for AndroidPlatform {
@@ -73,6 +74,7 @@ impl AndroidPlatform {
             displays_changed: CallbackSlot::default(),
             keyboard_layout_changed: CallbackSlot::default(),
             thermal_state_changed: CallbackSlot::default(),
+            menus: RefCell::new(Vec::new()),
         }))
     }
 
@@ -111,10 +113,23 @@ impl AndroidPlatformState {
         drew
     }
 
+    pub(super) fn has_drawable_window(&self) -> bool {
+        self.live_windows()
+            .iter()
+            .any(|window| window.has_surface())
+    }
+
     pub(super) fn request_frames(&self) {
         for window in self.live_windows() {
             window.request_frame();
         }
+    }
+
+    pub(super) fn resume_frames(&self) {
+        for window in self.live_windows() {
+            window.mark_frame_pending();
+        }
+        super::frame_source::resume();
     }
 
     /// Applies a new native window to every open window after the activity was
@@ -184,6 +199,12 @@ impl AndroidPlatformState {
     pub(super) fn notify_memory_warning(&self) {
         self.application.memory_warning.with(|callback| callback());
     }
+
+    pub(super) fn update_insets(&self, safe_area: [i32; 4], ime: [i32; 4]) {
+        for window in self.live_windows() {
+            window.set_raw_insets(safe_area, ime);
+        }
+    }
 }
 
 impl Platform for AndroidPlatform {
@@ -192,6 +213,10 @@ impl Platform for AndroidPlatform {
             os: OperatingSystem::Android,
             target: PlatformTarget::Native,
         }
+    }
+
+    fn gestures(&self) -> Option<Rc<dyn gpui::PlatformGestures>> {
+        Some(Rc::new(AndroidGestures))
     }
 
     fn background_executor(&self) -> BackgroundExecutor {
@@ -261,7 +286,6 @@ impl Platform for AndroidPlatform {
         let window = AndroidWindow::new(
             handle,
             options,
-            self.0.dispatcher.clone(),
             self.0.gpu_context.clone(),
             native_window,
             android_window::current_scale_factor(&app),
@@ -383,7 +407,13 @@ impl Platform for AndroidPlatform {
         )))
     }
 
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
+    fn set_menus(&self, menus: Vec<Menu>, _keymap: &Keymap) {
+        *self.0.menus.borrow_mut() = menus.into_iter().map(|menu| menu.owned()).collect();
+    }
+
+    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
+        Some(self.0.menus.borrow().clone())
+    }
 
     fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
 
@@ -514,8 +544,21 @@ fn select_ui_font_family(names: &[String]) -> String {
 /// Japanese, and Korean character into a missing glyph box.
 const MAX_FONT_FILE_SIZE: u64 = 32 * 1024 * 1024;
 
+fn load_apk_asset(app: &android_activity::AndroidApp, asset_path: &str) -> Result<Vec<u8>> {
+    let asset_manager = app.asset_manager();
+    let c_path = std::ffi::CString::new(asset_path)?;
+    let mut asset = asset_manager
+        .open(&c_path)
+        .ok_or_else(|| anyhow!("asset not found: {asset_path}"))?;
+    let bytes = asset
+        .buffer()
+        .map_err(|error| anyhow!("cannot read asset {asset_path}: {error}"))?;
+    Ok(bytes.to_vec())
+}
+
 fn load_system_fonts() -> std::io::Result<Vec<std::borrow::Cow<'static, [u8]>>> {
     let mut fonts = Vec::new();
+    let mut system_emoji_loaded = false;
     for entry in std::fs::read_dir("/system/fonts")? {
         let entry = match entry {
             Ok(entry) => entry,
@@ -549,12 +592,60 @@ fn load_system_fonts() -> std::io::Result<Vec<std::borrow::Cow<'static, [u8]>>> 
                 continue;
             }
         }
+        let is_system_emoji = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("NotoColorEmoji.ttf"));
         match std::fs::read(&path) {
+            Ok(bytes) if is_system_emoji => {
+                // Android 13+ ships a COLR v1 NotoColorEmoji that swash cannot
+                // rasterize; registering it anyway would shadow the bundled CBDT font.
+                if crate::android_helpers::font_has_cbdt_tables(&bytes) {
+                    fonts.push(std::borrow::Cow::Owned(bytes));
+                    system_emoji_loaded = true;
+                } else {
+                    log::info!(
+                        "gpui android: system NotoColorEmoji.ttf lacks CBDT tables; will try bundled fallback"
+                    );
+                }
+            }
             Ok(bytes) => fonts.push(std::borrow::Cow::Owned(bytes)),
             Err(error) => log::error!("gpui android: cannot read {}: {error}", path.display()),
         }
     }
+    if !system_emoji_loaded {
+        if let Some(app) = super::application::current_app() {
+            match load_apk_asset(&app, "fonts/NotoColorEmoji.ttf") {
+                Ok(bytes) if crate::android_helpers::font_has_cbdt_tables(&bytes) => {
+                    log::info!(
+                        "gpui android: loaded bundled CBDT emoji font from assets ({} bytes)",
+                        bytes.len()
+                    );
+                    fonts.push(std::borrow::Cow::Owned(bytes));
+                }
+                Ok(_) => {
+                    log::warn!("gpui android: bundled fonts/NotoColorEmoji.ttf lacks CBDT tables");
+                }
+                Err(error) => {
+                    log::warn!("gpui android: failed to load bundled emoji font: {error:#}");
+                }
+            }
+        } else {
+            log::warn!("gpui android: no activity available to load bundled emoji font");
+        }
+    }
     Ok(fonts)
+}
+
+struct AndroidGestures;
+
+impl gpui::PlatformGestures for AndroidGestures {
+    fn tuning(&self) -> gpui::GestureTuning {
+        gpui::GestureTuning {
+            scroll_physics: gpui::ScrollPhysics::android(),
+            ..gpui::GestureTuning::default()
+        }
+    }
 }
 
 struct AndroidKeyboardLayout;

@@ -10168,6 +10168,12 @@ impl Render for Workspace {
             workspace: &self.weak_self,
         };
 
+        let insets = window.insets().effective();
+        let has_insets = insets.top > px(0.)
+            || insets.bottom > px(0.)
+            || insets.left > px(0.)
+            || insets.right > px(0.);
+
         div()
             .relative()
             .size_full()
@@ -10179,6 +10185,13 @@ impl Render for Workspace {
             .items_start()
             .text_color(colors.text)
             .overflow_hidden()
+            .when(has_insets, |this| {
+                this.bg(colors.background)
+                    .pt(insets.top)
+                    .pb(insets.bottom)
+                    .pl(insets.left)
+                    .pr(insets.right)
+            })
             // Expose the title bar as an ARIA toolbar so region navigation
             // (FocusNextPart) can reach the top bar's controls and assistive
             // technology announces it as a toolbar. The contained controls form

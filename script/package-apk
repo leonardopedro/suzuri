@@ -23,6 +23,7 @@ help_info() {
     --abi ABI         Android ABI directory: arm64-v8a, armeabi-v7a, x86, x86_64.
                       Default: read from the ELF header of --so.
     --package NAME    Application id, replacing the manifest's app.suzuri.suzuri.
+    --emoji-font PATH Bundle a CBDT NotoColorEmoji.ttf into assets/fonts/.
     --output PATH     Write the .apk here (default: target/release/suzuri_<version>_<abi>.apk).
 
   Environment:
@@ -32,6 +33,8 @@ help_info() {
     ANDROID_MIN_SDK      minSdkVersion (default: 26).
     ANDROID_TARGET_SDK   targetSdkVersion (default: 33).
     SUZURI_ANDROID_ICON  Launcher icon source (default: crates/zed/resources/app-icon.png).
+    SUZURI_ANDROID_EMOJI_FONT
+                         CBDT NotoColorEmoji.ttf source when --emoji-font is not passed.
     ANDROID_TOOLCHAIN_BIN
                          Directory of wrapper executables searched before
                          build-tools, for hosts that cannot exec the SDK's own
@@ -53,6 +56,7 @@ so=""
 abi=""
 output=""
 package=""
+emoji_font=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     -h|--help)
@@ -72,6 +76,11 @@ while [[ $# -gt 0 ]]; do
     --package)
       [[ $# -ge 2 ]] || die "--package needs a value"
       package=$2
+      shift 2
+      ;;
+    --emoji-font)
+      [[ $# -ge 2 ]] || die "--emoji-font needs a path"
+      emoji_font=$2
       shift 2
       ;;
     --output)
@@ -187,6 +196,18 @@ install -m 644 "$icon_source" "$res_dir/mipmap-xxxhdpi/ic_launcher.png"
 
 aapt2 compile --dir "$res_dir" -o "$work/res.zip"
 
+assets_dir="$work/assets"
+if [[ -d crates/zed/android/assets ]]; then
+  mkdir -p "$assets_dir"
+  cp -a crates/zed/android/assets/. "$assets_dir/"
+fi
+emoji_font=${emoji_font:-${SUZURI_ANDROID_EMOJI_FONT:-}}
+if [[ -n "$emoji_font" ]]; then
+  [[ -f "$emoji_font" ]] || die "Emoji font not found: $emoji_font"
+  mkdir -p "$assets_dir/fonts"
+  install -m 644 "$emoji_font" "$assets_dir/fonts/NotoColorEmoji.ttf"
+fi
+
 link=(
   aapt2 link
   -I "$android_jar"
@@ -198,6 +219,10 @@ link=(
   -o "$work/unsigned.apk"
   "$work/res.zip"
 )
+if [[ -d "$assets_dir" ]] && find "$assets_dir" -type f -print -quit | grep -q .; then
+  # Keep fonts uncompressed so AAssetManager can map them directly.
+  link+=(-A "$assets_dir" -0 ttf)
+fi
 if [[ -n "$package" ]]; then
   link+=(--rename-manifest-package "$package")
 fi

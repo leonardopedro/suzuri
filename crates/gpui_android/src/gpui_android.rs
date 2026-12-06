@@ -9,6 +9,11 @@
 //! GPUI application, then hand `gpui_platform::application()` to
 //! [`gpui::Application::run`].
 
+#[cfg(any(target_os = "android", test))]
+mod android_helpers;
+#[cfg(any(target_os = "android", test))]
+mod frame_pacer;
+
 #[cfg(target_os = "android")]
 mod android;
 
