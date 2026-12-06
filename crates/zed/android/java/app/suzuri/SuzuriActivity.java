@@ -20,6 +20,7 @@ import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.IBinder;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
@@ -32,6 +33,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -69,6 +71,9 @@ public class SuzuriActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         instance = this;
+        if (savedInstanceState == null) {
+            pickerOpen = false;
+        }
 
         inputView = new InputProxy(this);
         ViewGroup content = (ViewGroup) findViewById(android.R.id.content);
@@ -153,7 +158,13 @@ public class SuzuriActivity extends NativeActivity {
         }
         inputView.requestFocus();
         manager.restartInput(inputView);
-        manager.showSoftInput(inputView, 0);
+        boolean shown = manager.showSoftInput(inputView, 0);
+        if (!shown && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = getWindow().getDecorView().getWindowInsetsController();
+            if (controller != null) {
+                controller.show(WindowInsets.Type.ime());
+            }
+        }
     }
 
     // Called from the native side when GPUI dismisses the soft keyboard.
@@ -176,8 +187,18 @@ public class SuzuriActivity extends NativeActivity {
         }
         inputView.reset(nextSession);
         InputMethodManager manager = getSystemService(InputMethodManager.class);
-        if (manager != null) {
-            manager.hideSoftInputFromWindow(inputView.getWindowToken(), 0);
+        IBinder token = inputView.getWindowToken();
+        if (token == null) {
+            token = getWindow().getDecorView().getWindowToken();
+        }
+        if (manager != null && token != null) {
+            manager.hideSoftInputFromWindow(token, 0);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = getWindow().getDecorView().getWindowInsetsController();
+            if (controller != null) {
+                controller.hide(WindowInsets.Type.ime());
+            }
         }
         inputView.clearFocus();
         // Returning focus to the native content view sends hardware keys back
@@ -305,7 +326,7 @@ public class SuzuriActivity extends NativeActivity {
         }
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("text/plain");
+        intent.setType("*/*");
         if (suggestedName != null && !suggestedName.isEmpty()) {
             intent.putExtra(Intent.EXTRA_TITLE, suggestedName);
         }
@@ -472,22 +493,31 @@ public class SuzuriActivity extends NativeActivity {
 
     // Called from the native side after the editor wrote to a document's local
     // copy, to copy that text into the document the user chose.
-    public static void writeBack(String path, String uri) {
+    public static boolean writeBack(String path, String uri) {
         SuzuriActivity activity = instance;
         if (activity == null || path == null || uri == null) {
-            return;
+            return false;
         }
         try (InputStream input = new FileInputStream(path);
-                OutputStream output =
-                        activity.getContentResolver().openOutputStream(Uri.parse(uri), "wt")) {
+                OutputStream output = activity.openWriteStream(Uri.parse(uri))) {
             if (output == null) {
                 throw new IOException("no output stream for " + uri);
             }
             copy(input, output);
+            return true;
         } catch (IOException | RuntimeException error) {
             // The local copy keeps the user's text, so a failed write is
             // reported rather than dropped, and the next save retries it.
             Log.w("Suzuri", "cannot write back to " + uri, error);
+            return false;
+        }
+    }
+
+    private OutputStream openWriteStream(Uri parsedUri) throws IOException {
+        try {
+            return getContentResolver().openOutputStream(parsedUri, "wt");
+        } catch (IllegalArgumentException | UnsupportedOperationException error) {
+            return getContentResolver().openOutputStream(parsedUri, "w");
         }
     }
 

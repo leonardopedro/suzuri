@@ -181,7 +181,7 @@ impl Render for StatusBar {
                     .border_color(cx.theme().colors().status_bar_background),
             })
             .child(self.render_left_tools(&sidebar, cx))
-            .child(self.render_right_tools(&sidebar, cx))
+            .child(self.render_right_tools(&sidebar, window, cx))
     }
 }
 
@@ -207,9 +207,10 @@ impl StatusBar {
     fn render_right_tools(
         &self,
         sidebar: &SidebarStatus,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        h_flex()
+        let tools = h_flex()
             .flex_shrink_0()
             .gap_1()
             .overflow_x_hidden()
@@ -221,11 +222,37 @@ impl StatusBar {
                     .map(|(index, item)| {
                         render_hideable_item("status-bar-right", index, item.as_ref(), cx)
                     }),
-            )
-            .when(
-                sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Right,
-                |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
-            )
+            );
+        #[cfg(target_os = "android")]
+        let tools = tools.child(self.render_soft_keyboard_toggle(window));
+        #[cfg(not(target_os = "android"))]
+        let _ = window;
+        tools.when(
+            sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Right,
+            |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
+        )
+    }
+
+    #[cfg(target_os = "android")]
+    fn render_soft_keyboard_toggle(&self, window: &Window) -> impl IntoElement {
+        let keyboard_visible = window.insets().ime.bottom > px(0.);
+        let label = if keyboard_visible {
+            "Hide Keyboard"
+        } else {
+            "Show Keyboard"
+        };
+        IconButton::new("toggle-soft-keyboard", IconName::Keyboard)
+            .icon_size(IconSize::Small)
+            .toggle_state(keyboard_visible)
+            .aria_label(label)
+            .tooltip(Tooltip::text(label))
+            .on_click(move |_, window, _| {
+                if window.insets().ime.bottom > px(0.) {
+                    window.dismiss_virtual_keyboard();
+                } else {
+                    window.request_virtual_keyboard();
+                }
+            })
     }
 
     fn render_sidebar_toggle(

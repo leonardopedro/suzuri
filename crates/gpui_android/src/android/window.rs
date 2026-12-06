@@ -120,6 +120,7 @@ impl AndroidWindow {
                 ime_bounds: Cell::new(Bounds::default()),
                 in_text_input: Cell::new(false),
                 soft_keyboard_show_count: Cell::new(0),
+                last_pointer_was_mouse: Cell::new(false),
             }),
         })
     }
@@ -172,6 +173,7 @@ pub(super) struct AndroidWindowState {
     ime_bounds: Cell<Bounds<Pixels>>,
     in_text_input: Cell<bool>,
     soft_keyboard_show_count: Cell<u64>,
+    last_pointer_was_mouse: Cell<bool>,
 }
 
 impl AndroidWindowState {
@@ -359,6 +361,14 @@ impl AndroidWindowState {
 
     pub(super) fn soft_keyboard_show_count(&self) -> u64 {
         self.soft_keyboard_show_count.get()
+    }
+
+    pub(super) fn set_last_pointer_was_mouse(&self, is_mouse: bool) {
+        self.last_pointer_was_mouse.set(is_mouse);
+    }
+
+    pub(super) fn last_pointer_was_mouse(&self) -> bool {
+        self.last_pointer_was_mouse.get()
     }
 
     pub(super) fn show_soft_keyboard(&self) {
@@ -929,7 +939,11 @@ impl gpui::PlatformWindow for AndroidWindow {
     // takes focus, because nothing else in the editor asks for it.
     fn text_input_state_changed(&self, change: TextInputStateChange) {
         match change {
-            TextInputStateChange::FocusGained => self.show_soft_keyboard(),
+            TextInputStateChange::FocusGained => {
+                if !self.state.last_pointer_was_mouse() {
+                    self.show_soft_keyboard();
+                }
+            }
             TextInputStateChange::FocusLost => self.hide_soft_keyboard(),
             TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {
                 if !self.state.in_text_input.get() && super::input::is_composing() {

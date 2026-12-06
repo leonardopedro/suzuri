@@ -304,9 +304,6 @@ mod entry {
         answer: Result<Option<Vec<PathBuf>>, String>,
         uris: Vec<String>,
     ) {
-        if let Ok(Some(paths)) = &answer {
-            track_documents(paths, &uris);
-        }
         let prompt = match pending_prompts().lock() {
             Ok(mut pending) => pending.remove(&request),
             Err(_) => {
@@ -314,6 +311,10 @@ mod entry {
                 None
             }
         };
+        let is_new = matches!(prompt, Some(PendingPrompt::NewPath(_)));
+        if let Ok(Some(paths)) = &answer {
+            track_documents(paths, &uris, is_new);
+        }
         let delivered = match prompt {
             Some(PendingPrompt::Files(sender)) => sender
                 .send(answer.map_err(|error| anyhow::anyhow!(error)))
@@ -335,10 +336,25 @@ mod entry {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct FileStamp {
+        modified: SystemTime,
+        len: u64,
+    }
+
+    fn file_stamp(path: &Path) -> Option<FileStamp> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok()?;
+        Some(FileStamp {
+            modified,
+            len: metadata.len(),
+        })
+    }
+
     /// A document the picker handed over, and the local copy the editor edits.
     struct SyncedDocument {
         uri: String,
-        modified: Option<SystemTime>,
+        synced: Option<FileStamp>,
     }
 
     fn documents() -> &'static Mutex<HashMap<PathBuf, SyncedDocument>> {
@@ -346,19 +362,17 @@ mod entry {
         DOCUMENTS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn track_documents(paths: &[PathBuf], uris: &[String]) {
+    fn track_documents(paths: &[PathBuf], uris: &[String], is_new: bool) {
         let mut changed = false;
         match documents().lock() {
             Ok(mut documents) => {
                 for (path, uri) in paths.iter().zip(uris) {
-                    let modified = std::fs::metadata(path)
-                        .and_then(|metadata| metadata.modified())
-                        .ok();
+                    let synced = if is_new { None } else { file_stamp(path) };
                     documents.insert(
                         path.clone(),
                         SyncedDocument {
                             uri: uri.clone(),
-                            modified,
+                            synced,
                         },
                     );
                     changed = true;
@@ -375,8 +389,8 @@ mod entry {
     ///
     /// The editor saves by writing a temporary file and renaming it over the
     /// target, which replaces the file the copy was, so the copies are watched
-    /// through their modification times rather than through the filesystem: how
-    /// a save replaces the file then stops mattering.
+    /// through their modification times and lengths rather than through the
+    /// filesystem: how a save replaces the file then stops mattering.
     fn start_document_write_back() {
         static STARTED: OnceLock<()> = OnceLock::new();
         let Some((vm, activity)) = DOCUMENT_ADDRESSES.get().copied() else {
@@ -393,17 +407,15 @@ mod entry {
                     Ok(mut documents) => {
                         let mut changed = Vec::new();
                         for (path, document) in documents.iter_mut() {
-                            let modified = std::fs::metadata(path)
-                                .and_then(|metadata| metadata.modified())
-                                .ok();
-                            if modified == document.modified {
+                            let Some(stamp) = file_stamp(path) else {
+                                // A copy that vanished has nothing left to write back.
+                                document.synced = None;
+                                continue;
+                            };
+                            if Some(stamp) == document.synced {
                                 continue;
                             }
-                            document.modified = modified;
-                            // A copy that vanished has nothing left to write back.
-                            if modified.is_some() {
-                                changed.push((path.clone(), document.uri.clone()));
-                            }
+                            changed.push((path.clone(), document.uri.clone(), stamp));
                         }
                         changed
                     }
@@ -412,19 +424,40 @@ mod entry {
                         Vec::new()
                     }
                 };
-                for (path, uri) in changed {
-                    if let Err(error) = write_back(vm, activity, &path, &uri) {
-                        log::error!(
-                            "suzuri: cannot write {} back to {uri}: {error}",
-                            path.display()
-                        );
+                for (path, uri, stamp) in changed {
+                    match write_back(vm, activity, &path, &uri) {
+                        Ok(true) => match documents().lock() {
+                            Ok(mut documents) => {
+                                if let Some(document) = documents.get_mut(&path) {
+                                    document.synced = Some(stamp);
+                                }
+                            }
+                            Err(_) => log::error!("suzuri: the document list is poisoned"),
+                        },
+                        Ok(false) => {
+                            log::warn!(
+                                "suzuri: write-back deferred for {} -> {uri}",
+                                path.display()
+                            );
+                        }
+                        Err(error) => {
+                            log::error!(
+                                "suzuri: cannot write {} back to {uri}: {error}",
+                                path.display()
+                            );
+                        }
                     }
                 }
             }
         });
     }
 
-    fn write_back(vm: usize, activity: usize, path: &Path, uri: &str) -> jni::errors::Result<()> {
+    fn write_back(
+        vm: usize,
+        activity: usize,
+        path: &Path,
+        uri: &str,
+    ) -> jni::errors::Result<bool> {
         // SAFETY: the address belongs to the VM serving this process.
         let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
         vm.attach_current_thread(|env| {
@@ -434,13 +467,13 @@ mod entry {
             env.call_static_method(
                 class,
                 jni::jni_str!("writeBack"),
-                jni::jni_sig!((JString, JString) -> void),
+                jni::jni_sig!((JString, JString) -> jboolean),
                 &[
                     jni::objects::JValue::Object(path.as_ref()),
                     jni::objects::JValue::Object(uri.as_ref()),
                 ],
             )?
-            .v()
+            .z()
         })
     }
 

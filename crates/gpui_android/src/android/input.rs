@@ -332,6 +332,7 @@ fn handle_motion(platform: &AndroidPlatformState, event: &MotionEvent<'_>) -> In
     let Some(window) = platform.primary_window() else {
         return InputStatus::Unhandled;
     };
+    window.set_last_pointer_was_mouse(false);
     // A pointer add or removal names the pointer that changed; every other
     // pointer in the same event is simply moving.
     let (common_phase, changed_phase) = match event.action() {
@@ -463,6 +464,7 @@ fn handle_mouse_motion(platform: &AndroidPlatformState, event: &MotionEvent<'_>)
     let Some(window) = platform.primary_window() else {
         return InputStatus::Unhandled;
     };
+    window.set_last_pointer_was_mouse(true);
 
     let current_modifiers = modifiers(event.meta_state());
     window.update_modifiers(current_modifiers, capslock(event.meta_state()));
