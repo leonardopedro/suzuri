@@ -130,6 +130,10 @@ pub fn os_name(cx: &App) -> String {
     {
         "Windows".to_string()
     }
+    #[cfg(target_os = "android")]
+    {
+        "Android".to_string()
+    }
 }
 
 /// Returns the OS name, guessing the display server from the environment.
@@ -153,6 +157,10 @@ pub fn guessed_os_name() -> String {
     #[cfg(target_os = "windows")]
     {
         "Windows".to_string()
+    }
+    #[cfg(target_os = "android")]
+    {
+        "Android".to_string()
     }
 }
 
@@ -194,6 +202,17 @@ pub fn os_version() -> String {
                "".to_string()
            };
            util::parse_os_release(&content).unwrap_or_else(|| "unknown".to_string())
+       }
+       target_os = "android" => {
+           std::fs::read_to_string("/system/build.prop")
+               .ok()
+               .and_then(|properties| {
+                   properties.lines().find_map(|line| {
+                       line.strip_prefix("ro.build.version.release=")
+                           .map(|release| format!("Android {}", release.trim()))
+                   })
+               })
+               .unwrap_or_else(|| "Android".to_string())
        }
        target_os = "windows" => {
            let mut info = unsafe { std::mem::zeroed() };

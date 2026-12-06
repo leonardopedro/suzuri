@@ -1,4 +1,5 @@
 use anyhow::Result;
+#[cfg(not(target_os = "android"))]
 use call::ActiveCall;
 use channel::{Channel, ChannelBuffer, ChannelBufferEvent, ChannelStore};
 use client::{
@@ -73,14 +74,14 @@ impl ChannelView {
         window.spawn(cx, async move |cx| {
             let channel_view = channel_view.await?;
             pane.update_in(cx, |pane, window, cx| {
-                telemetry::event!(
-                    "Channel Notes Opened",
-                    channel_id,
-                    room_id = ActiveCall::global(cx)
-                        .read(cx)
-                        .room()
-                        .map(|r| r.read(cx).id())
-                );
+                #[cfg(not(target_os = "android"))]
+                let room_id = ActiveCall::global(cx)
+                    .read(cx)
+                    .room()
+                    .map(|r| r.read(cx).id());
+                #[cfg(target_os = "android")]
+                let room_id: Option<u64> = None;
+                telemetry::event!("Channel Notes Opened", channel_id, room_id);
                 pane.add_item(Box::new(channel_view.clone()), true, true, None, window, cx);
             })?;
             anyhow::Ok(channel_view)

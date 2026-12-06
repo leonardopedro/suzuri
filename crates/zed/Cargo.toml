@@ -54,6 +54,12 @@ visual-tests = [
     "dep:tree-sitter-md",
 ]
 
+[lib]
+# The desktop binary in `src/main.rs` is a thin wrapper: the app itself lives
+# here so that other entry points (Android) can start the same editor.
+name = "zed_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "zed"
 path = "src/main.rs"
@@ -81,7 +87,7 @@ audio.workspace = true
 auto_update.workspace = true
 auto_update_ui.workspace = true
 breadcrumbs.workspace = true
-call.workspace = true
+
 call_hierarchy.workspace = true
 channel.workspace = true
 chrono.workspace = true
@@ -90,7 +96,7 @@ cli.workspace = true
 client.workspace = true
 clock = { workspace = true, optional = true }
 codestral.workspace = true
-collab_ui.workspace = true
+
 collections.workspace = true
 command_palette.workspace = true
 component_preview.workspace = true
@@ -118,16 +124,11 @@ fs.workspace = true
 futures.workspace = true
 git.workspace = true
 git_hosting_providers.workspace = true
-git_ui = { workspace = true, features = ["call"] }
+git_ui.workspace = true
 git_ui_core.workspace = true
 go_to_line.workspace = true
 gpui = { workspace = true, features = ["profiler", "stacker"] }
-gpui_platform = { workspace = true, features = [
-    "screen-capture",
-    "font-kit",
-    "wayland",
-    "x11",
-] }
+gpui_platform.workspace = true
 gpui_tokio.workspace = true
 hang_telemetry.workspace = true
 image = { workspace = true, optional = true }
@@ -250,6 +251,24 @@ zed_env_vars.workspace = true
 zlog.workspace = true
 zlog_settings.workspace = true
 ztracing.workspace = true
+
+# Screen capture, font discovery, and the X11/Wayland backends only exist on
+# desktop platforms, and enabling them on Android leaves gpui's
+# `PlatformScreenCaptureFrame` undefined.
+#
+# `call` carries the WebRTC stack, whose C++ build has no Android path.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+call.workspace = true
+collab_ui.workspace = true
+git_ui = { workspace = true, features = ["call"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "windows"))'.dependencies]
+gpui_platform = { workspace = true, features = [
+    "screen-capture",
+    "font-kit",
+    "wayland",
+    "x11",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { workspace = true, features = ["user"] }

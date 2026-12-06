@@ -1,8 +1,14 @@
 mod application_menu;
+#[cfg(not(target_os = "android"))]
 pub mod collab;
 mod onboarding_banner;
 mod plan_chip;
 mod update_version;
+
+#[cfg(not(target_os = "android"))]
+use gpui::TaskExt;
+#[cfg(not(target_os = "android"))]
+use ui::PopoverMenuHandle;
 
 use crate::application_menu::{ApplicationMenu, show_menus};
 use crate::plan_chip::PlanChip;
@@ -25,6 +31,7 @@ use crate::application_menu::{
 };
 
 use auto_update::AutoUpdateStatus;
+#[cfg(not(target_os = "android"))]
 use call::ActiveCall;
 use client::{Client, UserStore, zed_urls};
 use command_palette_hooks::CommandPaletteFilter;
@@ -32,7 +39,7 @@ use command_palette_hooks::CommandPaletteFilter;
 use gpui::{
     Action, Anchor, Animation, AnimationExt, AnyElement, AnyView, App, Context, Element, Entity,
     Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity, Window, actions, div,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, actions, div,
     pulsating_between,
 };
 use onboarding_banner::OnboardingBanner;
@@ -50,7 +57,7 @@ use std::time::Duration;
 use theme::ActiveTheme;
 use ui::{
     Avatar, ButtonLike, ContextMenu, ContextMenuEntry, IconWithIndicator, Indicator, PopoverMenu,
-    PopoverMenuHandle, TintColor, Tooltip, prelude::*, utils::platform_title_bar_height,
+    TintColor, Tooltip, prelude::*, utils::platform_title_bar_height,
 };
 use update_version::UpdateVersion;
 use util::ResultExt;
@@ -226,6 +233,7 @@ pub struct TitleBar {
     _subscriptions: Vec<Subscription>,
     banner: Option<Entity<OnboardingBanner>>,
     update_version: Entity<UpdateVersion>,
+    #[cfg(not(target_os = "android"))]
     screen_share_popover_handle: PopoverMenuHandle<ContextMenu>,
     _diagnostics_subscription: Option<gpui::Subscription>,
 }
@@ -478,6 +486,7 @@ impl TitleBar {
         let git_store = project.read(cx).git_store().clone();
         let user_store = workspace.app_state().user_store.clone();
         let client = workspace.app_state().client.clone();
+        #[cfg(not(target_os = "android"))]
         let active_call = ActiveCall::global(cx);
 
         let platform_style = PlatformStyle::platform();
@@ -501,6 +510,8 @@ impl TitleBar {
             }),
         );
 
+        #[cfg(not(target_os = "android"))]
+        #[cfg(not(target_os = "android"))]
         subscriptions.push(cx.observe(&active_call, |this, _, cx| this.active_call_changed(cx)));
         subscriptions.push(
             cx.subscribe(&git_store, move |_, _, event, cx| match event {
@@ -540,6 +551,7 @@ impl TitleBar {
 
         let banner = None;
 
+        #[cfg_attr(target_os = "android", allow(unused_mut))]
         let mut this = Self {
             platform_titlebar,
             application_menu,
@@ -551,10 +563,12 @@ impl TitleBar {
             _subscriptions: subscriptions,
             banner,
             update_version,
+            #[cfg(not(target_os = "android"))]
             screen_share_popover_handle: PopoverMenuHandle::default(),
             _diagnostics_subscription: None,
         };
 
+        #[cfg(not(target_os = "android"))]
         this.observe_diagnostics(cx);
 
         this
@@ -1130,11 +1144,29 @@ impl TitleBar {
         )
     }
 
+    // The call UI lives in `collab`, which carries the WebRTC stack that does
+    // not build for Android; the title bar renders the rest without it.
+    #[cfg(target_os = "android")]
+    fn render_collaborator_list(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> impl IntoElement {
+        gpui::Empty
+    }
+
+    #[cfg(target_os = "android")]
+    fn render_call_controls(&self, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
+        gpui::Empty.into_any_element()
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn active_call_changed(&mut self, cx: &mut Context<Self>) {
         self.observe_diagnostics(cx);
         cx.notify();
     }
 
+    #[cfg(not(target_os = "android"))]
     fn observe_diagnostics(&mut self, cx: &mut Context<Self>) {
         let diagnostics = ActiveCall::global(cx)
             .read(cx)
@@ -1148,6 +1180,8 @@ impl TitleBar {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[cfg(not(target_os = "android"))]
     fn share_project(&mut self, cx: &mut Context<Self>) {
         let active_call = ActiveCall::global(cx);
         let project = self.project.clone();
@@ -1156,6 +1190,8 @@ impl TitleBar {
             .detach_and_log_err(cx);
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[cfg(not(target_os = "android"))]
     fn unshare_project(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let active_call = ActiveCall::global(cx);
         let project = self.project.clone();

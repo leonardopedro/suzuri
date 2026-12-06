@@ -136,6 +136,10 @@ pub fn config_dir() -> &'static PathBuf {
                 dirs::config_dir().expect("failed to determine XDG_CONFIG_HOME directory")
             }
             .join(APP_NAME_LOWERCASE)
+        } else if cfg!(target_os = "android") {
+            // Android apps have no XDG directories; the entry point points
+            // `HOME` at the app's private directory.
+            home_dir().join(".config").join(APP_NAME_LOWERCASE)
         } else {
             home_dir().join(".config").join(APP_NAME_LOWERCASE)
         }
@@ -162,6 +166,8 @@ pub fn data_dir() -> &'static PathBuf {
             dirs::data_local_dir()
                 .expect("failed to determine LocalAppData directory")
                 .join(APP_NAME)
+        } else if cfg!(target_os = "android") {
+            home_dir().join(".local").join("share").join(APP_NAME_LOWERCASE)
         } else {
             config_dir().clone() // Fallback
         }
@@ -182,12 +188,16 @@ pub fn state_dir() -> &'static PathBuf {
                 dirs::state_dir().expect("failed to determine XDG_STATE_HOME directory")
             }
             .join(APP_NAME_LOWERCASE);
-        } else {
-            // Windows
-            return dirs::data_local_dir()
-                .expect("failed to determine LocalAppData directory")
-                .join(APP_NAME);
         }
+
+        if cfg!(target_os = "android") {
+            return data_dir().join("state");
+        }
+
+        // Windows
+        dirs::data_local_dir()
+            .expect("failed to determine LocalAppData directory")
+            .join(APP_NAME)
     })
 }
 
@@ -214,6 +224,10 @@ pub fn temp_dir() -> &'static PathBuf {
                 dirs::cache_dir().expect("failed to determine XDG_CACHE_HOME directory")
             }
             .join(APP_NAME_LOWERCASE);
+        }
+
+        if cfg!(target_os = "android") {
+            return data_dir().join("cache");
         }
 
         home_dir().join(".cache").join(APP_NAME_LOWERCASE)

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The host side of the Android build. GPUI's Android platform enters through
+     android-activity's native-activity feature, which android.app.NativeActivity
+     launches and which calls ANativeActivity_onCreate in libsuzuri.so.
+
+     The activity is app.suzuri.SuzuriActivity rather than NativeActivity itself
+     so the APK can ship Java that NativeActivity does not provide: the soft
+     keyboard's InputConnection and rustls-platform-verifier's certificate
+     helper. script/package-apk compiles crates/zed/android/java into
+     classes.dex, which is why the application declares android:hasCode="true".
+
+     script/package-apk links this manifest, so it is the one place the app id,
+     launcher activity and native library name live. The activity class is fully
+     qualified so that the packaging script's package rename only changes the
+     app id. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.suzuri.suzuri">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- GPUI draws through wgpu: Vulkan when the device has it, GLES 3.0
+         otherwise, so the GLES level is the floor to require. -->
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+
+    <application
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="true"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false">
+        <activity
+            android:name="app.suzuri.SuzuriActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboard|keyboardHidden|screenSize|screenLayout|smallestScreenSize|density|uiMode"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            <!-- android.app.lib_name is the file name without lib/.so, so this
+                 must stay in step with the cdylib name the Android crate builds. -->
+            <meta-data android:name="android.app.lib_name" android:value="suzuri" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

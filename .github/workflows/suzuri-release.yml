@@ -1,6 +1,6 @@
 # Suzuri's release pipeline (AgentFit-style): push a `suzuri-v*` tag and a
 # GitHub Release appears with macOS DMGs (both architectures), a Windows
-# installer, and Linux tarballs (both architectures), plus the
+# installer, Linux tarballs (both architectures), and an Android APK, plus the
 # `zed-remote-server-<os>-<arch>` binaries a running Suzuri copies onto an SSH
 # host (fetched by version tag; see `suzuri_update`). Deliberately separate
 # from Zed's own release.yml, which targets Namespace runners this fork does
@@ -320,8 +320,86 @@ jobs:
             target/zed-remote-server-linux-${{ matrix.arch }}.gz
           if-no-files-found: error
 
+  build-android:
+    needs: check-version
+    runs-on: ubuntu-latest
+    # A release build of the whole editor for a new target. Hosted runners have
+    # twice the disk of a laptop but not twice the patience.
+    timeout-minutes: 350
+    env:
+      # Nothing consumes Android symbols, and they are most of what a debug
+      # build adds to the library.
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # The runner image ships the SDK and several NDKs; the newest NDK is the
+      # one whose clang wrappers match the platform the manifest targets.
+      - name: Configure the Android toolchain
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${ndk}" ] || [ ! -d "${ndk}" ]; then
+            echo "::error::No Android NDK on this runner image."
+            exit 1
+          fi
+          bin="${ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${bin}/aarch64-linux-android26-clang"
+            echo "CC_aarch64_linux_android=${bin}/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=${bin}/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=${bin}/llvm-ar"
+            echo "NDK_LLVM_STRIP=${bin}/llvm-strip"
+          } >> "$GITHUB_ENV"
+          echo "Using NDK at ${ndk}"
+
+      - name: Install the Rust target
+        run: rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bundle-android
+          cache-on-failure: true
+
+      # Cargo replaces the rustflags from .cargo/config.toml with RUSTFLAGS
+      # instead of merging them, so the workspace's own flags are repeated
+      # around the link argument. Identical code folding merges the many
+      # generic instantiations with equal machine code, which was worth about
+      # 3% of the APK with unwinding, and about 5% once panics abort.
+      - name: Build the library
+        env:
+          # Nothing unwinds out of a panic in the editor on Android: the
+          # activity has no catch_unwind boundary to recover into, so the
+          # unwind tables and landing pads are pure weight. Aborting on panic
+          # drops them, along with the landing-pad code they anchor.
+          CARGO_PROFILE_RELEASE_PANIC: abort
+          RUSTFLAGS: >-
+            -C symbol-mangling-version=v0 --cfg tokio_unstable
+            -C link-arg=-Wl,--icf=all
+        run: cargo build --release -p suzuri_android --target aarch64-linux-android
+
+      # A release library still carries a symbol table; stripping is what keeps
+      # the download in the tens of megabytes. `--strip-all` leaves the
+      # dynamic symbols ANativeActivity_onCreate needs, and package-apk checks
+      # for them before building the APK.
+      - name: Build the APK
+        run: |
+          so="target/aarch64-linux-android/release/libsuzuri.so"
+          "${NDK_LLVM_STRIP}" --strip-all "${so}"
+          ./script/package-apk --so "${so}" --output target/suzuri-android-arm64-v8a.apk
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: android-apk
+          path: target/suzuri-android-arm64-v8a.apk
+          if-no-files-found: error
+
   release:
-    needs: [build-mac, build-windows, build-linux]
+    needs: [build-mac, build-windows, build-linux, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v7
@@ -345,6 +423,7 @@ jobs:
             suzuri-aarch64.dmg suzuri-x86_64.dmg \
             suzuri-windows-x86_64.exe \
             suzuri-linux-x86_64.tar.gz suzuri-linux-aarch64.tar.gz \
+            suzuri-android-arm64-v8a.apk \
             zed-remote-server-macos-aarch64.gz zed-remote-server-macos-x86_64.gz \
             zed-remote-server-windows-x86_64.zip \
             zed-remote-server-linux-x86_64.gz zed-remote-server-linux-aarch64.gz; do

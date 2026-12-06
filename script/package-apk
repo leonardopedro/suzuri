@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+help_info() {
+  echo "
+  Usage: ${0##*/} [options]
+  Build an Android APK from a cross-compiled Suzuri native library.
+
+  The APK is assembled without Gradle: aapt2 links crates/zed/android's
+  manifest and resources, the Java sources under crates/zed/android/java are
+  compiled into classes.dex with javac and d8, the library is added under
+  lib/<abi>/, then zipalign and apksigner finish it. The host activity is
+  app.suzuri.SuzuriActivity, which extends android.app.NativeActivity and adds
+  the soft keyboard's InputConnection and rustls-platform-verifier's
+  certificate helper.
+
+  Options:
+    -h, --help        Display this help and exit.
+    --so PATH         The cross-compiled libsuzuri.so to package (required).
+    --abi ABI         Android ABI directory: arm64-v8a, armeabi-v7a, x86, x86_64.
+                      Default: read from the ELF header of --so.
+    --package NAME    Application id, replacing the manifest's app.suzuri.suzuri.
+    --output PATH     Write the .apk here (default: target/release/suzuri_<version>_<abi>.apk).
+
+  Environment:
+    ANDROID_SDK_ROOT     Android SDK root (ANDROID_HOME is also accepted).
+    ANDROID_BUILD_TOOLS  Build-tools version (default: newest installed).
+    JAVA_HOME            JDK providing keytool and jar.
+    ANDROID_MIN_SDK      minSdkVersion (default: 26).
+    ANDROID_TARGET_SDK   targetSdkVersion (default: 33).
+    SUZURI_ANDROID_ICON  Launcher icon source (default: crates/zed/resources/app-icon.png).
+    ANDROID_TOOLCHAIN_BIN
+                         Directory of wrapper executables searched before
+                         build-tools, for hosts that cannot exec the SDK's own
+                         x86_64 binaries (an aarch64 host running them under a
+                         translator, for example).
+    SUZURI_RELEASE_KEYSTORE, SUZURI_RELEASE_KEY_ALIAS, SUZURI_RELEASE_KS_PASS,
+    SUZURI_RELEASE_KEY_PASS
+                         Sign with a release certificate instead of the
+                         generated debug keystore.
+  "
+}
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+so=""
+abi=""
+output=""
+package=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -h|--help)
+      help_info
+      exit 0
+      ;;
+    --so)
+      [[ $# -ge 2 ]] || die "--so needs a path"
+      so=$2
+      shift 2
+      ;;
+    --abi)
+      [[ $# -ge 2 ]] || die "--abi needs a value"
+      abi=$2
+      shift 2
+      ;;
+    --package)
+      [[ $# -ge 2 ]] || die "--package needs a value"
+      package=$2
+      shift 2
+      ;;
+    --output)
+      [[ $# -ge 2 ]] || die "--output needs a path"
+      output=$2
+      shift 2
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      help_info >&2
+      exit 1
+      ;;
+  esac
+done
+
+[[ -n "$so" ]] || die "--so is required: the Android library is not part of the default build,
+so there is no library to package (see docs/src/development/android.md)."
+[[ -f "$so" ]] || die "Library not found: $so"
+
+sdk_root=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
+[[ -n "$sdk_root" ]] || die "Set ANDROID_SDK_ROOT (or ANDROID_HOME) to an Android SDK."
+[[ -d "$sdk_root" ]] || die "Android SDK not found: $sdk_root"
+
+build_tools=${ANDROID_BUILD_TOOLS:-}
+if [[ -z "$build_tools" ]]; then
+  build_tools=$(find -L "$sdk_root/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null \
+    | sort -V | tail -1)
+else
+  build_tools="$sdk_root/build-tools/$build_tools"
+fi
+[[ -n "$build_tools" && -d "$build_tools" ]] \
+  || die "No build-tools under $sdk_root/build-tools; install one with sdkmanager."
+
+if [[ -n "${JAVA_HOME:-}" ]]; then
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+export PATH="$build_tools:$PATH"
+if [[ -n "${ANDROID_TOOLCHAIN_BIN:-}" ]]; then
+  export PATH="$ANDROID_TOOLCHAIN_BIN:$PATH"
+fi
+
+for tool in aapt2 zipalign apksigner keytool jar javac d8 readelf; do
+  command -v "$tool" >/dev/null || die "$tool not found; add build-tools to ANDROID_BUILD_TOOLS and set JAVA_HOME."
+done
+
+android_jar=$(find -L "$sdk_root/platforms" -mindepth 2 -maxdepth 2 -name android.jar 2>/dev/null \
+  | sort -V | tail -1)
+[[ -n "$android_jar" ]] || die "No platforms/android-*/android.jar under $sdk_root; install a platform with sdkmanager."
+
+min_sdk=${ANDROID_MIN_SDK:-26}
+target_sdk=${ANDROID_TARGET_SDK:-33}
+
+elf_header=$(readelf -h "$so" 2>&1) \
+  || die "$so is not an ELF shared object: $elf_header"
+grep -q 'Type:.*DYN' <<<"$elf_header" \
+  || die "$so is not a shared object (ELF type is not DYN); build it as a cdylib for the Android target."
+elf_machine=$(sed -n 's/^ *Machine: *//p' <<<"$elf_header")
+elf_abi=""
+case $elf_machine in
+  AArch64) elf_abi="arm64-v8a" ;;
+  ARM) elf_abi="armeabi-v7a" ;;
+  "Advanced Micro Devices X86-64") elf_abi="x86_64" ;;
+  "Intel 80386") elf_abi="x86" ;;
+  *) die "Unrecognized ELF machine '$elf_machine' in $so; expected an Android ABI." ;;
+esac
+
+if [[ -z "$abi" ]]; then
+  abi=$elf_abi
+elif [[ "$abi" != "$elf_abi" ]]; then
+  die "--abi is $abi but $so is built for $elf_abi; the APK would not load."
+fi
+
+# Read the symbols into a variable first: `grep -q` exits as soon as it matches,
+# and with `pipefail` the readelf that is still writing a large symbol table is
+# reported as a failure (SIGPIPE) even though the symbol is there.
+dynamic_symbols=$(readelf --dyn-syms --wide "$so")
+grep -qw 'ANativeActivity_onCreate' <<<"$dynamic_symbols" \
+  || die "$so does not export ANativeActivity_onCreate, which android.app.NativeActivity
+calls to start the app. Build the Android entry point with android-activity's
+native-activity feature."
+
+channel=$(<crates/zed/RELEASE_CHANNEL)
+version=$(script/get-crate-version zed)
+apk_version="$version"
+if [[ "$channel" != "stable" ]]; then
+  apk_version="${version}+${channel}"
+fi
+
+# versionCode must increase with every release, so it is the numeric part of the
+# version flattened: 1.32.0 -> 13200. The channel suffix is a string only.
+base_version=${version%%[-+]*}
+IFS=. read -r major minor patch <<<"$base_version"
+[[ "$major" =~ ^[0-9]+$ && "${minor:-0}" =~ ^[0-9]+$ && "${patch:-0}" =~ ^[0-9]+$ ]] \
+  || die "Cannot derive an Android versionCode from version '$version'."
+version_code=$((10#$major * 10000 + 10#$minor * 100 + 10#$patch))
+
+if [[ -z "$output" ]]; then
+  output="target/release/suzuri_${apk_version}_${abi}.apk"
+fi
+mkdir -p "$(dirname "$output")"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+res_dir="$work/res"
+mkdir -p "$res_dir"
+cp -a crates/zed/android/res/. "$res_dir/"
+
+icon_source=${SUZURI_ANDROID_ICON:-crates/zed/resources/app-icon.png}
+[[ -f "$icon_source" ]] || die "Launcher icon not found: $icon_source"
+mkdir -p "$res_dir/mipmap-xxxhdpi"
+install -m 644 "$icon_source" "$res_dir/mipmap-xxxhdpi/ic_launcher.png"
+
+aapt2 compile --dir "$res_dir" -o "$work/res.zip"
+
+link=(
+  aapt2 link
+  -I "$android_jar"
+  --manifest crates/zed/android/AndroidManifest.xml
+  --min-sdk-version "$min_sdk"
+  --target-sdk-version "$target_sdk"
+  --version-code "$version_code"
+  --version-name "$apk_version"
+  -o "$work/unsigned.apk"
+  "$work/res.zip"
+)
+if [[ -n "$package" ]]; then
+  link+=(--rename-manifest-package "$package")
+fi
+"${link[@]}"
+
+mkdir -p "$work/stage/lib/$abi"
+install -m 755 "$so" "$work/stage/lib/$abi/libsuzuri.so"
+jar --update --file "$work/unsigned.apk" -C "$work/stage" "lib/$abi/libsuzuri.so"
+
+# The Java sources are the activity's InputConnection shim and the certificate
+# verifier rustls-platform-verifier loads by name. They must be compiled against
+# the same platform jar the manifest is linked with.
+mapfile -t java_sources < <(find crates/zed/android/java -name '*.java' -print | sort)
+[[ ${#java_sources[@]} -gt 0 ]] || die "No Java sources under crates/zed/android/java."
+mkdir -p "$work/classes"
+javac \
+  -source 8 -target 8 \
+  -Xlint:-options \
+  -bootclasspath "$android_jar" \
+  -d "$work/classes" \
+  "${java_sources[@]}"
+
+mkdir -p "$work/dex"
+d8 \
+  --min-api "$min_sdk" \
+  --lib "$android_jar" \
+  --output "$work/dex" \
+  $(find "$work/classes" -name '*.class' -print)
+[[ -f "$work/dex/classes.dex" ]] || die "d8 did not produce a classes.dex."
+install -m 644 "$work/dex/classes.dex" "$work/stage/classes.dex"
+jar --update --file "$work/unsigned.apk" -C "$work/stage" classes.dex
+
+zipalign -f 4 "$work/unsigned.apk" "$work/aligned.apk"
+
+keystore=${SUZURI_RELEASE_KEYSTORE:-}
+if [[ -n "$keystore" ]]; then
+  [[ -r "$keystore" ]] || die "Unreadable SUZURI_RELEASE_KEYSTORE: $keystore"
+  [[ -n "${SUZURI_RELEASE_KEY_ALIAS:-}" ]] || die "SUZURI_RELEASE_KEY_ALIAS is required with a release keystore."
+  [[ -n "${SUZURI_RELEASE_KS_PASS:-}" ]] || die "SUZURI_RELEASE_KS_PASS is required with a release keystore."
+  key_pass=${SUZURI_RELEASE_KEY_PASS:-$SUZURI_RELEASE_KS_PASS}
+  SUZURI_RELEASE_KS_PASS="$SUZURI_RELEASE_KS_PASS" \
+  SUZURI_RELEASE_KEY_PASS="$key_pass" \
+    apksigner sign \
+      --ks "$keystore" \
+      --ks-key-alias "$SUZURI_RELEASE_KEY_ALIAS" \
+      --ks-pass env:SUZURI_RELEASE_KS_PASS \
+      --key-pass env:SUZURI_RELEASE_KEY_PASS \
+      --out "$output" \
+      "$work/aligned.apk"
+else
+  debug_keystore="target/release/android/debug.keystore"
+  if [[ ! -f "$debug_keystore" ]]; then
+    mkdir -p "$(dirname "$debug_keystore")"
+    keytool -genkeypair -keystore "$debug_keystore" \
+      -storepass android -keypass android \
+      -alias androiddebugkey -keyalg RSA -keysize 2048 \
+      -validity 10000 \
+      -dname "CN=Android Debug,O=Android,C=US"
+  fi
+  apksigner sign \
+    --ks "$debug_keystore" \
+    --ks-key-alias androiddebugkey \
+    --ks-pass pass:android \
+    --key-pass pass:android \
+    --out "$output" \
+    "$work/aligned.apk"
+fi
+
+apksigner verify --print-certs "$output"
+echo "Created $output"

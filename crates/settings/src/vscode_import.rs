@@ -1002,6 +1002,9 @@ impl VsCodeSettings {
         let platform = "osx";
         #[cfg(target_os = "freebsd")]
         let platform = "freebsd";
+        // VS Code has no Android key, and Android terminals share Linux's.
+        #[cfg(target_os = "android")]
+        let platform = "linux";
         let env = self
             .read_value(&format!("terminal.integrated.env.{platform}"))
             .and_then(|v| v.as_object())

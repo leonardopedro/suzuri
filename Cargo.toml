@@ -95,6 +95,7 @@ members = [
     "crates/go_to_line",
     "crates/google_ai",
     "crates/gpui",
+    "crates/gpui_android",
     "crates/gpui_apple",
     "crates/gpui_ios",
     "crates/gpui_linux",
@@ -218,6 +219,7 @@ members = [
     "crates/sqlez_macros",
     "crates/streaming_diff",
     "crates/sum_tree",
+    "crates/suzuri_android",
     "crates/suzuri_disk_changes",
     "crates/suzuri_migration",
     "crates/suzuri_recovery",
@@ -388,6 +390,8 @@ github_releases = { path = "crates/github_releases" }
 go_to_line = { path = "crates/go_to_line" }
 google_ai = { path = "crates/google_ai" }
 gpui = { path = "crates/gpui", default-features = false }
+gpui_android = { path = "crates/gpui_android" }
+zed_app = { package = "zed", path = "crates/zed" }
 gpui_apple = { path = "crates/gpui_apple" }
 gpui_ios = { path = "crates/gpui_ios" }
 gpui_linux = { path = "crates/gpui_linux", default-features = false }
