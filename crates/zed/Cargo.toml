@@ -262,6 +262,10 @@ call.workspace = true
 collab_ui.workspace = true
 git_ui = { workspace = true, features = ["call"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+terminal.workspace = true
+wayland_view.workspace = true
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "windows"))'.dependencies]
 gpui_platform = { workspace = true, features = [
     "screen-capture",

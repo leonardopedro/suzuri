@@ -1,13 +1,17 @@
 use collections::HashMap;
-use editor::{CursorLayout, EditorSettings, HighlightedRange, HighlightedRangeLine};
+use editor::{
+    CursorLayout, EditorSettings, HighlightedRange, HighlightedRangeLine, SelectionHandleGeometry,
+    SelectionHandleSide, SelectionHandles,
+};
 use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element,
     ElementId, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
     HighlightStyle, Hitbox, Hsla, InputHandler, InteractiveElement, Interactivity, IntoElement,
-    LayoutId, Length, ModifiersChangedEvent, MouseButton, MouseMoveEvent, Pixels,
-    Point as GpuiPoint, StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, TextStyle,
-    UTF16Selection, UnderlineStyle, WeakEntity, WhiteSpace, Window, div, fill, point, px, relative,
-    size,
+    LayoutId, Length, LongPressEvent, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, TextStyle, TouchDragEvent,
+    TouchPhase, UTF16Selection, UnderlineStyle, WeakEntity, WhiteSpace, Window, div, fill, point,
+    px, relative, size,
 };
 use itertools::Itertools;
 use language::CursorShape as EditorCursorShape;
@@ -15,7 +19,7 @@ use settings::Settings;
 use std::time::Instant;
 use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
-    Range, Terminal, TerminalBounds,
+    Range, SelectionSide, Terminal, TerminalBounds,
     is_app_chosen_exact_color as terminal_is_app_chosen_exact_color, is_default_background_color,
     terminal_settings::TerminalSettings,
 };
@@ -972,10 +976,15 @@ impl TerminalElement {
             let terminal_view = terminal_view.clone();
 
             move |e, window, cx| {
+                if window.default_prevented() {
+                    return;
+                }
                 window.focus(&focus, cx);
 
-                let view = terminal_view.read(cx);
-                let scroll_top = view.scroll_top;
+                let scroll_top = terminal_view.update(cx, |terminal_view, _| {
+                    terminal_view.touch_selection_handles_visible = false;
+                    terminal_view.scroll_top
+                });
                 terminal.update(cx, |terminal, cx| {
                     let mut adjusted_event = e.clone();
                     if scroll_top > Pixels::ZERO {
@@ -991,6 +1000,7 @@ impl TerminalElement {
             let terminal = self.terminal.clone();
             let hitbox = hitbox.clone();
             let focus = focus.clone();
+            let terminal_view = terminal_view.clone();
             move |e: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -1029,6 +1039,7 @@ impl TerminalElement {
             self.interactivity.on_mouse_up(button, {
                 let terminal = terminal.clone();
                 let focus = focus.clone();
+                let terminal_view = terminal_view.clone();
                 move |event, window, cx| {
                     if !focus.is_focused(window) {
                         return;
@@ -1043,8 +1054,11 @@ impl TerminalElement {
                     {
                         return;
                     }
+                    let mut adjusted_event = event.clone();
+                    adjusted_event.position =
+                        TerminalElement::adjust_for_scroll_top(adjusted_event.position, &terminal_view, cx);
                     terminal.update(cx, |terminal, cx| {
-                        terminal.mouse_up(event, mouse_input_mode, cx);
+                        terminal.mouse_up(&adjusted_event, mouse_input_mode, cx);
                         cx.notify();
                     });
                 }
@@ -1054,6 +1068,7 @@ impl TerminalElement {
             self.interactivity.on_mouse_down(button, {
                 let terminal = terminal.clone();
                 let focus = focus.clone();
+                let terminal_view = terminal_view.clone();
                 move |event, window, cx| {
                     if mouse_input_mode == MouseInputMode::LocalSelection
                         || (button == MouseButton::Right
@@ -1066,13 +1081,156 @@ impl TerminalElement {
                         return;
                     }
                     window.focus(&focus, cx);
+                    let mut adjusted_event = event.clone();
+                    adjusted_event.position =
+                        TerminalElement::adjust_for_scroll_top(adjusted_event.position, &terminal_view, cx);
                     terminal.update(cx, |terminal, cx| {
-                        terminal.mouse_down(event, mouse_input_mode, cx);
+                        terminal.mouse_down(&adjusted_event, mouse_input_mode, cx);
                         cx.notify();
                     });
                 }
             });
         }
+
+        window.on_mouse_event({
+            let hitbox = hitbox.clone();
+            move |event: &LongPressEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                match event.phase {
+                    TouchPhase::Started => {
+                        if window.default_prevented() || !hitbox.is_hovered(window) {
+                            return;
+                        }
+                        window.focus(&focus, cx);
+                        terminal_view.update(cx, |terminal_view, cx| {
+                            terminal_view.dismiss_context_menu(cx);
+                            terminal_view.touch_selection_handles_visible = true;
+                            terminal_view.long_press_char_selection = false;
+                        });
+                        let position =
+                            TerminalElement::adjust_for_scroll_top(event.start_position, &terminal_view, cx);
+                        if !terminal.read(cx).mouse_mode(false, mouse_input_mode) {
+                            let synthetic_down = MouseDownEvent {
+                                button: MouseButton::Left,
+                                position,
+                                modifiers: Modifiers::none(),
+                                click_count: 2,
+                                first_mouse: false,
+                            };
+                            terminal.update(cx, |terminal, cx| {
+                                terminal.mouse_down(&synthetic_down, mouse_input_mode, cx);
+                                cx.notify();
+                            });
+                        }
+                        window.capture_long_press(&terminal_view);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    TouchPhase::Moved => {
+                        if !window.has_long_press_capture(&terminal_view) {
+                            return;
+                        }
+                        let start_position = TerminalElement::adjust_for_scroll_top(
+                            event.start_position,
+                            &terminal_view,
+                            cx,
+                        );
+                        let position =
+                            TerminalElement::adjust_for_scroll_top(event.position, &terminal_view, cx);
+                        let switch_to_char_selection = !terminal_view
+                            .read(cx)
+                            .long_press_char_selection
+                            && (event.position - event.start_position).magnitude() > 4.0;
+                        if switch_to_char_selection {
+                            terminal_view.update(cx, |terminal_view, _| {
+                                terminal_view.long_press_char_selection = true;
+                            });
+                            if !terminal.read(cx).mouse_mode(false, mouse_input_mode) {
+                                let synthetic_down = MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: start_position,
+                                    modifiers: Modifiers::none(),
+                                    click_count: 1,
+                                    first_mouse: false,
+                                };
+                                terminal.update(cx, |terminal, cx| {
+                                    terminal.mouse_down(&synthetic_down, mouse_input_mode, cx);
+                                });
+                            }
+                        }
+                        let synthetic_move = MouseMoveEvent {
+                            position,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers: Modifiers::none(),
+                        };
+                        terminal.update(cx, |terminal, cx| {
+                            terminal.mouse_drag(
+                                &synthetic_move,
+                                hitbox.bounds,
+                                mouse_input_mode,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        if !window.has_long_press_capture(&terminal_view) {
+                            return;
+                        }
+                        terminal_view.update(cx, |terminal_view, _| {
+                            terminal_view.long_press_char_selection = false;
+                        });
+                        let adjusted_position =
+                            TerminalElement::adjust_for_scroll_top(event.position, &terminal_view, cx);
+                        let synthetic_up = MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: adjusted_position,
+                            modifiers: Modifiers::none(),
+                            click_count: 2,
+                        };
+                        let mouse_mode_active = terminal.update(cx, |terminal, cx| {
+                            let active = terminal.mouse_mode(false, mouse_input_mode);
+                            terminal.mouse_up(&synthetic_up, mouse_input_mode, cx);
+                            cx.notify();
+                            active
+                        });
+                        if event.phase == TouchPhase::Ended && !mouse_mode_active {
+                            let (has_selection, menu_placement) =
+                                terminal.read_with(cx, |terminal, cx| {
+                                    let has_selection = terminal
+                                        .last_content
+                                        .selection_text
+                                        .as_ref()
+                                        .map_or(true, |text| !text.is_empty());
+                                    let placement = Self::selection_context_menu_placement(
+                                        terminal,
+                                        terminal_view.read(cx),
+                                        event.position,
+                                        window,
+                                    );
+                                    (has_selection, placement)
+                                });
+                            terminal_view.update(cx, |terminal_view, cx| {
+                                terminal_view.deploy_context_menu_with_anchor(
+                                    menu_placement.0,
+                                    menu_placement.1,
+                                    has_selection,
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }
+            }
+        });
 
         if content_mode.is_scrollable() {
             self.interactivity.on_scroll({
@@ -1091,6 +1249,377 @@ impl TerminalElement {
                 }
             });
         }
+    }
+
+    fn adjust_for_scroll_top(
+        mut position: GpuiPoint<Pixels>,
+        terminal_view: &Entity<TerminalView>,
+        cx: &App,
+    ) -> GpuiPoint<Pixels> {
+        let scroll_top = terminal_view.read(cx).scroll_top;
+        if scroll_top > Pixels::ZERO {
+            position.y += scroll_top;
+        }
+        position
+    }
+
+    fn compute_selection_handles(
+        &self,
+        layout: &LayoutState,
+        origin: GpuiPoint<Pixels>,
+        mouse_input_mode: MouseInputMode,
+        window: &Window,
+        cx: &App,
+    ) -> SelectionHandles {
+        let terminal_view = self.terminal_view.read(cx);
+        if !terminal_view.shows_selection_handles(window) {
+            return SelectionHandles::default();
+        }
+        let terminal = self.terminal.read(cx);
+        if terminal.mouse_mode(false, mouse_input_mode) {
+            return SelectionHandles::default();
+        }
+        let Some(selection) = terminal.last_content.selection else {
+            return SelectionHandles::default();
+        };
+
+        let viewport_size = window.viewport_size();
+        let display_offset = i32::try_from(layout.display_offset).unwrap_or(i32::MAX);
+        let num_lines = layout.dimensions.num_lines() as i32;
+        let line_height = layout.dimensions.line_height;
+        let cell_width = layout.dimensions.cell_width;
+
+        let start_line = selection.start.line.saturating_add(display_offset);
+        let start = (start_line >= 0 && start_line < num_lines).then(|| {
+            SelectionHandleGeometry::new(
+                SelectionHandleSide::Start,
+                origin.x + selection.start.column as f32 * cell_width,
+                origin.y + start_line as f32 * line_height,
+                line_height,
+                viewport_size,
+            )
+        });
+
+        let end_line = selection.end.line.saturating_add(display_offset);
+        let end = (end_line >= 0 && end_line < num_lines).then(|| {
+            SelectionHandleGeometry::new(
+                SelectionHandleSide::End,
+                origin.x + (selection.end.column + 1) as f32 * cell_width,
+                origin.y + end_line as f32 * line_height,
+                line_height,
+                viewport_size,
+            )
+        });
+
+        SelectionHandles { start, end }
+    }
+
+    fn begin_selection_handle_drag(
+        terminal: &Entity<Terminal>,
+        terminal_view: &Entity<TerminalView>,
+        handle: SelectionHandleGeometry,
+        pointer_position: GpuiPoint<Pixels>,
+        from_mouse: bool,
+        window: &Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(selection) = terminal.read(cx).last_content.selection else {
+            return false;
+        };
+        let (fixed_anchor, fixed_side) = match handle.side {
+            SelectionHandleSide::Start => (selection.end, SelectionSide::Right),
+            SelectionHandleSide::End => (selection.start, SelectionSide::Left),
+        };
+        let suppress_text_input = !terminal_view.read(cx).focus_handle.is_focused(window);
+        terminal_view.update(cx, |terminal_view, cx| {
+            terminal_view.dismiss_context_menu(cx);
+            terminal_view.touch_selection_handles_visible = true;
+            terminal_view.selection_handle_drag = Some(crate::TerminalSelectionHandleDrag {
+                fixed_anchor,
+                fixed_side,
+                grab_offset: handle.line_center - pointer_position,
+                from_mouse,
+                suppress_text_input,
+            });
+            cx.notify();
+        });
+        true
+    }
+
+    fn selection_context_menu_placement(
+        terminal: &Terminal,
+        terminal_view: &TerminalView,
+        fallback_position: GpuiPoint<Pixels>,
+        window: &Window,
+    ) -> (GpuiPoint<Pixels>, gpui::Anchor) {
+        let content = &terminal.last_content;
+        let line_height = content.terminal_bounds.line_height;
+        let (line_top, line_bottom) = if let Some(selection) = content.selection {
+            let origin_y = content.terminal_bounds.bounds.origin.y - terminal_view.scroll_top;
+            let display_offset = i32::try_from(content.display_offset).unwrap_or(i32::MAX);
+            let start_line = selection.start.line.saturating_add(display_offset);
+            let end_line = selection.end.line.saturating_add(display_offset);
+            (
+                origin_y + start_line as f32 * line_height,
+                origin_y + (end_line + 1) as f32 * line_height,
+            )
+        } else {
+            (
+                fallback_position.y - line_height * 0.5,
+                fallback_position.y + line_height * 0.5,
+            )
+        };
+
+        if line_bottom + px(280.0) > window.viewport_size().height {
+            (
+                point(fallback_position.x, (line_top - px(8.0)).max(px(8.0))),
+                gpui::Anchor::BottomLeft,
+            )
+        } else {
+            (
+                point(fallback_position.x, line_bottom + px(24.0)),
+                gpui::Anchor::TopLeft,
+            )
+        }
+    }
+
+    fn update_selection_handle_drag(
+        terminal: &Entity<Terminal>,
+        terminal_view: &Entity<TerminalView>,
+        hitbox: &Hitbox,
+        pointer_position: GpuiPoint<Pixels>,
+        cx: &mut App,
+    ) {
+        let Some(drag) = terminal_view.read(cx).selection_handle_drag else {
+            return;
+        };
+        let target_position = Self::adjust_for_scroll_top(
+            pointer_position + drag.grab_offset,
+            terminal_view,
+            cx,
+        );
+        terminal.update(cx, |terminal, cx| {
+            terminal.update_selection_from_handle(
+                drag.fixed_anchor,
+                drag.fixed_side,
+                target_position,
+                hitbox.bounds,
+                cx,
+            );
+        });
+    }
+
+    fn end_selection_handle_drag(
+        terminal: &Entity<Terminal>,
+        terminal_view: &Entity<TerminalView>,
+        deploy_menu: bool,
+        pointer_position: GpuiPoint<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !deploy_menu {
+            terminal_view.update(cx, |_, cx| cx.notify());
+            return;
+        }
+        let (has_selection, menu_placement) = terminal.read_with(cx, |terminal, cx| {
+            (
+                terminal.last_content.selection.is_some(),
+                Self::selection_context_menu_placement(
+                    terminal,
+                    terminal_view.read(cx),
+                    pointer_position,
+                    window,
+                ),
+            )
+        });
+        if !has_selection {
+            terminal_view.update(cx, |_, cx| cx.notify());
+            return;
+        }
+        terminal_view.update(cx, |terminal_view, cx| {
+            terminal_view.deploy_context_menu_with_anchor(
+                menu_placement.0,
+                menu_placement.1,
+                true,
+                window,
+                cx,
+            );
+            cx.notify();
+        });
+    }
+
+    fn register_selection_handle_listeners(
+        &self,
+        hitbox: &Hitbox,
+        selection_handles: SelectionHandles,
+        window: &mut Window,
+    ) {
+        let terminal = self.terminal.clone();
+        let terminal_view = self.terminal_view.clone();
+
+        window.on_mouse_event({
+            let terminal = terminal.clone();
+            let terminal_view = terminal_view.clone();
+            move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || event.button != MouseButton::Left
+                    || window.default_prevented()
+                {
+                    return;
+                }
+                let Some(handle) = selection_handles.hit_test(event.position) else {
+                    return;
+                };
+                if Self::begin_selection_handle_drag(
+                    &terminal,
+                    &terminal_view,
+                    handle,
+                    event.position,
+                    true,
+                    window,
+                    cx,
+                ) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }
+        });
+
+        window.on_mouse_event({
+            let terminal = terminal.clone();
+            let terminal_view = terminal_view.clone();
+            let hitbox = hitbox.clone();
+            move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left)
+                {
+                    return;
+                }
+                let is_dragging = terminal_view
+                    .read(cx)
+                    .selection_handle_drag
+                    .is_some_and(|drag| drag.from_mouse);
+                if !is_dragging {
+                    return;
+                }
+                Self::update_selection_handle_drag(
+                    &terminal,
+                    &terminal_view,
+                    &hitbox,
+                    event.position,
+                    cx,
+                );
+                cx.stop_propagation();
+            }
+        });
+
+        window.on_mouse_event({
+            let terminal = terminal.clone();
+            let terminal_view = terminal_view.clone();
+            move |event: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                let was_dragging = terminal_view.update(cx, |terminal_view, _| {
+                    if terminal_view
+                        .selection_handle_drag
+                        .is_some_and(|drag| drag.from_mouse)
+                    {
+                        terminal_view.selection_handle_drag = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !was_dragging {
+                    return;
+                }
+                Self::end_selection_handle_drag(
+                    &terminal,
+                    &terminal_view,
+                    true,
+                    event.position,
+                    window,
+                    cx,
+                );
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
+
+        window.on_mouse_event({
+            let hitbox = hitbox.clone();
+            move |event: &TouchDragEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                match event.phase {
+                    TouchPhase::Started => {
+                        if window.default_prevented() {
+                            return;
+                        }
+                        let Some(handle) = selection_handles.hit_test(event.start_position) else {
+                            return;
+                        };
+                        if Self::begin_selection_handle_drag(
+                            &terminal,
+                            &terminal_view,
+                            handle,
+                            event.start_position,
+                            false,
+                            window,
+                            cx,
+                        ) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }
+                    TouchPhase::Moved => {
+                        let is_dragging = terminal_view
+                            .read(cx)
+                            .selection_handle_drag
+                            .is_some_and(|drag| !drag.from_mouse);
+                        if !is_dragging {
+                            return;
+                        }
+                        Self::update_selection_handle_drag(
+                            &terminal,
+                            &terminal_view,
+                            &hitbox,
+                            event.position,
+                            cx,
+                        );
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        let was_dragging = terminal_view.update(cx, |terminal_view, _| {
+                            if terminal_view
+                                .selection_handle_drag
+                                .is_some_and(|drag| !drag.from_mouse)
+                            {
+                                terminal_view.selection_handle_drag = None;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if !was_dragging {
+                            return;
+                        }
+                        Self::end_selection_handle_drag(
+                            &terminal,
+                            &terminal_view,
+                            event.phase == TouchPhase::Ended,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }
+            }
+        });
     }
 
     fn rem_size(&self, cx: &mut App) -> Option<Pixels> {
@@ -1600,6 +2129,8 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) {
         let paint_start = Instant::now();
+        let mut painted_selection_handles = SelectionHandles::default();
+        let mut handle_background_color = Hsla::default();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let terminal_view = self.terminal_view.read(cx);
             let scroll_top = terminal_view.scroll_top;
@@ -1611,6 +2142,12 @@ impl Element for TerminalElement {
                 Pixels::from((f32::from(value) * scale_factor).floor() / scale_factor)
             };
             let origin = point(snap_px(origin.x), snap_px(origin.y));
+            painted_selection_handles =
+                self.compute_selection_handles(layout, origin, mouse_input_mode, window, cx);
+            self.terminal_view.update(cx, |terminal_view, _| {
+                terminal_view.last_selection_handles = painted_selection_handles;
+            });
+            handle_background_color = layout.background_color;
 
             let marked_text_cloned: Option<String> = {
                 let ime_state = &self.terminal_view.read(cx).ime_state;
@@ -1649,7 +2186,14 @@ impl Element for TerminalElement {
                 window,
                 cx,
                 |_, window, cx| {
-                    window.handle_input(&self.focus, terminal_input_handler, cx);
+                    let suppress_text_input = self
+                        .terminal_view
+                        .read(cx)
+                        .selection_handle_drag
+                        .is_some_and(|drag| drag.suppress_text_input);
+                    if !suppress_text_input {
+                        window.handle_input(&self.focus, terminal_input_handler, cx);
+                    }
 
                     window.on_key_event({
                         let this = self.terminal.clone();
@@ -1773,7 +2317,19 @@ impl Element for TerminalElement {
                     );
                 },
             );
+
+            self.register_selection_handle_listeners(
+                &layout.hitbox,
+                painted_selection_handles,
+                window,
+            );
         });
+
+        if !painted_selection_handles.is_empty() {
+            let color = cx.theme().players().local().cursor;
+            let border_color = handle_background_color.opacity(0.75);
+            painted_selection_handles.paint(color, border_color, window);
+        }
     }
 }
 

@@ -7110,6 +7110,86 @@ impl EditorElement {
         }
     }
 
+    fn compute_selection_handles(
+        &self,
+        position_map: &PositionMap,
+        visible_display_row_range: &Range<DisplayRow>,
+        mode: EditorMode,
+        content_origin: gpui::Point<Pixels>,
+        content_width: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> SelectionHandles {
+        if mode.is_minimap() {
+            return SelectionHandles::default();
+        }
+        let editor = self.editor.read(cx);
+        if !editor.shows_selection_handles(window) {
+            return SelectionHandles::default();
+        }
+        let selection = editor
+            .selections
+            .newest_display(&position_map.snapshot.display_snapshot);
+        if selection.is_empty() {
+            return SelectionHandles::default();
+        }
+
+        let viewport_size = window.viewport_size();
+        let text_bounds = position_map.text_hitbox.bounds;
+        let start_row = visible_display_row_range.start;
+        let text_align = self.style.text.text_align;
+
+        let handle_for_point = |side: SelectionHandleSide, display_point: DisplayPoint| {
+            if !visible_display_row_range.contains(&display_point.row()) {
+                return None;
+            }
+            let row_offset = display_point.row().0.checked_sub(start_row.0)? as usize;
+            let line_layout = position_map.line_layouts.get(row_offset)?;
+            let alignment_offset = line_layout.alignment_offset(text_align, content_width);
+            let x = content_origin.x
+                + Pixels::from(
+                    ScrollPixelOffset::from(
+                        line_layout.x_for_index(display_point.column() as usize)
+                            + alignment_offset,
+                    ) - position_map.scroll_pixel_position.x,
+                );
+            if x < text_bounds.left() - px(2.0) || x > text_bounds.right() + px(2.0) {
+                return None;
+            }
+            let y_top =
+                content_origin.y + position_map.viewport_y_for_row(display_point.row().as_f64());
+            let line_height = position_map
+                .snapshot
+                .visual_line_height(display_point.row(), position_map.line_height);
+            Some(SelectionHandleGeometry::new(
+                side,
+                x,
+                y_top,
+                line_height,
+                viewport_size,
+            ))
+        };
+
+        SelectionHandles {
+            start: handle_for_point(SelectionHandleSide::Start, selection.start),
+            end: handle_for_point(SelectionHandleSide::End, selection.end),
+        }
+    }
+
+    fn paint_selection_handles(
+        &self,
+        layout: &EditorLayout,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if layout.selection_handles.is_empty() {
+            return;
+        }
+        let color = cx.theme().players().local().cursor;
+        let border_color = cx.theme().colors().editor_background.opacity(0.75);
+        layout.selection_handles.paint(color, border_color, window);
+    }
+
     fn shape_line_number(
         &self,
         text: SharedString,
@@ -10263,10 +10343,21 @@ impl Element for EditorElement {
                             scrollbars_layout.visible && scrollbars_layout.horizontal.is_some()
                         });
 
+                    let selection_handles = self.compute_selection_handles(
+                        &position_map,
+                        &(start_row..end_row),
+                        mode.clone(),
+                        content_origin,
+                        text_hitbox.size.width,
+                        window,
+                        cx,
+                    );
+
                     self.editor.update(cx, |editor, _| {
                         editor.last_position_map = Some(position_map.clone());
                         editor.last_right_margin = right_margin;
                         editor.last_horizontal_scrollbar_visible = visible_horizontal_scrollbar;
+                        editor.last_selection_handles = selection_handles;
                     });
 
                     EditorLayout {
@@ -10299,6 +10390,7 @@ impl Element for EditorElement {
                         visible_cursors,
                         navigation_overlay_paint_commands,
                         selections,
+                        selection_handles,
                         edit_prediction_popover,
                         diff_hunk_controls,
                         mouse_context_menu,
@@ -10338,11 +10430,18 @@ impl Element for EditorElement {
                 .update(cx, |editor, cx| editor.key_context(window, cx));
 
             window.set_key_context(key_context);
-            window.handle_input(
-                &focus_handle,
-                ElementInputHandler::new(bounds, self.editor.clone()),
-                cx,
-            );
+            let suppress_text_input = self
+                .editor
+                .read(cx)
+                .selection_handle_drag
+                .is_some_and(|drag| drag.suppress_text_input);
+            if !suppress_text_input {
+                window.handle_input(
+                    &focus_handle,
+                    ElementInputHandler::new(bounds, self.editor.clone()),
+                    cx,
+                );
+            }
             self.register_actions(window, cx);
             self.register_key_listeners(window, cx, layout);
         }
@@ -10422,6 +10521,8 @@ impl Element for EditorElement {
                     self.paint_edit_prediction_popover(layout, window, cx);
                     self.paint_mouse_context_menu(layout, window, cx);
                 });
+
+                self.paint_selection_handles(layout, window, cx);
             })
         })
     }
@@ -10510,6 +10611,7 @@ pub struct EditorLayout {
     visible_cursors: Vec<CursorLayout>,
     navigation_overlay_paint_commands: Vec<NavigationOverlayPaintCommand>,
     selections: Vec<(PlayerColor, Vec<SelectionLayout>)>,
+    selection_handles: SelectionHandles,
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,
@@ -11453,6 +11555,151 @@ fn cursor_shape_supports_cursor_animation(shape: CursorShape) -> bool {
 }
 
 // SUZURI: Native line typography must share row geometry with editor input and painting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionHandleSide {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SelectionHandleGeometry {
+    pub side: SelectionHandleSide,
+    pub stem_bounds: Bounds<Pixels>,
+    pub bulb_bounds: Bounds<Pixels>,
+    pub hit_bounds: Bounds<Pixels>,
+    pub line_center: gpui::Point<Pixels>,
+    pub bulb_center: gpui::Point<Pixels>,
+}
+
+impl SelectionHandleGeometry {
+    pub const STEM_WIDTH: Pixels = px(2.0);
+    pub const BULB_RADIUS: Pixels = px(9.0);
+    pub const HIT_SIZE: Pixels = px(44.0);
+
+    pub fn new(
+        side: SelectionHandleSide,
+        anchor_x: Pixels,
+        line_top: Pixels,
+        line_height: Pixels,
+        viewport_size: Size<Pixels>,
+    ) -> Self {
+        let bulb_diameter = Self::BULB_RADIUS * 2.0;
+        let line_bottom = line_top + line_height;
+        let stem_bounds = Bounds::new(
+            point(anchor_x - Self::STEM_WIDTH * 0.5, line_top),
+            size(Self::STEM_WIDTH, line_height),
+        );
+
+        let unclamped_bulb_x = match side {
+            SelectionHandleSide::Start => anchor_x - bulb_diameter,
+            SelectionHandleSide::End => anchor_x,
+        };
+        let max_x = (viewport_size.width - bulb_diameter).max(Pixels::ZERO);
+        let max_y = (viewport_size.height - bulb_diameter).max(Pixels::ZERO);
+        let bulb_origin = point(
+            unclamped_bulb_x.clamp(Pixels::ZERO, max_x),
+            line_bottom.clamp(Pixels::ZERO, max_y),
+        );
+        let bulb_bounds = Bounds::new(bulb_origin, size(bulb_diameter, bulb_diameter));
+        let bulb_center = point(
+            bulb_origin.x + Self::BULB_RADIUS,
+            bulb_origin.y + Self::BULB_RADIUS,
+        );
+        let hit_center = point(bulb_center.x, bulb_center.y - px(4.0));
+        let hit_bounds = Bounds::centered_at(hit_center, size(Self::HIT_SIZE, Self::HIT_SIZE));
+        let line_center = point(anchor_x, line_top + line_height * 0.5);
+
+        Self {
+            side,
+            stem_bounds,
+            bulb_bounds,
+            hit_bounds,
+            line_center,
+            bulb_center,
+        }
+    }
+
+    pub fn corner_radii(&self) -> Corners<Pixels> {
+        match self.side {
+            SelectionHandleSide::Start => Corners {
+                top_left: Self::BULB_RADIUS,
+                top_right: Pixels::ZERO,
+                bottom_right: Self::BULB_RADIUS,
+                bottom_left: Self::BULB_RADIUS,
+            },
+            SelectionHandleSide::End => Corners {
+                top_left: Pixels::ZERO,
+                top_right: Self::BULB_RADIUS,
+                bottom_right: Self::BULB_RADIUS,
+                bottom_left: Self::BULB_RADIUS,
+            },
+        }
+    }
+
+    pub fn paint(&self, color: Hsla, border_color: Hsla, window: &mut Window) {
+        window.paint_quad(fill(
+            window.pixel_snap_bounds(self.stem_bounds),
+            color,
+        ));
+        window.paint_quad(quad(
+            window.pixel_snap_bounds(self.bulb_bounds),
+            self.corner_radii(),
+            color,
+            Edges::all(px(1.0)),
+            border_color,
+            BorderStyle::Solid,
+        ));
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SelectionHandles {
+    pub start: Option<SelectionHandleGeometry>,
+    pub end: Option<SelectionHandleGeometry>,
+}
+
+impl SelectionHandles {
+    pub fn is_empty(&self) -> bool {
+        self.start.is_none() && self.end.is_none()
+    }
+
+    pub fn hit_test(&self, position: gpui::Point<Pixels>) -> Option<SelectionHandleGeometry> {
+        let start_hit = self
+            .start
+            .filter(|handle| handle.hit_bounds.contains(&position));
+        let end_hit = self
+            .end
+            .filter(|handle| handle.hit_bounds.contains(&position));
+
+        match (start_hit, end_hit) {
+            (Some(start), Some(end)) => {
+                let start_distance = (position - start.bulb_center).magnitude();
+                let end_distance = (position - end.bulb_center).magnitude();
+                if start_distance < end_distance {
+                    Some(start)
+                } else if end_distance < start_distance {
+                    Some(end)
+                } else if position.x < (start.bulb_center.x + end.bulb_center.x) * 0.5 {
+                    Some(start)
+                } else {
+                    Some(end)
+                }
+            }
+            (Some(handle), None) | (None, Some(handle)) => Some(handle),
+            (None, None) => None,
+        }
+    }
+
+    pub fn paint(&self, color: Hsla, border_color: Hsla, window: &mut Window) {
+        if let Some(start) = &self.start {
+            start.paint(color, border_color, window);
+        }
+        if let Some(end) = &self.end {
+            end.paint(color, border_color, window);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct HighlightedRange {
     pub start_y: Pixels,

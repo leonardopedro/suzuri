@@ -2,10 +2,12 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use collections::HashMap;
+#[cfg(any(not(target_os = "android"), test))]
 use serde::Deserialize;
 
 use crate::shell::ShellKind;
 
+#[cfg(any(not(target_os = "android"), test))]
 fn parse_env_map_from_noisy_output(output: &str) -> Result<collections::HashMap<String, String>> {
     for (position, _) in output.match_indices('{') {
         let candidate = &output[position..];
@@ -38,18 +40,37 @@ pub async fn capture(
     return capture_unix(shell_path.as_ref(), args, directory.as_ref()).await;
 }
 
-/// Try to parse the environment output before checking the exit status.
-/// The user's shell rc files may contain commands that fail (e.g. editor
-/// integrations that call posix_spawnp outside a real PTY), causing a
-/// non-zero exit status even though `zed --printenv` ran successfully and
-/// produced valid output on its separate fd.
-fn parse_env_output(
-    env_output: &str,
+#[cfg(any(target_os = "android", test))]
+fn parse_nul_delimited_env_output(output: &[u8]) -> Result<collections::HashMap<String, String>> {
+    let mut env_map = collections::HashMap::default();
+    for entry in output.split(|&byte| byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(separator_index) = entry.iter().position(|&byte| byte == b'=') else {
+            continue;
+        };
+        if separator_index == 0 {
+            continue;
+        }
+        let key = String::from_utf8_lossy(&entry[..separator_index]).into_owned();
+        let value = String::from_utf8_lossy(&entry[separator_index + 1..]).into_owned();
+        env_map.insert(key, value);
+    }
+    if env_map.is_empty() {
+        anyhow::bail!("Failed to parse NUL-delimited environment variables from shell output")
+    }
+    Ok(env_map)
+}
+
+fn parse_env_output_with<T>(
+    raw_output: T,
+    parse: impl FnOnce(T) -> Result<collections::HashMap<String, String>>,
     status: &std::process::ExitStatus,
     successful_capture_warning: impl FnOnce() -> String,
     failed_capture_error: impl FnOnce() -> String,
 ) -> Result<collections::HashMap<String, String>> {
-    match parse_env_map_from_noisy_output(env_output) {
+    match parse(raw_output) {
         Ok(env_map) => {
             if !status.success() {
                 log::warn!("{}", successful_capture_warning());
@@ -59,16 +80,35 @@ fn parse_env_output(
         Err(parse_error) => {
             if !status.success() {
                 anyhow::bail!(
-                    "{}. Failed to deserialize environment variables from json: {parse_error}. output: {env_output}",
+                    "{}. Failed to deserialize environment variables: {parse_error}",
                     failed_capture_error(),
                 );
             }
 
-            anyhow::bail!(
-                "Failed to deserialize environment variables from json: {parse_error}. output: {env_output}"
-            );
+            anyhow::bail!("Failed to deserialize environment variables: {parse_error}");
         }
     }
+}
+
+/// Try to parse the environment output before checking the exit status.
+/// The user's shell rc files may contain commands that fail (e.g. editor
+/// integrations that call posix_spawnp outside a real PTY), causing a
+/// non-zero exit status even though `zed --printenv` ran successfully and
+/// produced valid output on its separate fd.
+#[cfg(any(not(target_os = "android"), test))]
+fn parse_env_output(
+    env_output: &str,
+    status: &std::process::ExitStatus,
+    successful_capture_warning: impl FnOnce() -> String,
+    failed_capture_error: impl FnOnce() -> String,
+) -> Result<collections::HashMap<String, String>> {
+    parse_env_output_with(
+        env_output,
+        parse_env_map_from_noisy_output,
+        status,
+        successful_capture_warning,
+        failed_capture_error,
+    )
 }
 
 #[cfg(unix)]
@@ -81,11 +121,21 @@ async fn capture_unix(
 
     use crate::command::new_std_command;
 
-    let shell_kind = ShellKind::new(shell_path, false);
+    #[cfg(target_os = "android")]
+    let effective_shell_path = if shell_path.exists() {
+        shell_path
+    } else {
+        Path::new("/system/bin/sh")
+    };
+    #[cfg(not(target_os = "android"))]
+    let effective_shell_path = shell_path;
+
+    let shell_kind = ShellKind::new(effective_shell_path, false);
+    #[cfg(not(target_os = "android"))]
     let quoted_zed_path = super::get_shell_safe_zed_path(shell_kind)?;
 
     let mut command_string = String::new();
-    let mut command = new_std_command(shell_path);
+    let mut command = new_std_command(effective_shell_path);
     command.args(args);
     let (fd_num, redir) = capture_output_redirection(shell_kind);
 
@@ -128,6 +178,9 @@ async fn capture_unix(
     if let Some(prefix) = shell_kind.command_prefix() {
         command_string.push(prefix);
     }
+    #[cfg(target_os = "android")]
+    command_string.push_str(&format!("env -0 {redir}"));
+    #[cfg(not(target_os = "android"))]
     command_string.push_str(&format!("{} --printenv {}", quoted_zed_path, redir));
 
     if let ShellKind::Nushell = shell_kind {
@@ -139,27 +192,36 @@ async fn capture_unix(
     super::set_pre_exec_to_start_new_session(&mut command);
 
     let (env_output, process_output) = spawn_and_read_fd(command, fd_num).await?;
-    let env_output = String::from_utf8_lossy(&env_output);
+    let warning = || {
+        format!(
+            "login shell exited with {} but environment was captured successfully. stderr: {:?}",
+            process_output.status,
+            String::from_utf8_lossy(&process_output.stderr),
+        )
+    };
+    let failure = || {
+        format!(
+            "login shell exited with {}. stdout: {:?}, stderr: {:?}",
+            process_output.status,
+            String::from_utf8_lossy(&process_output.stdout),
+            String::from_utf8_lossy(&process_output.stderr),
+        )
+    };
 
-    parse_env_output(
-        &env_output,
+    #[cfg(target_os = "android")]
+    return parse_env_output_with(
+        env_output.as_slice(),
+        parse_nul_delimited_env_output,
         &process_output.status,
-        || {
-            format!(
-                "login shell exited with {} but environment was captured successfully. stderr: {:?}",
-                process_output.status,
-                String::from_utf8_lossy(&process_output.stderr),
-            )
-        },
-        || {
-            format!(
-                "login shell exited with {}. stdout: {:?}, stderr: {:?}",
-                process_output.status,
-                String::from_utf8_lossy(&process_output.stdout),
-                String::from_utf8_lossy(&process_output.stderr),
-            )
-        },
-    )
+        warning,
+        failure,
+    );
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let env_output = String::from_utf8_lossy(&env_output);
+        parse_env_output(&env_output, &process_output.status, warning, failure)
+    }
 }
 
 #[cfg(unix)]
@@ -378,5 +440,25 @@ mod tests {
             env_map.get("SHELL").map(String::as_str),
             Some(path!("/bin/zsh"))
         );
+    }
+
+    #[test]
+    fn parse_nul_delimited_env_output_parses_values_with_equals_and_newlines() {
+        let raw = b"PATH=/usr/bin:/bin\0MULTI=line1\nline2=val\0EMPTY=\0=ignored\0MALFORMED\0";
+        let env_map = parse_nul_delimited_env_output(raw).expect("valid NUL-delimited env");
+        assert_eq!(env_map.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(
+            env_map.get("MULTI").map(String::as_str),
+            Some("line1\nline2=val")
+        );
+        assert_eq!(env_map.get("EMPTY").map(String::as_str), Some(""));
+        assert!(!env_map.contains_key(""));
+        assert!(!env_map.contains_key("MALFORMED"));
+    }
+
+    #[test]
+    fn parse_nul_delimited_env_output_rejects_empty_or_malformed_output() {
+        assert!(parse_nul_delimited_env_output(b"").is_err());
+        assert!(parse_nul_delimited_env_output(b"\0\0NO_EQUALS\0=missing_key\0").is_err());
     }
 }

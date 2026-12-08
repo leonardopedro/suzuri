@@ -34,8 +34,8 @@ use task::TaskId;
 use terminal::{
     Clear, Copy, Event, HoveredWord, MaybeNavigationTarget, Modes, MouseInputMode, Paste,
     PasteText, Point, Range, ScrollLineDown, ScrollLineUp, ScrollPageDown, ScrollPageUp,
-    ScrollToBottom, ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus, Terminal,
-    TerminalBounds, ToggleViMode,
+    ScrollToBottom, ScrollToTop, Search, SelectionSide, ShowCharacterPalette, TaskState,
+    TaskStatus, Terminal, TerminalBounds, ToggleViMode,
     terminal_settings::{CursorShape, TerminalSettings},
 };
 use terminal_element::TerminalElement;
@@ -130,7 +130,7 @@ pub struct TerminalView {
     focus_handle: FocusHandle,
     //Currently using iTerm bell, show bell emoji in tab until input is received
     has_bell: bool,
-    context_menu: Option<(Entity<ContextMenu>, GpuiPoint<Pixels>, Subscription)>,
+    context_menu: Option<(Entity<ContextMenu>, GpuiPoint<Pixels>, gpui::Anchor, Subscription)>,
     cursor_shape: CursorShape,
     blink_manager: Entity<BlinkManager>,
     mode: TerminalMode,
@@ -155,6 +155,10 @@ pub struct TerminalView {
     show_breadcrumbs: bool,
     block_below_cursor: Option<Rc<BlockProperties>>,
     scroll_top: Pixels,
+    pub(crate) long_press_char_selection: bool,
+    pub(crate) selection_handle_drag: Option<TerminalSelectionHandleDrag>,
+    pub(crate) last_selection_handles: editor::SelectionHandles,
+    pub(crate) touch_selection_handles_visible: bool,
     scroll_handle: TerminalScrollHandle,
     ime_state: Option<ImeState>,
     self_handle: WeakEntity<Self>,
@@ -162,6 +166,15 @@ pub struct TerminalView {
     rename_editor_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _terminal_subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalSelectionHandleDrag {
+    pub(crate) fixed_anchor: Point,
+    pub(crate) fixed_side: SelectionSide,
+    pub(crate) grab_offset: GpuiPoint<Pixels>,
+    pub(crate) from_mouse: bool,
+    pub(crate) suppress_text_input: bool,
 }
 
 #[derive(Default, Clone)]
@@ -293,6 +306,10 @@ impl TerminalView {
             show_breadcrumbs: TerminalSettings::get_global(cx).toolbar.breadcrumbs,
             block_below_cursor: None,
             scroll_top: Pixels::ZERO,
+            long_press_char_selection: false,
+            selection_handle_drag: None,
+            last_selection_handles: editor::SelectionHandles::default(),
+            touch_selection_handles_visible: false,
             scroll_handle,
             needs_serialize: false,
             custom_title: None,
@@ -569,9 +586,39 @@ impl TerminalView {
         cx.emit(Event::Wakeup);
     }
 
+    pub(crate) fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn shows_selection_handles(&self, window: &Window) -> bool {
+        (cfg!(target_os = "android") || self.touch_selection_handles_visible)
+            && (self.focus_handle.is_focused(window)
+                || self.context_menu.is_some()
+                || self.selection_handle_drag.is_some())
+    }
+
     pub fn deploy_context_menu(
         &mut self,
         position: GpuiPoint<Pixels>,
+        has_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deploy_context_menu_with_anchor(
+            position,
+            gpui::Anchor::TopLeft,
+            has_selection,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn deploy_context_menu_with_anchor(
+        &mut self,
+        position: GpuiPoint<Pixels>,
+        anchor: gpui::Anchor,
         has_selection: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -642,7 +689,7 @@ impl TerminalView {
             },
         );
 
-        self.context_menu = Some((context_menu, position, subscription));
+        self.context_menu = Some((context_menu, position, anchor, subscription));
     }
 
     fn settings_changed(&mut self, cx: &mut Context<Self>) {
@@ -1558,11 +1605,12 @@ impl Render for TerminalView {
                         )
                     }),
             )
-            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+            .children(self.context_menu.as_ref().map(|(menu, position, anchor, _)| {
                 deferred(
                     anchored()
                         .position(*position)
-                        .anchor(gpui::Anchor::TopLeft)
+                        .anchor(*anchor)
+                        .snap_to_window_with_margin(px(8.0))
                         .child(menu.clone()),
                 )
                 .with_priority(1)
@@ -2507,10 +2555,134 @@ mod tests {
         });
         cx.run_until_parked();
 
-        cx.update(|_, cx| {
-            let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
-            assert_eq!(input_log, vec![b"foo".to_vec()]);
+            cx.update(|_, cx| {
+                let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
+                assert_eq!(input_log, vec![b"foo".to_vec()]);
+            });
+        }
+
+    #[gpui::test]
+    async fn test_terminal_selection_handle_touch_drag(cx: &mut TestAppContext) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.simulate_scale_factor_change(1.6875);
+        cx.simulate_resize(gpui::size(px(1744.), px(1027.)));
+        cx.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"line0\r\nalpha beta gamma delta\r\n~ $ ", cx);
+            });
+            let _ = window.draw(cx);
         });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let beta_center = cx.update(|_window, cx| {
+            let content = terminal.read(cx).last_content();
+            let bounds = content.terminal_bounds;
+            bounds.bounds.origin
+                + gpui::point(
+                    bounds.cell_width * 7.5,
+                    bounds.line_height * 1.5,
+                )
+        });
+
+        let dispatch_touch =
+            |cx: &mut VisualTestContext, id: u64, phase: gpui::TouchPhase, position: GpuiPoint<Pixels>| {
+                cx.update(|window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::Touch(gpui::TouchEvent {
+                            id: gpui::TouchId(id),
+                            phase,
+                            position,
+                            predicted_position: None,
+                            force: None,
+                        }),
+                        cx,
+                    );
+                });
+            };
+
+        dispatch_touch(&mut cx, 1, gpui::TouchPhase::Started, beta_center);
+        cx.executor().advance_clock(Duration::from_millis(550));
+        cx.run_until_parked();
+        dispatch_touch(&mut cx, 1, gpui::TouchPhase::Ended, beta_center);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (selection_after_long_press, start_handle, end_handle, cell_width) =
+            cx.update(|_window, cx| {
+                let terminal = terminal.read(cx);
+                let content = terminal.last_content();
+                let view = terminal_view.read(cx);
+                (
+                    content.selection_text.clone(),
+                    view.last_selection_handles.start,
+                    view.last_selection_handles.end,
+                    content.terminal_bounds.cell_width,
+                )
+            });
+        assert_eq!(selection_after_long_press.as_deref(), Some("beta"));
+        let start_handle = start_handle.expect("expected terminal start handle");
+        let end_handle = end_handle.expect("expected terminal end handle");
+
+        let end_drag_start = end_handle.bulb_center + gpui::point(px(0.0), px(13.0));
+        let end_drag_target = end_drag_start + gpui::point(cell_width * 6.0, Pixels::ZERO);
+        dispatch_touch(&mut cx, 2, gpui::TouchPhase::Started, end_drag_start);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                terminal_view
+                    .read(cx)
+                    .selection_handle_drag
+                    .is_some_and(|drag| drag.suppress_text_input),
+                "dragging from context menu should suppress soft-keyboard text input activation"
+            );
+        });
+        dispatch_touch(&mut cx, 2, gpui::TouchPhase::Moved, end_drag_target);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        dispatch_touch(&mut cx, 2, gpui::TouchPhase::Ended, end_drag_target);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(terminal_view.read(cx).selection_handle_drag.is_none());
+        });
+
+        let (selection_after_end_drag, updated_start_handle) = cx.update(|_window, cx| {
+            let content = terminal.read(cx).last_content();
+            let view = terminal_view.read(cx);
+            (content.selection_text.clone(), view.last_selection_handles.start)
+        });
+        assert_eq!(selection_after_end_drag.as_deref(), Some("beta gamma"));
+
+        let start_handle = updated_start_handle.unwrap_or(start_handle);
+        let start_drag_start = start_handle.bulb_center;
+        let start_drag_target = start_drag_start - gpui::point(cell_width * 6.0, Pixels::ZERO);
+        dispatch_touch(&mut cx, 3, gpui::TouchPhase::Started, start_drag_start);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        dispatch_touch(&mut cx, 3, gpui::TouchPhase::Moved, start_drag_target);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        dispatch_touch(&mut cx, 3, gpui::TouchPhase::Ended, start_drag_target);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let selection_after_start_drag =
+            cx.update(|_window, cx| terminal.read(cx).last_content().selection_text.clone());
+        assert_eq!(selection_after_start_drag.as_deref(), Some("alpha beta gamma"));
     }
 
     #[gpui::test]

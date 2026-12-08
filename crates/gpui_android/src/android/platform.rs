@@ -642,6 +642,7 @@ struct AndroidGestures;
 impl gpui::PlatformGestures for AndroidGestures {
     fn tuning(&self) -> gpui::GestureTuning {
         gpui::GestureTuning {
+            long_press_duration: std::time::Duration::from_millis(400),
             scroll_physics: gpui::ScrollPhysics::android(),
             ..gpui::GestureTuning::default()
         }

@@ -58,6 +58,7 @@ mod entry {
         // Logging is installed before the platform so that a failure in either
         // step reaches the log file.
         let log_path = install_logging(&app);
+        cache_activity_class(&app);
         install_platform_verifier(&app);
         install_soft_keyboard(&app);
         install_clipboard(&app);
@@ -65,15 +66,133 @@ mod entry {
         install_path_prompt_bridge(&app);
         install_key_character_map(&app);
 
-        // The editor keeps its state next to the log. `DIRS`-style lookups do
-        // not exist on Android, so `HOME` becomes the app's private directory
-        // and the paths crate resolves configuration, database, and cache
-        // below it.
-        if let Some(home) = app.internal_data_path() {
-            // SAFETY: this runs before any other thread is spawned, and the
-            // editor reads `HOME` on demand afterwards.
-            unsafe { std::env::set_var("HOME", &home) };
-            report(&format!("home: {}\n", home.display()));
+        // The editor keeps its state next to the log, unless Termux bootstrap is
+        // bundled, in which case `HOME` becomes `/data/data/com.termux/files/home`
+        // so `$HOME` matches Termux packages and shell sessions.
+        let vm = app.vm_as_ptr() as usize;
+        let activity = app.activity_as_ptr() as usize;
+        let files_dir = termux_files_dir(vm, activity)
+            .ok()
+            .flatten()
+            .or_else(|| app.internal_data_path());
+
+        if let Some(files_dir) = files_dir {
+            let xdg_runtime_dir = files_dir.join("xdg-runtime");
+            if let Err(error) = std::fs::create_dir_all(&xdg_runtime_dir) {
+                log::error!(
+                    "suzuri: cannot create Wayland runtime directory {}: {error}",
+                    xdg_runtime_dir.display()
+                );
+            } else {
+                use std::os::unix::fs::PermissionsExt as _;
+                if let Err(error) = std::fs::set_permissions(
+                    &xdg_runtime_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                ) {
+                    log::warn!(
+                        "suzuri: cannot chmod Wayland runtime directory {}: {error}",
+                        xdg_runtime_dir.display()
+                    );
+                }
+            }
+
+            // SAFETY: called on the main thread before spawning worker
+            // threads, GPUI, or the editor runtime.
+            unsafe {
+                std::env::set_var("XDG_RUNTIME_DIR", &xdg_runtime_dir);
+                std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+                std::env::set_var("XDG_SESSION_TYPE", "wayland");
+                std::env::set_var("XDG_CURRENT_DESKTOP", "suzuri");
+                std::env::set_var("GDK_BACKEND", "wayland");
+                std::env::set_var("QT_QPA_PLATFORM", "wayland");
+                std::env::set_var("SDL_VIDEODRIVER", "wayland");
+                std::env::set_var("MOZ_ENABLE_WAYLAND", "1");
+            }
+
+            let termux_available = has_termux_bootstrap(vm, activity).unwrap_or(false);
+            if termux_available {
+                let home_dir = files_dir.join("home");
+                let prefix_dir = files_dir.join("usr");
+                let bin_dir = prefix_dir.join("bin");
+                let tmp_dir = prefix_dir.join("tmp");
+                let bash_path = bin_dir.join("bash");
+                let cert_path = prefix_dir.join("etc/tls/cert.pem");
+
+                if let Err(error) = std::fs::create_dir_all(&home_dir) {
+                    log::error!(
+                        "suzuri: cannot create Termux home {}: {error}",
+                        home_dir.display()
+                    );
+                } else if let Err(error) = std::env::set_current_dir(&home_dir) {
+                    log::warn!(
+                        "suzuri: cannot set working directory to {}: {error}",
+                        home_dir.display()
+                    );
+                }
+
+                let updated_path = match std::env::var_os("PATH") {
+                    Some(existing) if !existing.is_empty() => {
+                        let mut combined = bin_dir.as_os_str().to_os_string();
+                        combined.push(":");
+                        combined.push(existing);
+                        combined
+                    }
+                    _ => bin_dir.as_os_str().to_os_string(),
+                };
+
+                // SAFETY: called on the main thread before spawning worker
+                // threads, GPUI, or the editor runtime.
+                unsafe {
+                    std::env::set_var("HOME", &home_dir);
+                    std::env::set_var("PREFIX", &prefix_dir);
+                    std::env::set_var("TMPDIR", &tmp_dir);
+                    std::env::set_var("SHELL", &bash_path);
+                    std::env::set_var("PATH", &updated_path);
+                    std::env::set_var("TERMUX_APP_PACKAGE_MANAGER", "apt");
+                    std::env::set_var("TERMUX_MAIN_PACKAGE_FORMAT", "debian");
+                    std::env::set_var("TERMUX_VERSION", "0.118.0");
+                    std::env::set_var("SSL_CERT_FILE", &cert_path);
+                    std::env::remove_var("LD_LIBRARY_PATH");
+                }
+                report(&format!("home: {} (termux)\n", home_dir.display()));
+
+                zed_app::set_android_shell_pending();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("termux-bootstrap".to_string())
+                    .spawn(move || {
+                        struct ReadyGuard;
+                        impl Drop for ReadyGuard {
+                            fn drop(&mut self) {
+                                zed_app::mark_android_shell_ready();
+                            }
+                        }
+
+                        let _guard = ReadyGuard;
+                        match install_termux_bootstrap(vm, activity) {
+                            Ok(true) => log::info!("Termux bootstrap is ready"),
+                            Ok(false) => log::error!("Termux bootstrap installation failed"),
+                            Err(error) => {
+                                log::error!("Termux bootstrap installation error: {error}")
+                            }
+                        }
+                    })
+                {
+                    log::error!("suzuri: cannot spawn termux-bootstrap thread: {error}");
+                    zed_app::mark_android_shell_ready();
+                }
+            } else {
+                // SAFETY: this runs before any other thread is spawned, and the
+                // editor reads `HOME` on demand afterwards.
+                unsafe { std::env::set_var("HOME", &files_dir) };
+                if let Err(error) = std::env::set_current_dir(&files_dir) {
+                    log::warn!(
+                        "suzuri: cannot set working directory to {}: {error}",
+                        files_dir.display()
+                    );
+                }
+                report(&format!("home: {}\n", files_dir.display()));
+            }
+
             gpui_android::install_app(app);
 
             log::info!(
@@ -166,22 +285,91 @@ mod entry {
     /// Connects GPUI's clipboard reads and writes to the activity's Java methods.
     ///
     /// `ClipboardManager` has no NDK API, so every access crosses into Java.
+    /// Copy runs synchronously inside GPUI's prepaint/sync pass on `android_main`'s
+    /// tight native stack, so dispatch clipboard JNI work through a dedicated
+    /// thread with a larger stack to prevent ART stack overflow.
     fn install_clipboard(app: &AndroidApp) {
-        // As with the soft keyboard, the activity outlives this registration, so
-        // its address can travel as an integer.
-        gpui_android::set_clipboard_bridge(ActivityClipboard {
-            vm: app.vm_as_ptr() as usize,
-            activity: app.activity_as_ptr() as usize,
-        });
+        let vm = app.vm_as_ptr() as usize;
+        let activity = app.activity_as_ptr() as usize;
+        let (sender, receiver) = std::sync::mpsc::channel::<ClipboardRequest>();
+        let spawn_result = std::thread::Builder::new()
+            .name("suzuri-clipboard-jni".to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    match request {
+                        ClipboardRequest::Read(reply) => {
+                            let text = match read_clipboard(vm, activity) {
+                                Ok(text) => text,
+                                Err(error) => {
+                                    log::error!("cannot read the clipboard: {error}");
+                                    None
+                                }
+                            };
+                            if let Err(error) = reply.send(text) {
+                                log::warn!("cannot deliver clipboard read result: {error}");
+                            }
+                        }
+                        ClipboardRequest::Write(text, reply) => {
+                            if let Err(error) = write_clipboard(vm, activity, &text) {
+                                log::error!("cannot write the clipboard: {error}");
+                            }
+                            if let Err(error) = reply.send(()) {
+                                log::warn!("cannot confirm clipboard write: {error}");
+                            }
+                        }
+                    }
+                }
+            });
+
+        let bridge = match spawn_result {
+            Ok(_handle) => ActivityClipboard {
+                sender: Mutex::new(Some(sender)),
+                vm,
+                activity,
+            },
+            Err(error) => {
+                log::error!("cannot spawn clipboard JNI thread: {error}");
+                ActivityClipboard {
+                    sender: Mutex::new(None),
+                    vm,
+                    activity,
+                }
+            }
+        };
+        gpui_android::set_clipboard_bridge(bridge);
+    }
+
+    enum ClipboardRequest {
+        Read(std::sync::mpsc::SyncSender<Option<String>>),
+        Write(String, std::sync::mpsc::SyncSender<()>),
     }
 
     struct ActivityClipboard {
+        sender: Mutex<Option<std::sync::mpsc::Sender<ClipboardRequest>>>,
         vm: usize,
         activity: usize,
     }
 
     impl gpui_android::ClipboardBridge for ActivityClipboard {
         fn read_text(&self) -> Option<String> {
+            let sender = self
+                .sender
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(sender) = sender {
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                if sender.send(ClipboardRequest::Read(reply_tx)).is_ok() {
+                    match reply_rx.recv_timeout(Duration::from_millis(600)) {
+                        Ok(text) => return text,
+                        Err(error) => {
+                            log::warn!("clipboard read timed out or disconnected: {error}");
+                            return None;
+                        }
+                    }
+                }
+            }
             match read_clipboard(self.vm, self.activity) {
                 Ok(text) => text,
                 Err(error) => {
@@ -192,6 +380,23 @@ mod entry {
         }
 
         fn write_text(&self, text: &str) {
+            let sender = self
+                .sender
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(sender) = sender {
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                if sender
+                    .send(ClipboardRequest::Write(text.to_string(), reply_tx))
+                    .is_ok()
+                {
+                    if let Err(error) = reply_rx.recv_timeout(Duration::from_millis(600)) {
+                        log::warn!("clipboard write timed out or disconnected: {error}");
+                    }
+                    return;
+                }
+            }
             if let Err(error) = write_clipboard(self.vm, self.activity, text) {
                 log::error!("cannot write the clipboard: {error}");
             }
@@ -367,6 +572,9 @@ mod entry {
         match documents().lock() {
             Ok(mut documents) => {
                 for (path, uri) in paths.iter().zip(uris) {
+                    if uri.is_empty() {
+                        continue;
+                    }
                     let synced = if is_new { None } else { file_stamp(path) };
                     documents.insert(
                         path.clone(),
@@ -581,12 +789,94 @@ mod entry {
         })
     }
 
+    fn termux_files_dir(vm: usize, activity: usize) -> jni::errors::Result<Option<PathBuf>> {
+        // SAFETY: the address belongs to the VM serving this process.
+        let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
+        vm.attach_current_thread(|env| {
+            let class = activity_class(env, activity)?;
+            let path = env
+                .call_static_method(
+                    class,
+                    jni::jni_str!("termuxFilesDir"),
+                    jni::jni_sig!(() -> JString),
+                    &[],
+                )?
+                .l()?;
+            if path.is_null() {
+                return Ok(None);
+            }
+            let path = env.cast_local::<jni::objects::JString>(path)?;
+            let path = path.try_to_string(env)?;
+            Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+        })
+    }
+
+    fn has_termux_bootstrap(vm: usize, activity: usize) -> jni::errors::Result<bool> {
+        // SAFETY: the address belongs to the VM serving this process.
+        let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
+        vm.attach_current_thread(|env| {
+            let class = activity_class(env, activity)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("hasTermuxBootstrap"),
+                jni::jni_sig!(() -> jboolean),
+                &[],
+            )?
+            .z()
+        })
+    }
+
+    fn install_termux_bootstrap(vm: usize, activity: usize) -> jni::errors::Result<bool> {
+        // SAFETY: the address belongs to the VM serving this process.
+        let vm = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) };
+        vm.attach_current_thread(|env| {
+            let class = activity_class(env, activity)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("installTermuxBootstrap"),
+                jni::jni_sig!(() -> jboolean),
+                &[],
+            )?
+            .z()
+        })
+    }
+
+    static ACTIVITY_CLASS: OnceLock<jni::refs::Global<jni::objects::JClass<'static>>> =
+        OnceLock::new();
+
+    fn cache_activity_class(app: &AndroidApp) {
+        let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
+        let activity = app.activity_as_ptr() as jni::sys::jobject;
+        let cached = vm.attach_current_thread(|env| {
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity) };
+            let class = jni::objects::LoaderContext::FromObject(&activity).load_class(
+                env,
+                jni::jni_str!("app.suzuri.SuzuriActivity"),
+                true,
+            )?;
+            env.new_global_ref(&class)
+        });
+        match cached {
+            Ok(global_class) => {
+                if ACTIVITY_CLASS.set(global_class).is_err() {
+                    log::debug!("app.suzuri.SuzuriActivity class already cached");
+                }
+            }
+            Err(error) => {
+                log::warn!("cannot cache app.suzuri.SuzuriActivity class: {error}");
+            }
+        }
+    }
+
     /// Loads `app.suzuri.SuzuriActivity` through the activity's own class loader,
     /// which is the only loader that can see the APK's classes.
     fn activity_class<'local>(
         env: &mut jni::Env<'local>,
         activity: usize,
     ) -> jni::errors::Result<jni::objects::JClass<'local>> {
+        if let Some(cached) = ACTIVITY_CLASS.get() {
+            return env.new_local_ref(cached);
+        }
         // SAFETY: the activity is a global reference held by `android-activity`
         // for as long as the run loop exists.
         let activity =

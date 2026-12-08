@@ -220,6 +220,9 @@ pub fn main_entry() {
     main_run(Args::parse());
 }
 
+#[cfg(target_os = "android")]
+pub use terminal::{mark_android_shell_ready, set_android_shell_pending};
+
 /// Starts the editor from the Android activity thread.
 ///
 /// `gpui_android` must already be installed with the activity, and `HOME` must
@@ -846,6 +849,8 @@ fn main_run(args: Args) {
         suzuri_sync::init(cx);
         tabular_data_preview::init(cx);
         svg_preview::init(cx);
+        #[cfg(target_os = "android")]
+        wayland_view::init(cx);
         onboarding::init(cx);
         settings_ui::init(cx);
         keymap_editor::init(cx);

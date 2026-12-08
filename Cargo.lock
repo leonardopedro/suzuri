@@ -21633,6 +21633,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wayland_view"
+version = "0.1.0"
+dependencies = [
+ "async-channel 2.5.0",
+ "gpui",
+ "image",
+ "libc",
+ "log",
+ "smallvec",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23833,6 +23848,7 @@ dependencies = [
  "telemetry",
  "telemetry_events",
  "tempfile",
+ "terminal",
  "terminal_view",
  "theme",
  "theme_extension",
@@ -23854,6 +23870,7 @@ dependencies = [
  "vim",
  "vim_mode_setting",
  "watch",
+ "wayland_view",
  "web_search",
  "web_search_providers",
  "which_key",

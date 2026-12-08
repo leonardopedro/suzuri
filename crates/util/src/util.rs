@@ -311,6 +311,9 @@ fn load_shell_from_passwd() -> Result<()> {
     );
 
     let shell = unsafe { std::ffi::CStr::from_ptr(entry.pw_shell).to_str().unwrap() };
+    #[cfg(target_os = "android")]
+    let should_set_shell = std::env::var_os("SHELL").is_none_or(|shell_env| shell_env.is_empty());
+    #[cfg(not(target_os = "android"))]
     let should_set_shell = std::env::var("SHELL").map_or(true, |shell_env| {
         shell_env != shell && !std::path::Path::new(&shell_env).exists()
     });

@@ -6,7 +6,9 @@
 //! why no synthetic mouse events are produced here.
 
 use super::platform::AndroidPlatformState;
-use crate::android_helpers::{MouseTracker, PointerButton, TapCandidate};
+use crate::android_helpers::{
+    MouseTracker, PointerButton, TapCandidate, ascii_key_character, ime_key_character,
+};
 use android_activity::{
     InputStatus,
     input::{
@@ -227,10 +229,19 @@ pub(super) fn dispatch_text(platform: &AndroidPlatformState, event: TextInput) {
             let Some(key) = key_name(Keycode::from(key_code)) else {
                 return;
             };
+            let key_modifiers = modifiers(meta_state);
+            let key_capslock = capslock(meta_state);
             let keystroke = gpui::Keystroke {
-                modifiers: modifiers(meta_state),
+                modifiers: key_modifiers,
                 key: key.into(),
-                key_char: ascii_character(key, modifiers(meta_state), capslock(meta_state)),
+                key_char: ime_key_character(
+                    key,
+                    key_modifiers.control,
+                    key_modifiers.alt,
+                    key_modifiers.platform,
+                    key_modifiers.shift,
+                    key_capslock.on,
+                ),
             };
             if down {
                 window.key_down(keystroke, false);
@@ -695,24 +706,7 @@ fn typed_character(
 /// The character of a key whose name is an ASCII letter, digit, or the space
 /// bar, which is what a device without a `KeyCharacterMap` can still report.
 fn ascii_character(key: &str, modifiers: Modifiers, capslock: Capslock) -> Option<String> {
-    if key == "space" {
-        return Some(" ".to_string());
-    }
-    let mut characters = key.chars();
-    let character = characters.next()?;
-    if characters.next().is_some() {
-        return None;
-    }
-    let uppercase = modifiers.shift ^ capslock.on;
-    match character {
-        'a'..='z' => Some(if uppercase {
-            character.to_ascii_uppercase().to_string()
-        } else {
-            character.to_string()
-        }),
-        '0'..='9' if !modifiers.shift => Some(character.to_string()),
-        _ => None,
-    }
+    ascii_key_character(key, modifiers.shift, capslock.on)
 }
 
 fn modifiers(meta_state: MetaState) -> Modifiers {

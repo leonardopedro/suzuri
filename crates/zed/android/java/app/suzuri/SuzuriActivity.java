@@ -21,6 +21,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
@@ -49,6 +51,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class SuzuriActivity extends NativeActivity {
     static {
@@ -246,6 +251,30 @@ public class SuzuriActivity extends NativeActivity {
         if (activity == null) {
             return null;
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readClipboardTextOnUiThread(activity);
+        }
+        final AtomicReference<String> result = new AtomicReference<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    result.set(readClipboardTextOnUiThread(activity));
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        return result.get();
+    }
+
+    private static String readClipboardTextOnUiThread(SuzuriActivity activity) {
         ClipboardManager manager = activity.getSystemService(ClipboardManager.class);
         if (manager == null || !manager.hasPrimaryClip()) {
             return null;
@@ -264,11 +293,25 @@ public class SuzuriActivity extends NativeActivity {
         if (activity == null) {
             return;
         }
+        final String value = text == null ? "" : text;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            writeClipboardTextOnUiThread(activity, value);
+            return;
+        }
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                writeClipboardTextOnUiThread(activity, value);
+            }
+        });
+    }
+
+    private static void writeClipboardTextOnUiThread(SuzuriActivity activity, String text) {
         ClipboardManager manager = activity.getSystemService(ClipboardManager.class);
         if (manager == null) {
             return;
         }
-        manager.setPrimaryClip(ClipData.newPlainText("suzuri", text == null ? "" : text));
+        manager.setPrimaryClip(ClipData.newPlainText("suzuri", text));
     }
 
     // Called from the native side when GPUI opens a URL, such as a link clicked
@@ -287,6 +330,26 @@ public class SuzuriActivity extends NativeActivity {
         }
     }
 
+    // Called from native startup to locate the canonical files directory for the
+    // Termux prefix and to unpack or verify the bundled bootstrap archive.
+    public static String termuxFilesDir() {
+        SuzuriActivity activity = instance;
+        if (activity == null) {
+            return null;
+        }
+        return TermuxBootstrap.resolveFilesDir(activity).getAbsolutePath();
+    }
+
+    public static boolean hasTermuxBootstrap() {
+        SuzuriActivity activity = instance;
+        return activity != null && TermuxBootstrap.isAvailable(activity);
+    }
+
+    public static boolean installTermuxBootstrap() {
+        SuzuriActivity activity = instance;
+        return activity != null && TermuxBootstrap.ensureInstalled(activity);
+    }
+
     // Document pickers. The system's file UI is an activity of its own, so the
     // native side cannot show it and the results arrive here.
     //
@@ -301,6 +364,12 @@ public class SuzuriActivity extends NativeActivity {
     private static boolean pickerOpen;
     private static long pendingRequest;
 
+    private Uri homeDocumentUri() {
+        File baseDir = SuzuriDocumentsProvider.baseDir(this);
+        return DocumentsContract.buildDocumentUri(
+                getPackageName() + ".documents", baseDir.getAbsolutePath());
+    }
+
     // Called from the native side to pick documents to open.
     public static void pickDocuments(long request, boolean multiple) {
         SuzuriActivity activity = instance;
@@ -311,6 +380,7 @@ public class SuzuriActivity extends NativeActivity {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
+        intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, activity.homeDocumentUri());
         if (multiple) {
             intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         }
@@ -327,6 +397,7 @@ public class SuzuriActivity extends NativeActivity {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
+        intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, activity.homeDocumentUri());
         if (suggestedName != null && !suggestedName.isEmpty()) {
             intent.putExtra(Intent.EXTRA_TITLE, suggestedName);
         }
@@ -390,10 +461,23 @@ public class SuzuriActivity extends NativeActivity {
 
         List<String> paths = new ArrayList<>();
         List<String> uris = new ArrayList<>();
+        String ownAuthority = getPackageName() + ".documents";
         try {
+            String filesCanonical = TermuxBootstrap.resolveFilesDir(this).getCanonicalPath();
             for (Uri uri : picked) {
                 if (uri == null) {
                     continue;
+                }
+                if (ownAuthority.equals(uri.getAuthority())) {
+                    String documentId = DocumentsContract.getDocumentId(uri);
+                    File resolved = new File(documentId);
+                    String resolvedCanonical = resolved.getCanonicalPath();
+                    if (resolvedCanonical.equals(filesCanonical)
+                            || resolvedCanonical.startsWith(filesCanonical + File.separator)) {
+                        paths.add(resolved.getAbsolutePath());
+                        uris.add("");
+                        continue;
+                    }
                 }
                 paths.add(
                         requestCode == REQUEST_CREATE_DOCUMENT
@@ -676,6 +760,11 @@ public class SuzuriActivity extends NativeActivity {
             }
             nativeKeyEvent(keyCode, false, event.getMetaState());
             return true;
+        }
+
+        @Override
+        public boolean onKeyShortcut(int keyCode, KeyEvent event) {
+            return false;
         }
 
         @Override

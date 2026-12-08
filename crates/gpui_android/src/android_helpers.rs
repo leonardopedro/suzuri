@@ -266,11 +266,51 @@ pub(crate) fn deletion_range(
     }
 }
 
+/// Maps an ASCII GPUI key name to its character representation when typed without
+/// hardware shortcut modifiers.
+pub(crate) fn ascii_key_character(key: &str, shift: bool, capslock_on: bool) -> Option<String> {
+    if key == "space" {
+        return Some(" ".to_string());
+    }
+    let mut characters = key.chars();
+    let character = characters.next()?;
+    if characters.next().is_some() {
+        return None;
+    }
+    let uppercase = shift ^ capslock_on;
+    match character {
+        'a'..='z' => Some(if uppercase {
+            character.to_ascii_uppercase().to_string()
+        } else {
+            character.to_string()
+        }),
+        '0'..='9' if !shift => Some(character.to_string()),
+        _ => None,
+    }
+}
+
+/// Returns the typed character for a key forwarded by `InputProxy`, suppressing
+/// `key_char` when shortcut modifiers are active so keymap dispatch matches
+/// the exact key combination.
+pub(crate) fn ime_key_character(
+    key: &str,
+    control: bool,
+    alt: bool,
+    platform: bool,
+    shift: bool,
+    capslock_on: bool,
+) -> Option<String> {
+    if control || alt || platform {
+        return None;
+    }
+    ascii_key_character(key, shift, capslock_on)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         MouseTracker, PointerButton, TapCandidate, deletion_range, font_has_cbdt_tables,
-        local_deletion_window, scale_insets,
+        ime_key_character, local_deletion_window, scale_insets,
     };
     use std::time::{Duration, Instant};
 
@@ -404,5 +444,21 @@ mod tests {
         assert_eq!(scale_insets([0, 48, -12, 95], 2.0), [0.0, 24.0, 0.0, 47.5]);
         assert_eq!(scale_insets([10, 20, 30, 40], 1.0), [10.0, 20.0, 30.0, 40.0]);
         assert_eq!(scale_insets([0, 0, -5, 0], 0.0), [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn ime_key_character_omits_shortcut_modifiers() {
+        assert_eq!(ime_key_character("c", true, false, false, true, false), None);
+        assert_eq!(ime_key_character("c", true, false, false, false, false), None);
+        assert_eq!(ime_key_character("c", false, true, false, false, false), None);
+        assert_eq!(ime_key_character("c", false, false, true, false, false), None);
+        assert_eq!(
+            ime_key_character("c", false, false, false, true, false),
+            Some("C".to_string())
+        );
+        assert_eq!(
+            ime_key_character("c", false, false, false, false, false),
+            Some("c".to_string())
+        );
     }
 }

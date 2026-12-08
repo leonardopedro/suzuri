@@ -22,8 +22,10 @@ help_info() {
     --so PATH         The cross-compiled libsuzuri.so to package (required).
     --abi ABI         Android ABI directory: arm64-v8a, armeabi-v7a, x86, x86_64.
                       Default: read from the ELF header of --so.
-    --package NAME    Application id, replacing the manifest's app.suzuri.suzuri.
+    --package NAME    Application id, replacing the manifest's com.termux.
     --emoji-font PATH Bundle a CBDT NotoColorEmoji.ttf into assets/fonts/.
+    --termux-bootstrap PATH
+                      Bundle Termux bootstrap-<arch>.zip into assets/termux/.
     --output PATH     Write the .apk here (default: target/release/suzuri_<version>_<abi>.apk).
 
   Environment:
@@ -31,10 +33,12 @@ help_info() {
     ANDROID_BUILD_TOOLS  Build-tools version (default: newest installed).
     JAVA_HOME            JDK providing keytool and jar.
     ANDROID_MIN_SDK      minSdkVersion (default: 26).
-    ANDROID_TARGET_SDK   targetSdkVersion (default: 33).
+    ANDROID_TARGET_SDK   targetSdkVersion (default: 28).
     SUZURI_ANDROID_ICON  Launcher icon source (default: crates/zed/resources/app-icon.png).
     SUZURI_ANDROID_EMOJI_FONT
                          CBDT NotoColorEmoji.ttf source when --emoji-font is not passed.
+    SUZURI_TERMUX_BOOTSTRAP
+                         Termux bootstrap-<arch>.zip source when --termux-bootstrap is not passed.
     ANDROID_TOOLCHAIN_BIN
                          Directory of wrapper executables searched before
                          build-tools, for hosts that cannot exec the SDK's own
@@ -57,6 +61,7 @@ abi=""
 output=""
 package=""
 emoji_font=""
+termux_bootstrap=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     -h|--help)
@@ -81,6 +86,11 @@ while [[ $# -gt 0 ]]; do
     --emoji-font)
       [[ $# -ge 2 ]] || die "--emoji-font needs a path"
       emoji_font=$2
+      shift 2
+      ;;
+    --termux-bootstrap)
+      [[ $# -ge 2 ]] || die "--termux-bootstrap needs a path"
+      termux_bootstrap=$2
       shift 2
       ;;
     --output)
@@ -131,7 +141,7 @@ android_jar=$(find -L "$sdk_root/platforms" -mindepth 2 -maxdepth 2 -name androi
 [[ -n "$android_jar" ]] || die "No platforms/android-*/android.jar under $sdk_root; install a platform with sdkmanager."
 
 min_sdk=${ANDROID_MIN_SDK:-26}
-target_sdk=${ANDROID_TARGET_SDK:-33}
+target_sdk=${ANDROID_TARGET_SDK:-28}
 
 elf_header=$(readelf -h "$so" 2>&1) \
   || die "$so is not an ELF shared object: $elf_header"
@@ -207,6 +217,12 @@ if [[ -n "$emoji_font" ]]; then
   mkdir -p "$assets_dir/fonts"
   install -m 644 "$emoji_font" "$assets_dir/fonts/NotoColorEmoji.ttf"
 fi
+termux_bootstrap=${termux_bootstrap:-${SUZURI_TERMUX_BOOTSTRAP:-}}
+if [[ -n "$termux_bootstrap" ]]; then
+  [[ -f "$termux_bootstrap" ]] || die "Termux bootstrap archive not found: $termux_bootstrap"
+  mkdir -p "$assets_dir/termux"
+  install -m 644 "$termux_bootstrap" "$assets_dir/termux/bootstrap.zip"
+fi
 
 link=(
   aapt2 link
@@ -220,8 +236,8 @@ link=(
   "$work/res.zip"
 )
 if [[ -d "$assets_dir" ]] && find "$assets_dir" -type f -print -quit | grep -q .; then
-  # Keep fonts uncompressed so AAssetManager can map them directly.
-  link+=(-A "$assets_dir" -0 ttf)
+  # Keep fonts and bootstrap archives uncompressed so AAssetManager can map them directly.
+  link+=(-A "$assets_dir" -0 ttf -0 zip)
 fi
 if [[ -n "$package" ]]; then
   link+=(--rename-manifest-package "$package")
