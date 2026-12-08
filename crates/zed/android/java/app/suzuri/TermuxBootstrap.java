@@ -1,0 +1,294 @@
+package app.suzuri;
+
+// Derived from Termux (`termux/termux-app`, `TermuxInstaller.java` and
+// `TermuxShellEnvironment.java`), licensed under GNU General Public License
+// v3.0 (`GPL-3.0-only`). See `crates/zed/android/TERMUX_NOTICE.md`.
+
+import android.content.Context;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+final class TermuxBootstrap {
+    private static final String LOG_TAG = "Suzuri";
+    private static final String ASSET_PATH = "termux/bootstrap.zip";
+    private static final String SECOND_STAGE_REL =
+            "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh";
+    private static final String SECOND_STAGE_LOCK_REL =
+            "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh.lock";
+    private static final String TERMUX_VERSION = "0.118.0";
+
+    private static final class SymlinkSpec {
+        final String target;
+        final File link;
+
+        SymlinkSpec(String target, File link) {
+            this.target = target;
+            this.link = link;
+        }
+    }
+
+    private TermuxBootstrap() {}
+
+    static File resolveFilesDir(Context context) {
+        String packageName = context.getPackageName();
+        File canonicalFiles = new File("/data/data/" + packageName + "/files");
+        if (canonicalFiles.isDirectory()) {
+            return canonicalFiles;
+        }
+        return context.getFilesDir();
+    }
+
+    static boolean hasBootstrapAsset(Context context) {
+        try (InputStream ignored = context.getAssets().open(ASSET_PATH)) {
+            return true;
+        } catch (IOException error) {
+            return false;
+        }
+    }
+
+    static boolean isPrefixPopulated(File filesDir) {
+        File prefixDir = new File(filesDir, "usr");
+        return new File(prefixDir, "bin/pkg").exists()
+                || new File(prefixDir, "bin/bash").exists();
+    }
+
+    static boolean isAvailable(Context context) {
+        return isPrefixPopulated(resolveFilesDir(context)) || hasBootstrapAsset(context);
+    }
+
+    static synchronized boolean ensureInstalled(Context context) {
+        try {
+            File filesDir = resolveFilesDir(context);
+            File homeDir = new File(filesDir, "home");
+            File prefixDir = new File(filesDir, "usr");
+            File stagingDir = new File(filesDir, "usr-staging");
+
+            ensureDirectory(homeDir, 0700);
+
+            if (!isPrefixPopulated(filesDir)) {
+                if (!hasBootstrapAsset(context)) {
+                    Log.w(LOG_TAG, "Termux bootstrap asset missing at " + ASSET_PATH);
+                    return false;
+                }
+                extractBootstrap(context, prefixDir, stagingDir);
+            }
+
+            ensureDirectory(new File(prefixDir, "tmp"), 0700);
+            return runSecondStage(homeDir, prefixDir);
+        } catch (Exception error) {
+            Log.e(LOG_TAG, "Termux bootstrap setup failed", error);
+            return false;
+        }
+    }
+
+    private static void extractBootstrap(Context context, File prefixDir, File stagingDir)
+            throws IOException, ErrnoException {
+        Log.i(LOG_TAG, "Extracting Termux bootstrap into " + stagingDir.getAbsolutePath());
+        deleteRecursively(stagingDir);
+        deleteRecursively(prefixDir);
+        ensureDirectory(stagingDir, 0700);
+
+        String stagingRoot = stagingDir.getCanonicalPath();
+        String stagingPrefix = stagingRoot + File.separator;
+        List<SymlinkSpec> symlinks = new ArrayList<>();
+        byte[] buffer = new byte[8192];
+
+        try (InputStream assetStream = context.getAssets().open(ASSET_PATH);
+                ZipInputStream zipInput = new ZipInputStream(assetStream)) {
+            ZipEntry entry;
+            while ((entry = zipInput.getNextEntry()) != null) {
+                String entryName = entry.getName();
+                if ("SYMLINKS.txt".equals(entryName)) {
+                    BufferedReader reader =
+                            new BufferedReader(
+                                    new InputStreamReader(zipInput, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (line.isEmpty()) {
+                            continue;
+                        }
+                        String[] parts = line.split("\u2190", -1);
+                        if (parts.length != 2) {
+                            throw new IOException("Malformed SYMLINKS.txt line: " + line);
+                        }
+                        File linkFile = resolveEntryPath(stagingDir, stagingRoot, stagingPrefix, parts[1]);
+                        symlinks.add(new SymlinkSpec(parts[0], linkFile));
+                    }
+                    continue;
+                }
+
+                File targetFile = resolveEntryPath(stagingDir, stagingRoot, stagingPrefix, entryName);
+                if (entry.isDirectory()) {
+                    ensureDirectory(targetFile, 0700);
+                    continue;
+                }
+
+                File parent = targetFile.getParentFile();
+                if (parent != null) {
+                    ensureDirectory(parent, 0700);
+                }
+                try (FileOutputStream output = new FileOutputStream(targetFile)) {
+                    int readBytes;
+                    while ((readBytes = zipInput.read(buffer)) != -1) {
+                        output.write(buffer, 0, readBytes);
+                    }
+                }
+                if (needsExecutableMode(entryName)) {
+                    Os.chmod(targetFile.getAbsolutePath(), 0700);
+                }
+            }
+        }
+
+        if (symlinks.isEmpty()) {
+            throw new IOException("Bootstrap archive did not contain any SYMLINKS.txt entries");
+        }
+
+        for (SymlinkSpec spec : symlinks) {
+            File parent = spec.link.getParentFile();
+            if (parent != null) {
+                ensureDirectory(parent, 0700);
+            }
+            if (pathExistsRaw(spec.link)) {
+                deleteRecursively(spec.link);
+            }
+            Os.symlink(spec.target, spec.link.getAbsolutePath());
+        }
+
+        ensureDirectory(new File(stagingDir, "tmp"), 0700);
+
+        if (!stagingDir.renameTo(prefixDir)) {
+            throw new IOException(
+                    "Failed to rename "
+                            + stagingDir.getAbsolutePath()
+                            + " to "
+                            + prefixDir.getAbsolutePath());
+        }
+        Log.i(LOG_TAG, "Termux bootstrap extracted to " + prefixDir.getAbsolutePath());
+    }
+
+    private static File resolveEntryPath(
+            File stagingDir, String stagingRoot, String stagingPrefix, String relativePath)
+            throws IOException {
+        File resolved = new File(stagingDir, relativePath);
+        String canonical = resolved.getCanonicalPath();
+        if (!canonical.equals(stagingRoot) && !canonical.startsWith(stagingPrefix)) {
+            throw new IOException("Blocked zip path outside staging prefix: " + relativePath);
+        }
+        return resolved;
+    }
+
+    private static boolean needsExecutableMode(String entryName) {
+        return entryName.startsWith("bin/")
+                || entryName.startsWith("libexec")
+                || entryName.startsWith("lib/apt/apt-helper")
+                || entryName.startsWith("lib/apt/methods")
+                || entryName.startsWith("etc/termux/termux-bootstrap/second-stage/");
+    }
+
+    private static boolean runSecondStage(File homeDir, File prefixDir)
+            throws IOException, ErrnoException, InterruptedException {
+        File lockFile = new File(prefixDir, SECOND_STAGE_LOCK_REL);
+        if (pathExistsRaw(lockFile)) {
+            return true;
+        }
+        File secondStage = new File(prefixDir, SECOND_STAGE_REL);
+        if (!secondStage.isFile()) {
+            return true;
+        }
+
+        Os.chmod(secondStage.getAbsolutePath(), 0700);
+        File bash = new File(prefixDir, "bin/bash");
+        File tmpDir = new File(prefixDir, "tmp");
+        File binDir = new File(prefixDir, "bin");
+        File certFile = new File(prefixDir, "etc/tls/cert.pem");
+
+        ProcessBuilder builder =
+                new ProcessBuilder(bash.getAbsolutePath(), secondStage.getAbsolutePath());
+        builder.redirectErrorStream(true);
+        Map<String, String> environment = builder.environment();
+        environment.put("PREFIX", prefixDir.getAbsolutePath());
+        environment.put("HOME", homeDir.getAbsolutePath());
+        environment.put("TMPDIR", tmpDir.getAbsolutePath());
+        environment.put("PATH", binDir.getAbsolutePath());
+        environment.put("TERMUX_APP_PACKAGE_MANAGER", "apt");
+        environment.put("TERMUX_MAIN_PACKAGE_FORMAT", "debian");
+        environment.put("TERMUX_VERSION", TERMUX_VERSION);
+        if (certFile.isFile()) {
+            environment.put("SSL_CERT_FILE", certFile.getAbsolutePath());
+        }
+        environment.remove("LD_LIBRARY_PATH");
+        environment.remove("LD_PRELOAD");
+
+        Process process = builder.start();
+        try (BufferedReader reader =
+                new BufferedReader(
+                        new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                Log.i(LOG_TAG, "termux-second-stage: " + line);
+            }
+        }
+
+        int exitCode = process.waitFor();
+        if (exitCode != 0) {
+            Log.e(LOG_TAG, "termux-bootstrap-second-stage.sh exited with status " + exitCode);
+            return false;
+        }
+        Log.i(LOG_TAG, "Termux second-stage configuration completed");
+        return true;
+    }
+
+    private static void ensureDirectory(File directory, int mode) throws ErrnoException, IOException {
+        if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
+            throw new IOException("Failed to create directory " + directory.getAbsolutePath());
+        }
+        Os.chmod(directory.getAbsolutePath(), mode);
+    }
+
+    private static boolean pathExistsRaw(File path) {
+        try {
+            Os.lstat(path.getAbsolutePath());
+            return true;
+        } catch (ErrnoException error) {
+            return false;
+        }
+    }
+
+    private static void deleteRecursively(File path) throws ErrnoException, IOException {
+        StructStat stat;
+        try {
+            stat = Os.lstat(path.getAbsolutePath());
+        } catch (ErrnoException error) {
+            if (error.errno == OsConstants.ENOENT) {
+                return;
+            }
+            throw error;
+        }
+
+        if (OsConstants.S_ISDIR(stat.st_mode)) {
+            File[] children = path.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursively(child);
+                }
+            }
+        }
+        Os.remove(path.getAbsolutePath());
+    }
+}
