@@ -234,3 +234,18 @@ Termux packages reuse `avm_exec::builder::canonical_archive` (deterministic usta
 - **Deeply prefix-baking tools (`python`, `clang`, `perl`, `fontconfig`):** Even inside `s/<dir>/`, tools that compile paths into `.rodata` stay tagged `PrefixMode::Pinned` for `app.suzuri`'s store root rather than falsely claiming universal relocatability.
 - **Licensing & F-Droid compliance:** Termux-derived glue ([`TERMUX_NOTICE.md`](crates/zed/android/TERMUX_NOTICE.md)) and GPL-3.0 packages match Suzuri's `GPL-3.0-or-later` app crates ([`LICENSE-GPL`](LICENSE-GPL)), while Apache-2.0 crates (`gpui`, `gpui_android`, `util`) stay GPL-free; every package keeps `share/doc/<pkg>/copyright`; bundled `NotoColorEmoji.ttf` must trace to open-source buildable upstream inputs.
 - **`../graft` checkout sync caveat (`PLAN_avm_pkg.md`):** Standalone `avm-cas` `GAVMPK02` packs, LSM covers, `Deploy`, `PackRepo`, `D24` claims, and S3/static-HTTPS R2 transport work independently of `../graft`, keeping Sprints 1–6 unblocked.
+
+---
+
+## §8 Cross-Plan Compatibility Contract (`PLAN_avm_pkg.md`, `PLAN_umbrella_production.md` & `plan_lfi.md`)
+
+1. **[`../australVM/PLAN_avm_pkg.md`](../australVM/PLAN_avm_pkg.md) (§10–§11 — Packaging, CAS & Signing Plane):**
+   Owns `avm-manifest` (`FORMAT_V4` ML-DSA-65 FIPS 204; `FORMAT_V5` adds §11's `prefix_profile` + `prefix_mode`; legacy v1–v3 Ed25519 refused at verify), `avm-cas` (`GAVMPK02` packs, LSM covers, `PackRepo`, `Deployment`), `avm-exec` (`canonical_archive`, `elf_audit`, `loader`), and `pkg-bootstrap-chain`.
+2. **[`../australVM/PLAN_umbrella_production.md`](../australVM/PLAN_umbrella_production.md) (§1.1, §2.7, `U25`/`U26` — Host Orchestration & Prefix Seam):**
+   Owns host `umbrella` orchestration, `avm-adapter-rt` (`libc`-only), `D24` bundle claim alignment, `U25`'s `$ORIGIN`/relocatable prefix discipline (`scripts/install-umbrella --prefix`), and `scripts/check-lockfiles` guarding `safestos/pkg` alongside `umbrella`/`fuzz`/`safestos/adapter-rt`. `safestos/pkg` stays Cranelift-free, and [`../australVM/PLAN_umbrella_bend.md`](../australVM/PLAN_umbrella_bend.md) remains paused/out of scope.
+3. **[`../australVM/plan_lfi.md`](../australVM/plan_lfi.md) (§2c, L4/L7 — Untrusted `.avm` Cell Confinement):**
+   Owns untrusted Austral CPS and LFI-sandboxed Rust+`cap-std` `.avm` cell confinement (`load_with_bti` `LFI-4002`, `lfi-verify` `LFI-4003`, `cps_worker` / Android `OpenShellSandboxService` FD-only sealed `memfd` with zero app-data path access). Strictly complementary to this plan's native Bionic userland store (`files/s/<26-b32>-<name>/`): both consume the same `avm-manifest` ML-DSA-65 + `GAVMPK02` + `PackRepo` transport without relaxing either admission boundary.
+4. **Shared Cross-Plan Invariants:**
+   - **Single signing identity:** `avm-manifest` `FORMAT_V4`/`FORMAT_V5` ML-DSA-65 + `--allow-signer` + `D24` freshness claims (never a second signing format).
+   - **Zero absolute `RPATH`/`RUNPATH`:** Strictly relative `$ORIGIN` paths everywhere (`U25` host prefix + `avm-pkg` §11 + Suzuri `s/<dir>/`).
+   - **Totality & verification discipline:** Austral package recipes use `fold`-only structural totality (`--pkg-totality=true`), `stage0-posix` (`357-byte hex0`) anchors Sprint 6's C/C++ toolchain bootstrap (`MMC` + `mm0-c` kept optional for runtime verifier hardening), and every gate obeys the honesty rule (never marking unrun or host-infeasible device checks as passing).
