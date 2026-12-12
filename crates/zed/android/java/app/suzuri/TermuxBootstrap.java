@@ -32,6 +32,19 @@ final class TermuxBootstrap {
     private static final String SECOND_STAGE_LOCK_REL =
             "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh.lock";
     private static final String TERMUX_VERSION = "0.118.0";
+    private static final String UPSTREAM_SOURCE_HOSTS = "packages-cf.termux.dev packages.termux.dev";
+    private static final String MIRROR_SOURCES =
+            "# Termux packages are served by the linux.airma.de mirror; the signatures\n"
+                    + "# are Termux's own, verified by etc/apt/trusted.gpg.d/termux-autobuilds.gpg.\n"
+                    + "deb https://linux.airma.de/termux/termux-main/ stable main\n";
+    // The mirror republishes Termux's debs unchanged and every payload path is
+    // /data/data/com.termux/files/usr/..., so it only installs under that id.
+    private static final String MIRROR_APP_ID = "com.termux";
+    private static final String UNSERVED_PREFIX_SOURCES =
+            "# No repository is enabled: the linux.airma.de mirror carries Termux\n"
+                    + "# packages built for /data/data/com.termux/files/usr, and this build\n"
+                    + "# installs under its own application id. Packages built for this\n"
+                    + "# prefix are not published yet (see PLAN_termux_avm_pkg.md).\n";
 
     private static final class SymlinkSpec {
         final String target;
@@ -89,12 +102,56 @@ final class TermuxBootstrap {
                 extractBootstrap(context, prefixDir, stagingDir);
             }
 
+            configurePackageMirror(prefixDir, context.getPackageName());
             ensureDirectory(new File(prefixDir, "tmp"), 0700);
             return runSecondStage(homeDir, prefixDir);
         } catch (Exception error) {
             Log.e(LOG_TAG, "Termux bootstrap setup failed", error);
             return false;
         }
+    }
+
+    private static void configurePackageMirror(File prefixDir, String packageName)
+            throws IOException {
+        File sources = new File(prefixDir, "etc/apt/sources.list");
+        String current = sources.isFile() ? readTextFile(sources) : "";
+        if (!current.isEmpty() && !mentionsUpstreamHost(current)) {
+            return;
+        }
+        boolean mirrorsThisPrefix = MIRROR_APP_ID.equals(packageName);
+        String contents = mirrorsThisPrefix ? MIRROR_SOURCES : UNSERVED_PREFIX_SOURCES;
+        try (FileOutputStream output = new FileOutputStream(sources)) {
+            output.write(contents.getBytes(StandardCharsets.UTF_8));
+        }
+        Log.i(
+                LOG_TAG,
+                mirrorsThisPrefix
+                        ? "Termux sources.list points at linux.airma.de"
+                        : "No package repository is enabled for " + packageName);
+    }
+
+    private static boolean mentionsUpstreamHost(String sourcesList) {
+        for (String host : UPSTREAM_SOURCE_HOSTS.split(" ")) {
+            if (sourcesList.contains(host)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String readTextFile(File file) throws IOException {
+        StringBuilder text = new StringBuilder();
+        char[] buffer = new char[1024];
+        try (BufferedReader reader =
+                new BufferedReader(
+                        new InputStreamReader(
+                                new java.io.FileInputStream(file), StandardCharsets.UTF_8))) {
+            int readChars;
+            while ((readChars = reader.read(buffer)) != -1) {
+                text.append(buffer, 0, readChars);
+            }
+        }
+        return text.toString();
     }
 
     private static void extractBootstrap(Context context, File prefixDir, File stagingDir)

@@ -12,7 +12,9 @@
      script/package-apk links this manifest, so it is the one place the app id,
      launcher activity and native library name live. The activity class is fully
      qualified so that the packaging script's package rename only changes the
-     app id. -->
+     app id; the documents provider's authority is rewritten to <app id>.documents
+     at the same time, because an authority cannot be renamed by aapt2 and two
+     app ids must not share one. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.termux">
 
