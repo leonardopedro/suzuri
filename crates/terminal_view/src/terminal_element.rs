@@ -33,7 +33,9 @@ use workspace::Workspace;
 use std::mem;
 use std::{fmt::Debug, rc::Rc};
 
-use crate::{BlockContext, BlockProperties, ContentMode, TerminalMode, TerminalView};
+use crate::{
+    BlockContext, BlockProperties, ContentMode, TerminalMode, TerminalView, terminal_markdown,
+};
 
 /// The information generated during layout that is necessary for painting.
 pub struct LayoutState {
@@ -49,6 +51,8 @@ pub struct LayoutState {
     display_offset: usize,
     hyperlink_tooltip: Option<AnyElement>,
     block_below_cursor_element: Option<AnyElement>,
+    /// Rendered fenced markdown blocks, painted over their rows.
+    markdown_overlays: Vec<(Bounds<Pixels>, AnyElement)>,
     base_text_style: TextStyle,
     content_mode: ContentMode,
 }
@@ -2098,10 +2102,58 @@ impl Element for TerminalElement {
                     None
                 };
 
+                let markdown_overlays = {
+                    let terminal = self.terminal.read(cx);
+                    // A block under the live cursor is left as text, otherwise the
+                    // user would be editing rows they cannot see.
+                    let cursor_line = (terminal.last_content.display_offset == 0)
+                        .then_some(terminal.last_content.cursor.point.line);
+                    let blocks =
+                        terminal_markdown::visible_blocks(&terminal.last_content, cursor_line);
+                    let font_size = text_style.font_size.to_pixels(window.rem_size());
+                    let colors = cx.theme().colors();
+                    let style = terminal_markdown::BlockStyle {
+                        font_family: text_style.font_family.clone(),
+                        mono_family: text_style.font_family.clone(),
+                        font_size: f32::from(font_size),
+                        text: text_style.color,
+                        muted: colors.text_muted,
+                        accent: colors.text_accent,
+                        code_background: colors.element_background,
+                        background: background_color,
+                    };
+                    blocks
+                        .into_iter()
+                        .map(|block| {
+                            let block_bounds = Bounds::new(
+                                point(
+                                    dimensions.bounds.origin.x,
+                                    dimensions.bounds.origin.y
+                                        + px(block.first_line as f32 * line_height_px),
+                                ) - point(px(0.), scroll_top),
+                                size(
+                                    dimensions.width(),
+                                    px((block.last_line - block.first_line + 1) as f32
+                                        * line_height_px),
+                                ),
+                            );
+                            let mut element = terminal_markdown::overlay(&block, &style, cx);
+                            element.prepaint_as_root(
+                                block_bounds.origin,
+                                block_bounds.size.into(),
+                                window,
+                                cx,
+                            );
+                            (block_bounds, element)
+                        })
+                        .collect::<Vec<_>>()
+                };
+
                 LayoutState {
                     hitbox,
                     batched_text_runs,
                     block_element_rects,
+                    markdown_overlays,
                     cursor,
                     ime_cursor_bounds,
                     background_color,
@@ -2175,6 +2227,7 @@ impl Element for TerminalElement {
                 window.set_cursor_style(gpui::CursorStyle::IBeam, &layout.hitbox);
             }
 
+            let mut markdown_overlays = mem::take(&mut layout.markdown_overlays);
             let original_cursor = layout.cursor.take();
             let hyperlink_tooltip = layout.hyperlink_tooltip.take();
             let block_below_cursor_element = layout.block_below_cursor_element.take();
@@ -2245,6 +2298,10 @@ impl Element for TerminalElement {
                     }
                     for block_element_rect in &layout.block_element_rects {
                         block_element_rect.paint(origin, &layout.dimensions, window);
+                    }
+                    for (bounds, element) in &mut markdown_overlays {
+                        window.paint_quad(fill(*bounds, layout.background_color));
+                        element.paint(window, cx);
                     }
                     let text_paint_time = text_paint_start.elapsed();
 

@@ -1,0 +1,632 @@
+//! Markdown rendering for terminal output.
+//!
+//! A run of screen rows that opens with a ``` fence and closes with another one
+//! is drawn as markdown instead of as grid cells. The grid still owns the rows
+//! (the block scrolls, wraps and resizes with the screen); this module only
+//! turns the text between the fences into an element that the terminal paints
+//! over those rows.
+//!
+//! Math is rendered through `math_render`, the same RaTeX path the editor's
+//! markdown preview uses, so a formula in the terminal and the same formula in
+//! a file look identical.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, App, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, px,
+    svg,
+};
+use math_render::{MathStyle, MathTheme};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use terminal::Content;
+
+/// A fenced block that is fully on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FencedBlock {
+    /// Screen row of the opening fence.
+    pub first_line: usize,
+    /// Screen row of the closing fence.
+    pub last_line: usize,
+    /// The markdown between the fences, without them.
+    pub source: String,
+}
+
+/// Screen rows as text, one string per row, without trailing padding.
+///
+/// The grid is the authority on what is on screen: these are the same cells the
+/// renderer paints, so a block is only seen when the user can see it.
+pub fn screen_rows(content: &Content) -> Vec<String> {
+    let rows = content.screen_lines;
+    let columns = content.columns;
+    let mut cells = vec![vec![' '; columns]; rows];
+
+    for indexed in &content.cells {
+        if indexed.point.line < 0 {
+            continue;
+        }
+        let line = indexed.point.line as usize;
+        let column = indexed.point.column;
+        if line >= rows || column >= columns {
+            continue;
+        }
+        cells[line][column] = indexed.character();
+    }
+
+    cells
+        .into_iter()
+        .map(|row| {
+            let mut text: String = row.into_iter().collect();
+            let trimmed = text.trim_end().len();
+            text.truncate(trimmed);
+            text
+        })
+        .collect()
+}
+
+fn is_fence(row: &str) -> bool {
+    row.trim_start().starts_with("```")
+}
+
+/// Every complete fenced block on screen, in screen order.
+///
+/// A block whose closing fence has scrolled off stays plain text: rendering it
+/// would mean inventing the rest of the markdown. `cursor_line` is skipped so
+/// the user keeps seeing (and editing) the source they are inside of.
+pub fn visible_blocks(content: &Content, cursor_line: Option<i32>) -> Vec<FencedBlock> {
+    fenced_blocks(&screen_rows(content), cursor_line)
+}
+
+/// [`visible_blocks`] over rows that are already text.
+pub fn fenced_blocks(rows: &[String], cursor_line: Option<i32>) -> Vec<FencedBlock> {
+    let mut blocks = Vec::new();
+    let mut line = 0;
+
+    while line < rows.len() {
+        if !is_fence(&rows[line]) {
+            line += 1;
+            continue;
+        }
+
+        let Some(end) = (line + 1..rows.len()).find(|candidate| is_fence(&rows[*candidate])) else {
+            break;
+        };
+
+        let cursor_inside =
+            cursor_line.is_some_and(|cursor| cursor >= line as i32 && cursor <= end as i32);
+        if !cursor_inside {
+            let source = rows[line + 1..end].join("\n");
+            blocks.push(FencedBlock {
+                first_line: line,
+                last_line: end,
+                source,
+            });
+        }
+
+        line = end + 1;
+    }
+
+    blocks
+}
+
+/// Theming for a rendered block, taken from the terminal's own style so the
+/// markdown does not look like a foreign widget dropped into the grid.
+#[derive(Clone)]
+pub struct BlockStyle {
+    pub font_family: SharedString,
+    pub mono_family: SharedString,
+    pub font_size: f32,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub accent: Hsla,
+    pub code_background: Hsla,
+    pub background: Hsla,
+}
+
+/// One styled run of inline content.
+#[derive(Clone, Debug)]
+struct InlineNode {
+    text: SharedString,
+    bold: bool,
+    italic: bool,
+    strikethrough: bool,
+    code: bool,
+    link: bool,
+    math: Option<MathStyle>,
+}
+
+impl InlineNode {
+    fn plain(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            code: false,
+            link: false,
+            math: None,
+        }
+    }
+
+    fn same_style(&self, other: &Self) -> bool {
+        self.bold == other.bold
+            && self.italic == other.italic
+            && self.strikethrough == other.strikethrough
+            && self.code == other.code
+            && self.link == other.link
+            && self.math == other.math
+    }
+}
+
+/// One block-level markdown node.
+#[derive(Clone, Debug)]
+enum BlockNode {
+    Paragraph(Vec<InlineNode>),
+    Heading {
+        level: u8,
+        inline: Vec<InlineNode>,
+    },
+    ListItem {
+        marker: SharedString,
+        depth: usize,
+        inline: Vec<InlineNode>,
+    },
+    Code(String),
+    Rule,
+}
+
+/// Collapses the source into a small tree of blocks with styled inline runs.
+///
+/// Deliberately flatter than markdown: nested quotes and tables keep their text
+/// and lose their layout, because a terminal row is a line of prose, not a page.
+fn parse_blocks(source: &str) -> Vec<BlockNode> {
+    let mut options = Options::empty();
+    options.insert(
+        Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_MATH
+            | Options::ENABLE_TABLES,
+    );
+
+    let mut blocks = Vec::new();
+    let mut inline = Vec::new();
+    let mut code: Option<String> = None;
+    let mut heading: Option<u8> = None;
+    let mut item: Option<(String, usize)> = None;
+    let mut bold = 0usize;
+    let mut italic = 0usize;
+    let mut strikethrough = 0usize;
+    let mut link = 0usize;
+    let mut quote_depth = 0usize;
+    let mut lists: Vec<Option<u64>> = Vec::new();
+
+    let style_of = |bold: usize,
+                    italic: usize,
+                    strikethrough: usize,
+                    link: usize|
+     -> InlineNode {
+        let mut node = InlineNode::plain("");
+        node.bold = bold > 0;
+        node.italic = italic > 0;
+        node.strikethrough = strikethrough > 0;
+        node.link = link > 0;
+        node
+    };
+
+
+    for event in Parser::new_ext(source, options) {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => {}
+                Tag::Heading { level, .. } => heading = Some(level as u8),
+                Tag::CodeBlock(_) => code = Some(String::new()),
+                Tag::List(start) => lists.push(start),
+                Tag::Item => {
+                    let depth = lists.len().saturating_sub(1);
+                    let marker = match lists.last_mut() {
+                        Some(Some(next)) => {
+                            let marker = format!("{next}.");
+                            *next += 1;
+                            marker
+                        }
+                        _ => "•".to_string(),
+                    };
+                    item = Some((marker, depth));
+                }
+                Tag::Emphasis => italic += 1,
+                Tag::Strong => bold += 1,
+                Tag::Strikethrough => strikethrough += 1,
+                Tag::Link { .. } => link += 1,
+                Tag::BlockQuote(_) => quote_depth += 1,
+                _ => {}
+            },
+            Event::End(tag) => match tag {
+                TagEnd::Paragraph => {
+                    flush(&mut blocks, &mut inline, &mut heading, &mut item);
+                }
+                TagEnd::Heading(_) => {
+                    flush(&mut blocks, &mut inline, &mut heading, &mut item);
+                }
+                TagEnd::CodeBlock => {
+                    if let Some(text) = code.take() {
+                        blocks.push(BlockNode::Code(text));
+                    }
+                }
+                TagEnd::List(_) => {
+                    lists.pop();
+                }
+                TagEnd::Item => {
+                    let marker = item.take().map(|(marker, _)| marker).unwrap_or_default();
+                    if !inline.is_empty() {
+                        blocks.push(BlockNode::ListItem {
+                            marker: marker.into(),
+                            depth: 0,
+                            inline: std::mem::take(&mut inline),
+                        });
+                    }
+                }
+                TagEnd::Emphasis => italic = italic.saturating_sub(1),
+                TagEnd::Strong => bold = bold.saturating_sub(1),
+                TagEnd::Strikethrough => strikethrough = strikethrough.saturating_sub(1),
+                TagEnd::Link => link = link.saturating_sub(1),
+                TagEnd::BlockQuote(_) => quote_depth = quote_depth.saturating_sub(1),
+                _ => {}
+            },
+            Event::Text(text) => {
+                let mut node = style_of(bold, italic, strikethrough, link);
+                node.text = text.to_string().into();
+                if let Some(code) = code.as_mut() {
+                    code.push_str(&text);
+                } else {
+                    push_inline(node, &mut inline, quote_depth);
+                }
+            }
+            Event::Code(text) => {
+                let mut node = style_of(bold, italic, strikethrough, link);
+                node.code = true;
+                node.text = text.to_string().into();
+                push_inline(node, &mut inline, quote_depth);
+            }
+            Event::InlineMath(text) => {
+                let mut node = style_of(bold, italic, strikethrough, link);
+                node.math = Some(MathStyle::Inline);
+                node.text = text.to_string().into();
+                push_inline(node, &mut inline, quote_depth);
+            }
+            Event::DisplayMath(text) => {
+                let mut node = InlineNode::plain(text.to_string());
+                node.math = Some(MathStyle::Display);
+                inline.push(node);
+                flush(&mut blocks, &mut inline, &mut heading, &mut item);
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(code) = code.as_mut() {
+                    code.push('\n');
+                } else {
+                    push_inline(InlineNode::plain(" "), &mut inline, quote_depth);
+                }
+            }
+            Event::Rule => blocks.push(BlockNode::Rule),
+            Event::Html(text) | Event::InlineHtml(text) => {
+                if let Some(code) = code.as_mut() {
+                    code.push_str(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    flush(&mut blocks, &mut inline, &mut heading, &mut item);
+    blocks
+}
+
+fn push_inline(node: InlineNode, inline: &mut Vec<InlineNode>, quote_depth: usize) {
+    if quote_depth > 0 && inline.is_empty() {
+        let mut prefix = InlineNode::plain("│ ");
+        prefix.link = true;
+        inline.push(prefix);
+    }
+    if let Some(last) = inline.last_mut()
+        && last.same_style(&node)
+    {
+        last.text = format!("{}{}", last.text, node.text).into();
+        return;
+    }
+    inline.push(node);
+}
+
+fn flush(
+    blocks: &mut Vec<BlockNode>,
+    inline: &mut Vec<InlineNode>,
+    heading: &mut Option<u8>,
+    item: &mut Option<(String, usize)>,
+) {
+    if inline.is_empty() {
+        return;
+    }
+    let inline = std::mem::take(inline);
+    match (heading.take(), item.take()) {
+        (Some(level), _) => blocks.push(BlockNode::Heading { level, inline }),
+        (None, Some((marker, depth))) => blocks.push(BlockNode::ListItem {
+            marker: marker.into(),
+            depth,
+            inline,
+        }),
+        (None, None) => blocks.push(BlockNode::Paragraph(inline)),
+    }
+}
+
+/// A rasterized formula, kept as SVG so gpui can draw it at any size.
+struct MathImage {
+    svg: Arc<[u8]>,
+    width_em: f32,
+    total_height_em: f32,
+    depth_em: f32,
+}
+
+#[derive(Default)]
+struct MathCache {
+    images: HashMap<(SharedString, MathStyle), Option<Arc<MathImage>>>,
+    /// Parsed sources, so a terminal that repaints for a blinking cursor does
+    /// not re-parse every visible block each frame.
+    blocks: HashMap<SharedString, Arc<Vec<BlockNode>>>,
+}
+
+impl gpui::Global for MathCache {}
+
+/// KaTeX's own stylesheet sizes inline math at 1.21em; at 1:1 the math fonts
+/// read as shrunken next to the terminal's monospace text.
+const MATH_FONT_SCALE: f32 = 1.21;
+
+fn math_image(source: &SharedString, style: MathStyle, cx: &mut App) -> Option<Arc<MathImage>> {
+    let key = (source.clone(), style);
+    if let Some(cached) = cx.default_global::<MathCache>().images.get(&key) {
+        return cached.clone();
+    }
+
+    let rendered = math_render::render_to_svg(
+        source,
+        style,
+        &MathTheme {
+            text_color: gpui::black(),
+            font_size: 64.0,
+        },
+    );
+    let image = match rendered {
+        Ok(rendered) => Some(Arc::new(MathImage {
+            svg: Arc::from(rendered.svg.into_bytes()),
+            width_em: rendered.width_em,
+            total_height_em: rendered.height_em + rendered.depth_em,
+            depth_em: rendered.depth_em,
+        })),
+        Err(error) => {
+            log::debug!("terminal markdown: formula {source:?} did not render: {error:#}");
+            None
+        }
+    };
+
+    cx.default_global::<MathCache>()
+        .images
+        .insert(key, image.clone());
+    image
+}
+
+/// Builds the element for one block. The caller lays it out over the block's
+/// rows and paints it instead of the cells underneath.
+pub fn overlay(block: &FencedBlock, style: &BlockStyle, cx: &mut App) -> AnyElement {
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .size_full()
+        .overflow_hidden()
+        .bg(style.background)
+        .text_color(style.text)
+        .font_family(style.font_family.clone())
+        .text_size(px(style.font_size));
+
+    let source = SharedString::from(block.source.clone());
+    let blocks = match cx.default_global::<MathCache>().blocks.get(&source) {
+        Some(blocks) => blocks.clone(),
+        None => {
+            let blocks = Arc::new(parse_blocks(&source));
+            cx.default_global::<MathCache>()
+                .blocks
+                .insert(source, blocks.clone());
+            blocks
+        }
+    };
+
+    for node in blocks.iter() {
+        container = container.child(render_block(node, style, cx));
+    }
+
+    container.into_any_element()
+}
+
+fn render_block(node: &BlockNode, style: &BlockStyle, cx: &mut App) -> AnyElement {
+    match node {
+        BlockNode::Paragraph(inline) => inline_row(inline, style, cx),
+        BlockNode::Heading { level, inline } => {
+            let scale = match level {
+                1 => 1.6,
+                2 => 1.4,
+                3 => 1.2,
+                _ => 1.0,
+            };
+            let mut heading_style = style.clone();
+            heading_style.font_size = style.font_size * scale;
+            div()
+                .mb_1()
+                .child(inline_row_bold(inline, &heading_style, cx))
+                .into_any_element()
+        }
+        BlockNode::ListItem {
+            marker,
+            depth,
+            inline,
+        } => div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .pl(px(*depth as f32 * style.font_size))
+            .child(div().text_color(style.muted).child(marker.clone()))
+            .child(div().child(inline_row(inline, style, cx)))
+            .into_any_element(),
+        BlockNode::Code(text) => div()
+            .p_1()
+            .rounded_sm()
+            .bg(style.code_background)
+            .font_family(style.mono_family.clone())
+            .child(SharedString::from(text.clone()))
+            .into_any_element(),
+        BlockNode::Rule => div()
+            .h(px(1.0))
+            .w_full()
+            .bg(style.muted)
+            .into_any_element(),
+    }
+}
+
+fn inline_row(inline: &[InlineNode], style: &BlockStyle, cx: &mut App) -> AnyElement {
+    inline_row_with(inline, style, cx, false)
+}
+
+fn inline_row_bold(inline: &[InlineNode], style: &BlockStyle, cx: &mut App) -> AnyElement {
+    inline_row_with(inline, style, cx, true)
+}
+
+/// Inline runs are laid out as words so a formula can sit between them: an
+/// element cannot be embedded inside a shaped line, but flex items wrap.
+fn inline_row_with(
+    inline: &[InlineNode],
+    style: &BlockStyle,
+    cx: &mut App,
+    force_bold: bool,
+) -> AnyElement {
+    let mut row = div().flex().flex_wrap().items_baseline().w_full();
+
+    for node in inline {
+        if let Some(math_style) = node.math {
+            row = row.child(render_math(&node.text, math_style, style, cx));
+            continue;
+        }
+
+        for word in node.text.split_inclusive(' ') {
+            let mut text = div().child(SharedString::from(word.to_string()));
+            if node.bold || force_bold {
+                text = text.font_weight(FontWeight::BOLD);
+            }
+            if node.italic {
+                text = text.italic();
+            }
+            if node.strikethrough {
+                text = text.line_through();
+            }
+            if node.code {
+                text = text.bg(style.code_background).text_color(style.text);
+            }
+            if node.link {
+                text = text.text_color(style.accent);
+            }
+            row = row.child(text);
+        }
+    }
+
+    row.into_any_element()
+}
+
+fn render_math(
+    source: &SharedString,
+    math_style: MathStyle,
+    style: &BlockStyle,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(image) = math_image(source, math_style, cx) else {
+        return div()
+            .text_color(style.muted)
+            .child(source.clone())
+            .into_any_element();
+    };
+
+    let em = style.font_size * MATH_FONT_SCALE;
+    let width = px(image.width_em * em);
+    let height = px(image.total_height_em * em);
+    let depth = image.depth_em * em;
+
+    let mut formula = div().h(height).w(width).relative();
+    // Inline math is laid out in a baseline-aligned text row, and the image's
+    // box is the whole ascent+descent, so shifting it down by its depth puts
+    // the formula's own baseline on the row's. A display formula is a line of
+    // its own with no baseline to meet: the shift would only carry its bottom
+    // `depth` past its box and over the block below. (The offset does not
+    // affect layout, so that overflow is drawn, not clipped.)
+    if matches!(math_style, MathStyle::Inline) {
+        formula = formula.top(px(depth));
+    }
+
+    formula
+        .child(
+            svg()
+                .data(&image.svg)
+                .w(width)
+                .h(height)
+                .text_color(style.text),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|row| row.to_string()).collect()
+    }
+
+    #[test]
+    fn finds_a_block_between_its_fences() {
+        let rows = rows(&["before", "```", "# Title", "text $x^2$", "```", "after"]);
+        let blocks = fenced_blocks(&rows, None);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].first_line, 1);
+        assert_eq!(blocks[0].last_line, 4);
+        assert_eq!(blocks[0].source, "# Title\ntext $x^2$");
+    }
+
+    #[test]
+    fn ignores_an_unclosed_fence() {
+        let rows = rows(&["```", "still going", "text"]);
+        assert!(fenced_blocks(&rows, None).is_empty());
+    }
+
+    #[test]
+    fn ignores_the_block_the_cursor_is_in() {
+        let rows = rows(&["```", "text", "```"]);
+        assert!(fenced_blocks(&rows, Some(1)).is_empty());
+        assert_eq!(fenced_blocks(&rows, Some(9)).len(), 1);
+    }
+
+    #[test]
+    fn parses_blocks_into_headings_lists_and_math() {
+        let blocks = parse_blocks("# Title\n\n- one\n- two\n\n$E = mc^2$");
+
+        assert!(matches!(blocks[0], BlockNode::Heading { level: 1, .. }));
+        assert!(matches!(blocks[1], BlockNode::ListItem { .. }));
+        assert!(matches!(blocks[2], BlockNode::ListItem { .. }));
+        assert!(matches!(blocks[3], BlockNode::Paragraph(_)));
+    }
+
+    #[test]
+    fn inline_styles_survive_parsing() {
+        let blocks = parse_blocks("a **b** *c* `d` $e$");
+        let BlockNode::Paragraph(inline) = &blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert!(inline.iter().any(|node| node.bold));
+        assert!(inline.iter().any(|node| node.italic));
+        assert!(inline.iter().any(|node| node.code));
+        assert!(inline.iter().any(|node| node.math == Some(MathStyle::Inline)));
+    }
+}
