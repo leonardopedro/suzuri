@@ -156,6 +156,9 @@ pub struct TerminalView {
     show_breadcrumbs: bool,
     block_below_cursor: Option<Rc<BlockProperties>>,
     scroll_top: Pixels,
+    /// Row geometry as last laid out, including the rows a formula made
+    /// taller; pointer positions have to be mapped back through it.
+    pub(crate) math_row_tops: terminal_markdown::RowTops,
     pub(crate) long_press_char_selection: bool,
     pub(crate) selection_handle_drag: Option<TerminalSelectionHandleDrag>,
     pub(crate) last_selection_handles: editor::SelectionHandles,
@@ -307,6 +310,7 @@ impl TerminalView {
             show_breadcrumbs: TerminalSettings::get_global(cx).toolbar.breadcrumbs,
             block_below_cursor: None,
             scroll_top: Pixels::ZERO,
+            math_row_tops: terminal_markdown::RowTops::default(),
             long_press_char_selection: false,
             selection_handle_drag: None,
             last_selection_handles: editor::SelectionHandles::default(),

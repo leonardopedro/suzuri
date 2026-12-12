@@ -513,9 +513,10 @@ pub enum MathMode {
     /// Draw terminal output as plain cells.
     #[default]
     Off,
-    /// Render fenced markdown blocks, including math, over their rows.
+    /// Render fenced markdown blocks, and inline math in plain rows, over
+    /// their cells.
     Overlay,
-    /// Like `Overlay`, and also treat math outside fenced blocks as math.
+    /// Like `Overlay`, and also draw display math outside fenced blocks.
     Mathed,
 }
 

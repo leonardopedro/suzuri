@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, FontWeight, Hsla, IntoElement, ParentElement, SharedString,
-    Styled, div, px, svg,
+    AnyElement, App, AppContext as _, FontWeight, Hsla, IntoElement, ParentElement, Pixels,
+    SharedString, Styled, div, px, svg,
 };
 use math_render::{MathStyle, MathTheme};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -111,8 +111,8 @@ pub fn fenced_blocks(rows: &[String], cursor_line: Option<i32>) -> Vec<FencedBlo
 
 /// A formula written as `$...$` or `$$...$$` directly in terminal output.
 ///
-/// Terminal rows usually hold output, not a document, so `overlay` mode leaves
-/// them alone; `mathed` mode reads them as math.
+/// `overlay` mode reads inline formulas out of plain rows; `mathed` mode also
+/// reads display formulas, which take over a whole line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowMath {
     pub line: usize,
@@ -128,6 +128,21 @@ pub struct RowMath {
 /// Every formula in the visible rows outside fenced blocks.
 pub fn visible_row_math(content: &Content, cursor_line: Option<i32>) -> Vec<RowMath> {
     row_math(&screen_rows(content), cursor_line)
+}
+
+/// The formulas of [`visible_row_math`] that replace only their own cells.
+///
+/// `overlay` mode draws inline formulas where they sit, but a display formula
+/// owns its line; rendering that one is the extra `mathed` mode exists for.
+pub fn visible_inline_math(content: &Content, cursor_line: Option<i32>) -> Vec<RowMath> {
+    inline_math(&screen_rows(content), cursor_line)
+}
+
+/// [`visible_inline_math`] over rows that are already text.
+pub fn inline_math(rows: &[String], cursor_line: Option<i32>) -> Vec<RowMath> {
+    let mut math = row_math(rows, cursor_line);
+    math.retain(|formula| formula.style == MathStyle::Inline);
+    math
 }
 
 /// [`visible_row_math`] over rows that are already text.
@@ -265,6 +280,8 @@ pub struct BlockStyle {
     pub text: Hsla,
     pub muted: Hsla,
     pub accent: Hsla,
+    /// Marks LaTeX that failed to render.
+    pub error: Hsla,
     pub code_background: Hsla,
     pub background: Hsla,
 }
@@ -533,25 +550,46 @@ impl gpui::Global for MathCache {}
 /// read as shrunken next to the terminal's monospace text.
 const MATH_FONT_SCALE: f32 = 1.21;
 
-/// Returns a finished formula, starting its render the first time it is seen.
+/// Space a formula keeps from the rows around it, in ems of the terminal font.
+/// A fraction that just fits the line would otherwise paint edge to edge
+/// against its neighbours.
+const ROW_MATH_CLEARANCE_EM: f32 = 0.1;
+
+/// Where a formula's render stands, starting it the first time it is seen.
 ///
 /// Parsing and typesetting a formula is far too slow to do while laying out a
 /// frame, and the terminal repaints continuously, so the work happens on the
 /// background executor and the source is drawn until it lands.
-fn math_image(source: &SharedString, style: MathStyle, cx: &mut App) -> Option<Arc<MathImage>> {
+fn math_entry(source: &SharedString, style: MathStyle, cx: &mut App) -> MathEntry {
     let key = (source.clone(), style);
     let cached = cx
         .try_global::<MathCache>()
         .and_then(|cache| cache.images.get(&key).cloned());
 
     match cached {
-        Some(MathEntry::Ready(image)) => Some(image),
-        Some(MathEntry::Pending) | Some(MathEntry::Failed) => None,
+        Some(entry) => entry,
         None => {
             request_math_render(key, cx);
-            None
+            MathEntry::Pending
         }
     }
+}
+
+/// The LaTeX source drawn where its formula is still rendering or cannot be.
+///
+/// A failure is underlined in the error color: left as plain text it reads as
+/// a formula that silently did not render, with no hint that the LaTeX is
+/// wrong.
+fn source_fallback(source: SharedString, entry: &MathEntry, style: &BlockStyle) -> AnyElement {
+    let text = div().child(source);
+    match entry {
+        MathEntry::Failed => text
+            .text_color(style.error)
+            .text_decoration_1()
+            .text_decoration_wavy(),
+        _ => text.text_color(style.muted),
+    }
+    .into_any_element()
 }
 
 fn request_math_render(key: (SharedString, MathStyle), cx: &mut App) {
@@ -731,11 +769,10 @@ fn render_math(
     style: &BlockStyle,
     cx: &mut App,
 ) -> AnyElement {
-    let Some(image) = math_image(source, math_style, cx) else {
-        return div()
-            .text_color(style.muted)
-            .child(source.clone())
-            .into_any_element();
+    let entry = math_entry(source, math_style, cx);
+    let image = match &entry {
+        MathEntry::Ready(image) => image,
+        _ => return source_fallback(source.clone(), &entry, style),
     };
 
     let em = style.font_size * MATH_FONT_SCALE;
@@ -765,23 +802,150 @@ fn render_math(
         .into_any_element()
 }
 
+/// Extra height, in pixels, each visible row needs beyond one line.
+///
+/// A formula is drawn at its natural size, so a fraction or a matrix is taller
+/// than the line it sits on. Only a formula that has finished rendering can be
+/// measured; one still rendering or failed draws as text and fits its row.
+/// Formulas wider than their source are scaled down, which shortens them too.
+pub fn row_growth(
+    math: &[RowMath],
+    line_height: Pixels,
+    font_size: f32,
+    cell_width: Pixels,
+    screen_lines: usize,
+    cx: &App,
+) -> Vec<f32> {
+    let mut growth = vec![0.0; screen_lines];
+    let Some(cache) = cx.try_global::<MathCache>() else {
+        return growth;
+    };
+
+    for formula in math {
+        let key = (SharedString::from(formula.source.clone()), formula.style);
+        let Some(MathEntry::Ready(image)) = cache.images.get(&key) else {
+            continue;
+        };
+        let mut em = font_size * MATH_FONT_SCALE;
+        let span_width = f32::from(cell_width) * (formula.end_column - formula.start_column) as f32;
+        if image.width_em > 0.0 && image.width_em * em > span_width {
+            em = span_width / image.width_em;
+        }
+        let needed = image.total_height_em * em + font_size * ROW_MATH_CLEARANCE_EM;
+        if let Some(slot) = growth.get_mut(formula.line) {
+            *slot = slot.max(needed - f32::from(line_height));
+        }
+    }
+
+    growth
+}
+
+/// Where each screen row is painted.
+///
+/// A row is one line high unless a formula on it is taller. The extra height is
+/// taken from the rows above: everything before a grown row moves up, so the
+/// rows below keep their place and the bottom of the terminal stays where the
+/// grid puts it. The top row is clipped by however much the visible rows grew
+/// in total.
+#[derive(Clone, Debug, Default)]
+pub struct RowTops {
+    /// Top of the first screen row before any growth, in window coordinates.
+    origin: Pixels,
+    line_height: Pixels,
+    /// Extra height per screen row, from [`row_growth`].
+    growth: Vec<f32>,
+    total: Pixels,
+}
+
+impl RowTops {
+    pub fn new(origin: Pixels, line_height: Pixels, growth: Vec<f32>) -> Self {
+        let total = px(growth.iter().sum::<f32>());
+        Self {
+            origin,
+            line_height,
+            growth,
+            total,
+        }
+    }
+
+    pub fn line_height(&self) -> Pixels {
+        self.line_height
+    }
+
+    pub fn is_uniform(&self) -> bool {
+        self.growth.iter().all(|extra| *extra <= 0.0)
+    }
+
+    fn extra(&self, line: i32) -> f32 {
+        usize::try_from(line)
+            .ok()
+            .and_then(|line| self.growth.get(line))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    fn extra_before(&self, line: i32) -> f32 {
+        let end = usize::try_from(line).unwrap_or(0).min(self.growth.len());
+        self.growth[..end].iter().sum()
+    }
+
+    /// Top of the row itself, which is its text box minus half its growth.
+    pub fn top_offset(&self, line: i32) -> Pixels {
+        px(line as f32 * f32::from(self.line_height)) - self.total + px(self.extra_before(line))
+    }
+
+    /// Top of the row's text box. Text stays one line high and is centered in
+    /// the extra space a formula made.
+    pub fn text_offset(&self, line: i32) -> Pixels {
+        self.top_offset(line) + px(self.extra(line) / 2.0)
+    }
+
+    pub fn height(&self, line: i32) -> Pixels {
+        self.line_height + px(self.extra(line))
+    }
+
+    /// The same vertical position expressed on the uniform row grid, which is
+    /// how the terminal core maps a pointer position to a cell.
+    pub fn uniform_y(&self, y: Pixels) -> Pixels {
+        if self.is_uniform() {
+            return y;
+        }
+
+        let mut top = self.origin - self.total;
+        for (line, extra) in self.growth.iter().enumerate() {
+            let height = self.line_height + px(*extra);
+            if y < top + height {
+                // A tall row's extra space has no row of its own, so the
+                // position inside it is scaled onto the row's one-line box.
+                let within = (y - top).max(px(0.)) * (self.line_height / height);
+                return self.origin + px(line as f32 * f32::from(self.line_height)) + within;
+            }
+            top += height;
+        }
+
+        self.origin + px(self.growth.len() as f32 * f32::from(self.line_height))
+    }
+}
+
 /// Draws one plain-row formula inside the cells its source occupied.
 ///
-/// `baseline` is the row's text baseline; an inline formula is shifted so its
-/// own baseline lands there, otherwise it would sit a few pixels above the
-/// prose around it. A display formula owns its line, so it is centered
-/// instead.
+/// `row_height` is the row's full height, which a tall formula grows, and
+/// `baseline` is the text baseline inside it. An inline formula is shifted so
+/// its own baseline lands there, otherwise it would sit a few pixels above the
+/// prose around it. A display formula owns its line, so it is centered in the
+/// row instead.
 pub fn row_math_overlay(
     math: &RowMath,
     style: &BlockStyle,
-    width: gpui::Pixels,
-    line_height: gpui::Pixels,
-    baseline: gpui::Pixels,
+    width: Pixels,
+    row_height: Pixels,
+    baseline: Pixels,
     cx: &mut App,
 ) -> AnyElement {
     let source = SharedString::from(math.source.clone());
-    let formula = match math_image(&source, math.style, cx) {
-        Some(image) => {
+    let entry = math_entry(&source, math.style, cx);
+    let formula = match &entry {
+        MathEntry::Ready(image) => {
             let mut em = style.font_size * MATH_FONT_SCALE;
             if image.width_em > 0.0 && image.width_em * em > f32::from(width) {
                 // At its natural size the formula would paint over the cells
@@ -792,7 +956,7 @@ pub fn row_math_overlay(
             let depth = image.depth_em * em;
             let top = match math.style {
                 MathStyle::Inline => baseline - px(height - depth),
-                MathStyle::Display => (line_height - px(height)) / 2.0,
+                MathStyle::Display => (row_height - px(height)) / 2.0,
             };
             div()
                 .absolute()
@@ -809,12 +973,11 @@ pub fn row_math_overlay(
                 )
                 .into_any_element()
         }
-        None => div()
+        _ => div()
             .absolute()
             .top_0()
             .left_0()
-            .text_color(style.muted)
-            .child(source)
+            .child(source_fallback(source, &entry, style))
             .into_any_element(),
     };
 
@@ -874,13 +1037,35 @@ mod tests {
     fn formulas_render_off_the_main_thread(cx: &mut gpui::TestAppContext) {
         let source = SharedString::from("\\frac{1}{2}");
         assert!(
-            cx.update(|cx| math_image(&source, MathStyle::Inline, cx).is_none()),
+            cx.update(|cx| matches!(
+                math_entry(&source, MathStyle::Inline, cx),
+                MathEntry::Pending
+            )),
             "the first draw must not wait for RaTeX"
         );
         cx.run_until_parked();
         assert!(
-            cx.update(|cx| math_image(&source, MathStyle::Inline, cx).is_some()),
+            cx.update(|cx| matches!(
+                math_entry(&source, MathStyle::Inline, cx),
+                MathEntry::Ready(_)
+            )),
             "the background render must be cached for the next frame"
+        );
+    }
+
+    #[gpui::test]
+    fn a_formula_that_cannot_render_is_reported(cx: &mut gpui::TestAppContext) {
+        let source = SharedString::from("\\notacommand{x}");
+        cx.update(|cx| {
+            math_entry(&source, MathStyle::Inline, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| matches!(
+                math_entry(&source, MathStyle::Inline, cx),
+                MathEntry::Failed
+            )),
+            "a formula RaTeX rejects must be distinguished from one still rendering"
         );
     }
 
@@ -895,6 +1080,68 @@ mod tests {
         assert_eq!(math[0].end_column, 15);
         assert_eq!(math[0].source, "E=mc^2");
         assert_eq!(math[0].style, MathStyle::Inline);
+    }
+
+    #[gpui::test]
+    fn a_tall_formula_grows_its_row(cx: &mut gpui::TestAppContext) {
+        let source = "\\frac{a}{b}";
+        cx.update(|cx| {
+            cx.default_global::<MathCache>().images.insert(
+                (SharedString::from(source), MathStyle::Display),
+                MathEntry::Ready(Arc::new(MathImage {
+                    svg: Arc::from(&b""[..]),
+                    width_em: 2.0,
+                    total_height_em: 3.0,
+                    depth_em: 0.5,
+                })),
+            );
+        });
+
+        let rows = rows(&["$$\\frac{a}{b}$$", "plain"]);
+        let math = row_math(&rows, None);
+        let growth = cx.update(|cx| row_growth(&math, px(20.0), 14.0, px(8.0), 2, cx));
+
+        let needed = 3.0 * 14.0 * MATH_FONT_SCALE + 14.0 * ROW_MATH_CLEARANCE_EM - 20.0;
+        assert!((growth[0] - needed).abs() < 0.01);
+        assert_eq!(growth[1], 0.0);
+    }
+
+    #[test]
+    fn rows_above_a_grown_row_move_up() {
+        let rows = RowTops::new(px(100.0), px(20.0), vec![0.0, 10.0, 0.0]);
+
+        // The extra height is taken from above: the first row clips by the
+        // total growth and the last row keeps the place the grid gives it.
+        assert_eq!(rows.top_offset(0), px(-10.0));
+        assert_eq!(rows.top_offset(1), px(10.0));
+        assert_eq!(rows.text_offset(1), px(15.0));
+        assert_eq!(rows.height(1), px(30.0));
+        assert_eq!(rows.top_offset(2), px(40.0));
+        assert_eq!(rows.top_offset(2) + rows.height(2), px(60.0));
+    }
+
+    #[test]
+    fn a_painted_position_maps_back_to_its_row() {
+        let rows = RowTops::new(px(100.0), px(20.0), vec![0.0, 10.0, 0.0]);
+
+        // The tall row's extra space has no row of its own: a position inside
+        // it is scaled back onto the row's one-line box.
+        assert_eq!(rows.uniform_y(px(110.0)), px(120.0));
+        assert_eq!(rows.uniform_y(px(125.0)), px(130.0));
+        assert_eq!(rows.uniform_y(px(145.0)), px(145.0));
+        assert_eq!(rows.uniform_y(px(100.0)), px(110.0));
+    }
+
+    #[test]
+    fn overlay_mode_reads_only_inline_math() {
+        let rows = rows(&["energy $E=mc^2$ here", "  $$x^2$$"]);
+        let math = inline_math(&rows, None);
+        assert_eq!(math.len(), 1);
+        assert_eq!(math[0].source, "E=mc^2");
+        assert_eq!(math[0].style, MathStyle::Inline);
+
+        // `mathed` also takes the display formula on the second row.
+        assert_eq!(row_math(&rows, None).len(), 2);
     }
 
     #[test]

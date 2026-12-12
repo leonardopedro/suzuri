@@ -53,8 +53,39 @@ pub struct LayoutState {
     block_below_cursor_element: Option<AnyElement>,
     /// Rendered fenced markdown blocks, painted over their rows.
     markdown_overlays: Vec<(Bounds<Pixels>, AnyElement)>,
+    /// Where each screen row sits, including rows a formula made taller.
+    row_tops: terminal_markdown::RowTops,
     base_text_style: TextStyle,
     content_mode: ContentMode,
+}
+
+impl LayoutState {
+    /// The origin one line of text expects, moved to where the row actually is
+    /// once the taller rows around it pushed it up.
+    fn text_row_origin(&self, origin: GpuiPoint<Pixels>, line: i32) -> GpuiPoint<Pixels> {
+        origin
+            + point(
+                px(0.),
+                self.row_tops.text_offset(line)
+                    - px(line as f32 * f32::from(self.dimensions.line_height)),
+            )
+    }
+
+    /// The origin a full row box expects, moved to where the row actually is.
+    /// The caller pairs this with a `dimensions` whose line height is the row's
+    /// own, so backgrounds cover the grown row instead of leaving a gap.
+    fn box_row_origin(
+        &self,
+        origin: GpuiPoint<Pixels>,
+        line: i32,
+        row_height: Pixels,
+    ) -> GpuiPoint<Pixels> {
+        origin
+            + point(
+                px(0.),
+                self.row_tops.top_offset(line) - px(line as f32 * f32::from(row_height)),
+            )
+    }
 }
 
 /// Helper struct for converting terminal cursor points to displayed cursor points.
@@ -244,6 +275,10 @@ pub struct LayoutRect {
 }
 
 impl LayoutRect {
+    fn line(&self) -> i32 {
+        self.point.line
+    }
+
     fn new(point: LayoutPoint, num_of_cells: usize, color: Hsla) -> LayoutRect {
         LayoutRect {
             point,
@@ -652,12 +687,13 @@ impl TerminalElement {
     fn cursor_position(
         cursor_point: DisplayCursor,
         size: TerminalBounds,
+        rows: &terminal_markdown::RowTops,
     ) -> Option<GpuiPoint<Pixels>> {
         if cursor_point.line() < size.num_lines() as i32 {
             // When on pixel boundaries round the origin down
             Some(point(
                 (cursor_point.col() as f32 * size.cell_width()).floor(),
-                (cursor_point.line() as f32 * size.line_height()).floor(),
+                rows.text_offset(cursor_point.line()).floor(),
             ))
         } else {
             None
@@ -985,15 +1021,16 @@ impl TerminalElement {
                 }
                 window.focus(&focus, cx);
 
-                let scroll_top = terminal_view.update(cx, |terminal_view, _| {
+                terminal_view.update(cx, |terminal_view, _| {
                     terminal_view.touch_selection_handles_visible = false;
-                    terminal_view.scroll_top
                 });
+                let mut adjusted_event = e.clone();
+                adjusted_event.position = TerminalElement::adjust_for_scroll_top(
+                    adjusted_event.position,
+                    &terminal_view,
+                    cx,
+                );
                 terminal.update(cx, |terminal, cx| {
-                    let mut adjusted_event = e.clone();
-                    if scroll_top > Pixels::ZERO {
-                        adjusted_event.position.y += scroll_top;
-                    }
                     terminal.mouse_down(&adjusted_event, mouse_input_mode, cx);
                     cx.notify();
                 })
@@ -1013,13 +1050,14 @@ impl TerminalElement {
                 if e.pressed_button.is_some() && !cx.has_active_drag() && focus.is_focused(window) {
                     let hovered = hitbox.is_hovered(window);
 
-                    let scroll_top = terminal_view.read(cx).scroll_top;
                     terminal.update(cx, |terminal, cx| {
                         if terminal.selection_started() || hovered {
                             let mut adjusted_event = e.clone();
-                            if scroll_top > Pixels::ZERO {
-                                adjusted_event.position.y += scroll_top;
-                            }
+                            adjusted_event.position = TerminalElement::adjust_for_scroll_top(
+                                adjusted_event.position,
+                                &terminal_view,
+                                cx,
+                            );
                             terminal.mouse_drag(
                                 &adjusted_event,
                                 hitbox.bounds,
@@ -1032,8 +1070,14 @@ impl TerminalElement {
                 }
 
                 if hitbox.is_hovered(window) {
+                    let mut adjusted_event = e.clone();
+                    adjusted_event.position = TerminalElement::adjust_for_scroll_top(
+                        adjusted_event.position,
+                        &terminal_view,
+                        cx,
+                    );
                     terminal.update(cx, |terminal, cx| {
-                        terminal.mouse_move(e, mouse_input_mode, cx);
+                        terminal.mouse_move(&adjusted_event, mouse_input_mode, cx);
                     })
                 }
             }
@@ -1059,8 +1103,11 @@ impl TerminalElement {
                         return;
                     }
                     let mut adjusted_event = event.clone();
-                    adjusted_event.position =
-                        TerminalElement::adjust_for_scroll_top(adjusted_event.position, &terminal_view, cx);
+                    adjusted_event.position = TerminalElement::adjust_for_scroll_top(
+                        adjusted_event.position,
+                        &terminal_view,
+                        cx,
+                    );
                     terminal.update(cx, |terminal, cx| {
                         terminal.mouse_up(&adjusted_event, mouse_input_mode, cx);
                         cx.notify();
@@ -1086,8 +1133,11 @@ impl TerminalElement {
                     }
                     window.focus(&focus, cx);
                     let mut adjusted_event = event.clone();
-                    adjusted_event.position =
-                        TerminalElement::adjust_for_scroll_top(adjusted_event.position, &terminal_view, cx);
+                    adjusted_event.position = TerminalElement::adjust_for_scroll_top(
+                        adjusted_event.position,
+                        &terminal_view,
+                        cx,
+                    );
                     terminal.update(cx, |terminal, cx| {
                         terminal.mouse_down(&adjusted_event, mouse_input_mode, cx);
                         cx.notify();
@@ -1113,8 +1163,11 @@ impl TerminalElement {
                             terminal_view.touch_selection_handles_visible = true;
                             terminal_view.long_press_char_selection = false;
                         });
-                        let position =
-                            TerminalElement::adjust_for_scroll_top(event.start_position, &terminal_view, cx);
+                        let position = TerminalElement::adjust_for_scroll_top(
+                            event.start_position,
+                            &terminal_view,
+                            cx,
+                        );
                         if !terminal.read(cx).mouse_mode(false, mouse_input_mode) {
                             let synthetic_down = MouseDownEvent {
                                 button: MouseButton::Left,
@@ -1141,8 +1194,11 @@ impl TerminalElement {
                             &terminal_view,
                             cx,
                         );
-                        let position =
-                            TerminalElement::adjust_for_scroll_top(event.position, &terminal_view, cx);
+                        let position = TerminalElement::adjust_for_scroll_top(
+                            event.position,
+                            &terminal_view,
+                            cx,
+                        );
                         let switch_to_char_selection = !terminal_view
                             .read(cx)
                             .long_press_char_selection
@@ -1188,8 +1244,11 @@ impl TerminalElement {
                         terminal_view.update(cx, |terminal_view, _| {
                             terminal_view.long_press_char_selection = false;
                         });
-                        let adjusted_position =
-                            TerminalElement::adjust_for_scroll_top(event.position, &terminal_view, cx);
+                        let adjusted_position = TerminalElement::adjust_for_scroll_top(
+                            event.position,
+                            &terminal_view,
+                            cx,
+                        );
                         let synthetic_up = MouseUpEvent {
                             button: MouseButton::Left,
                             position: adjusted_position,
@@ -1255,15 +1314,18 @@ impl TerminalElement {
         }
     }
 
+    /// Maps a pointer position from the rows as painted back onto the uniform
+    /// grid the terminal core reads it with.
     fn adjust_for_scroll_top(
         mut position: GpuiPoint<Pixels>,
         terminal_view: &Entity<TerminalView>,
         cx: &App,
     ) -> GpuiPoint<Pixels> {
-        let scroll_top = terminal_view.read(cx).scroll_top;
-        if scroll_top > Pixels::ZERO {
-            position.y += scroll_top;
+        let terminal_view = terminal_view.read(cx);
+        if terminal_view.scroll_top > Pixels::ZERO {
+            position.y += terminal_view.scroll_top;
         }
+        position.y = terminal_view.math_row_tops.uniform_y(position.y);
         position
     }
 
@@ -1290,7 +1352,8 @@ impl TerminalElement {
         let viewport_size = window.viewport_size();
         let display_offset = i32::try_from(layout.display_offset).unwrap_or(i32::MAX);
         let num_lines = layout.dimensions.num_lines() as i32;
-        let line_height = layout.dimensions.line_height;
+        let rows = &layout.row_tops;
+        let line_height = rows.line_height();
         let cell_width = layout.dimensions.cell_width;
 
         let start_line = selection.start.line.saturating_add(display_offset);
@@ -1298,7 +1361,7 @@ impl TerminalElement {
             SelectionHandleGeometry::new(
                 SelectionHandleSide::Start,
                 origin.x + selection.start.column as f32 * cell_width,
-                origin.y + start_line as f32 * line_height,
+                origin.y + rows.text_offset(start_line),
                 line_height,
                 viewport_size,
             )
@@ -1309,7 +1372,7 @@ impl TerminalElement {
             SelectionHandleGeometry::new(
                 SelectionHandleSide::End,
                 origin.x + (selection.end.column + 1) as f32 * cell_width,
-                origin.y + end_line as f32 * line_height,
+                origin.y + rows.text_offset(end_line),
                 line_height,
                 viewport_size,
             )
@@ -1357,15 +1420,16 @@ impl TerminalElement {
         window: &Window,
     ) -> (GpuiPoint<Pixels>, gpui::Anchor) {
         let content = &terminal.last_content;
-        let line_height = content.terminal_bounds.line_height;
+        let rows = &terminal_view.math_row_tops;
+        let line_height = rows.line_height();
         let (line_top, line_bottom) = if let Some(selection) = content.selection {
             let origin_y = content.terminal_bounds.bounds.origin.y - terminal_view.scroll_top;
             let display_offset = i32::try_from(content.display_offset).unwrap_or(i32::MAX);
             let start_line = selection.start.line.saturating_add(display_offset);
             let end_line = selection.end.line.saturating_add(display_offset);
             (
-                origin_y + start_line as f32 * line_height,
-                origin_y + (end_line + 1) as f32 * line_height,
+                origin_y + rows.top_offset(start_line),
+                origin_y + rows.top_offset(end_line) + rows.height(end_line),
             )
         } else {
             (
@@ -2009,6 +2073,73 @@ impl Element for TerminalElement {
                     )
                 };
 
+                // A formula can make its row taller, which moves everything
+                // after it, so the row geometry is settled before the cursor,
+                // the block and the overlays are placed.
+                let math_mode = TerminalSettings::get_global(cx).math_mode;
+                let mut rows = terminal_markdown::RowTops::new(
+                    dimensions.bounds.origin.y,
+                    px(line_height_px),
+                    Vec::new(),
+                );
+                let mut row_math = Vec::new();
+                let mut blocks = Vec::new();
+                let mut block_style = None;
+                let mut baseline = px(0.0);
+                if math_mode != MathMode::Off {
+                    let terminal = self.terminal.read(cx);
+                    // A block under the live cursor is left as text, otherwise the
+                    // user would be editing rows they cannot see.
+                    let cursor_line = (terminal.last_content.display_offset == 0)
+                        .then_some(terminal.last_content.cursor.point.line);
+                    blocks = terminal_markdown::visible_blocks(&terminal.last_content, cursor_line);
+                    row_math = match math_mode {
+                        MathMode::Off => Vec::new(),
+                        // `overlay` replaces inline formulas where they sit; a
+                        // display formula takes over a whole line, which is
+                        // what `mathed` adds.
+                        MathMode::Overlay => terminal_markdown::visible_inline_math(
+                            &terminal.last_content,
+                            cursor_line,
+                        ),
+                        MathMode::Mathed => {
+                            terminal_markdown::visible_row_math(&terminal.last_content, cursor_line)
+                        }
+                    };
+                    let font_size = text_style.font_size.to_pixels(window.rem_size());
+                    let colors = cx.theme().colors();
+                    let style = terminal_markdown::BlockStyle {
+                        font_family: text_style.font_family.clone(),
+                        mono_family: text_style.font_family.clone(),
+                        font_size: f32::from(font_size),
+                        text: text_style.color,
+                        muted: colors.text_muted,
+                        accent: colors.text_accent,
+                        error: cx.theme().status().error,
+                        code_background: colors.element_background,
+                        background: background_color,
+                    };
+                    let text_system = cx.text_system();
+                    let font_id = text_system.resolve_font(&text_style.font());
+                    let ascent = text_system.ascent(font_id, font_size);
+                    // `TextSystem::descent` is signed on some platforms; the
+                    // baseline wants its magnitude.
+                    let descent = text_system.descent(font_id, font_size).abs();
+                    baseline = (px(line_height_px) - ascent - descent) / 2.0 + ascent;
+                    rows = terminal_markdown::RowTops::new(
+                        dimensions.bounds.origin.y,
+                        px(line_height_px),
+                        terminal_markdown::row_growth(
+                            &row_math,
+                            px(line_height_px),
+                            f32::from(font_size),
+                            dimensions.cell_width,
+                            terminal.last_content.screen_lines,
+                            cx,
+                        ),
+                    );
+                    block_style = Some(style);
+                }
                 // Layout cursor. Rectangle is used for IME, so we should lay it out even
                 // if we don't end up showing it.
                 let cursor_point = DisplayCursor::from(cursor.point, display_offset);
@@ -2037,11 +2168,13 @@ impl Element for TerminalElement {
                     cursor_text.width.max(dimensions.cell_width())
                 };
 
-                let ime_cursor_bounds = TerminalElement::cursor_position(cursor_point, dimensions)
-                    .map(|cursor_position| Bounds {
-                        origin: cursor_position,
-                        size: size(cursor_width.ceil(), dimensions.line_height),
-                    });
+                let ime_cursor_bounds =
+                    TerminalElement::cursor_position(cursor_point, dimensions, &rows).map(
+                        |cursor_position| Bounds {
+                            origin: cursor_position,
+                            size: size(cursor_width.ceil(), rows.line_height()),
+                        },
+                    );
 
                 let cursor = if let CursorShape::Hidden = cursor.shape {
                     None
@@ -2088,9 +2221,10 @@ impl Element for TerminalElement {
                                 block.height as f32 * dimensions.line_height(),
                             ),
                         );
-                        let origin = GpuiPoint::new(bounds.origin.x, dimensions.bounds.origin.y)
-                            + point(px(0.), target_line as f32 * dimensions.line_height())
-                            - point(px(0.), scroll_top);
+                        let origin = GpuiPoint::new(
+                            bounds.origin.x,
+                            dimensions.bounds.origin.y + rows.top_offset(target_line),
+                        ) - point(px(0.), scroll_top);
                         window.with_rem_size(rem_size, |window| {
                             element.prepaint_as_root(origin, available_space, window, cx);
                         });
@@ -2102,58 +2236,18 @@ impl Element for TerminalElement {
                     None
                 };
 
-                let math_mode = TerminalSettings::get_global(cx).math_mode;
                 let mut markdown_overlays = Vec::new();
-                if math_mode != MathMode::Off {
-                    let terminal = self.terminal.read(cx);
-                    // A block under the live cursor is left as text, otherwise the
-                    // user would be editing rows they cannot see.
-                    let cursor_line = (terminal.last_content.display_offset == 0)
-                        .then_some(terminal.last_content.cursor.point.line);
-                    let blocks =
-                        terminal_markdown::visible_blocks(&terminal.last_content, cursor_line);
-                    // Everything read from the terminal is collected before the
-                    // overlays are built: laying one out needs `cx` mutably, and
-                    // the rows are borrowed from the terminal entity.
-                    let row_math = if math_mode == MathMode::Mathed {
-                        terminal_markdown::visible_row_math(&terminal.last_content, cursor_line)
-                    } else {
-                        Vec::new()
-                    };
-                    let font_size = text_style.font_size.to_pixels(window.rem_size());
-                    let colors = cx.theme().colors();
-                    let style = terminal_markdown::BlockStyle {
-                        font_family: text_style.font_family.clone(),
-                        mono_family: text_style.font_family.clone(),
-                        font_size: f32::from(font_size),
-                        text: text_style.color,
-                        muted: colors.text_muted,
-                        accent: colors.text_accent,
-                        code_background: colors.element_background,
-                        background: background_color,
-                    };
-                    let text_system = cx.text_system();
-                    let font_id = text_system.resolve_font(&text_style.font());
-                    let ascent = text_system.ascent(font_id, font_size);
-                    // `TextSystem::descent` is signed on some platforms; the
-                    // baseline wants its magnitude.
-                    let descent = text_system.descent(font_id, font_size).abs();
-                    let baseline = (px(line_height_px) - ascent - descent) / 2.0 + ascent;
-                    let line_height = px(line_height_px);
-
+                if let Some(style) = &block_style {
                     markdown_overlays.extend(blocks.into_iter().map(|block| {
+                        let top = rows.top_offset(block.first_line as i32);
+                        let bottom = rows.top_offset(block.last_line as i32)
+                            + rows.height(block.last_line as i32);
                         let block_bounds = Bounds::new(
-                            point(
-                                dimensions.bounds.origin.x,
-                                dimensions.bounds.origin.y
-                                    + px(block.first_line as f32 * line_height_px),
-                            ) - point(px(0.), scroll_top),
-                            size(
-                                dimensions.width(),
-                                px((block.last_line - block.first_line + 1) as f32 * line_height_px),
-                            ),
+                            point(dimensions.bounds.origin.x, dimensions.bounds.origin.y + top)
+                                - point(px(0.), scroll_top),
+                            size(dimensions.width(), bottom - top),
                         );
-                        let mut element = terminal_markdown::overlay(&block, &style, cx);
+                        let mut element = terminal_markdown::overlay(&block, style, cx);
                         element.prepaint_as_root(
                             block_bounds.origin,
                             block_bounds.size.into(),
@@ -2164,12 +2258,12 @@ impl Element for TerminalElement {
                     }));
 
                     for math in row_math {
+                        let line_height = rows.height(math.line as i32);
                         let math_bounds = Bounds::new(
                             point(
                                 dimensions.bounds.origin.x
                                     + dimensions.cell_width * math.start_column as f32,
-                                dimensions.bounds.origin.y
-                                    + px(math.line as f32 * line_height_px),
+                                dimensions.bounds.origin.y + rows.top_offset(math.line as i32),
                             ) - point(px(0.), scroll_top),
                             size(
                                 dimensions.cell_width
@@ -2177,9 +2271,14 @@ impl Element for TerminalElement {
                                 line_height,
                             ),
                         );
+                        // The baseline sits in the row's text box, which is
+                        // centered in the row a tall formula grew.
+                        let baseline = rows.text_offset(math.line as i32)
+                            - rows.top_offset(math.line as i32)
+                            + baseline;
                         let mut element = terminal_markdown::row_math_overlay(
                             &math,
-                            &style,
+                            style,
                             math_bounds.size.width,
                             line_height,
                             baseline,
@@ -2195,6 +2294,12 @@ impl Element for TerminalElement {
                     }
                 };
 
+                // The core maps pointer positions with a uniform row grid, so
+                // it needs to know where the grown rows put everything.
+                self.terminal_view.update(cx, |terminal_view, _| {
+                    terminal_view.math_row_tops = rows.clone();
+                });
+
                 LayoutState {
                     hitbox,
                     batched_text_runs,
@@ -2209,6 +2314,7 @@ impl Element for TerminalElement {
                     display_offset,
                     hyperlink_tooltip,
                     block_below_cursor_element,
+                    row_tops: rows,
                     base_text_style: text_style,
                     content_mode,
                 }
@@ -2313,7 +2419,15 @@ impl Element for TerminalElement {
                     });
 
                     for rect in &layout.rects {
-                        rect.paint(origin, &layout.dimensions, window);
+                        let line = rect.line();
+                        let row_height = layout.row_tops.height(line);
+                        let mut row_dimensions = layout.dimensions;
+                        row_dimensions.line_height = row_height;
+                        rect.paint(
+                            layout.box_row_origin(origin, line, row_height),
+                            &row_dimensions,
+                            window,
+                        );
                     }
 
                     for (relative_highlighted_range, color) in &layout.relative_highlighted_ranges {
@@ -2340,10 +2454,19 @@ impl Element for TerminalElement {
                     // Paint batched text runs instead of individual cells
                     let text_paint_start = Instant::now();
                     for batch in &layout.batched_text_runs {
-                        batch.paint(origin, &layout.dimensions, window, cx);
+                        batch.paint(
+                            layout.text_row_origin(origin, batch.start_point.line()),
+                            &layout.dimensions,
+                            window,
+                            cx,
+                        );
                     }
                     for block_element_rect in &layout.block_element_rects {
-                        block_element_rect.paint(origin, &layout.dimensions, window);
+                        block_element_rect.paint(
+                            layout.text_row_origin(origin, block_element_rect.line()),
+                            &layout.dimensions,
+                            window,
+                        );
                     }
                     for (bounds, element) in &mut markdown_overlays {
                         window.paint_quad(fill(*bounds, layout.background_color));
@@ -2611,7 +2734,7 @@ fn to_highlighted_range_lines(
     let clamped_end_line = unclamped_end_line.min(layout.dimensions.num_lines() as i32) as usize;
 
     // Convert the start of the range to pixels
-    let start_y = origin.y + clamped_start_line as f32 * layout.dimensions.line_height;
+    let start_y = origin.y + layout.row_tops.top_offset(clamped_start_line as i32);
 
     // Step 3. Expand ranges that cross lines into a collection of single-line ranges.
     //  (also convert to pixels)
@@ -2629,7 +2752,7 @@ fn to_highlighted_range_lines(
 
         highlighted_range_lines.push(HighlightedRangeLine {
             // SUZURI: Terminal highlights use the editor's per-row highlight geometry.
-            line_height: layout.dimensions.line_height,
+            line_height: layout.row_tops.height(line as i32),
             start_x: origin.x + line_start as f32 * layout.dimensions.cell_width,
             end_x: origin.x + line_end as f32 * layout.dimensions.cell_width,
         });
