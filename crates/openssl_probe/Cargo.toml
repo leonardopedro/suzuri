@@ -1,0 +1,14 @@
+[package]
+name = "openssl-probe"
+version = "0.2.1"
+edition.workspace = true
+# Local patch of the crates.io crate, not something to publish.
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[lints]
+workspace = true
+
+[lib]
+path = "openssl_probe.rs"
+doctest = false
