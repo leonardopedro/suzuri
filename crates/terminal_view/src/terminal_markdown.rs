@@ -109,6 +109,152 @@ pub fn fenced_blocks(rows: &[String], cursor_line: Option<i32>) -> Vec<FencedBlo
     blocks
 }
 
+/// A formula written as `$...$` or `$$...$$` directly in terminal output.
+///
+/// Terminal rows usually hold output, not a document, so `overlay` mode leaves
+/// them alone; `mathed` mode reads them as math.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowMath {
+    pub line: usize,
+    /// First cell of the opening delimiter.
+    pub start_column: usize,
+    /// One past the last cell of the closing delimiter.
+    pub end_column: usize,
+    /// The LaTeX between the delimiters.
+    pub source: String,
+    pub style: MathStyle,
+}
+
+/// Every formula in the visible rows outside fenced blocks.
+pub fn visible_row_math(content: &Content, cursor_line: Option<i32>) -> Vec<RowMath> {
+    row_math(&screen_rows(content), cursor_line)
+}
+
+/// [`visible_row_math`] over rows that are already text.
+///
+/// The cursor's row and every row of a complete fenced block are skipped: the
+/// first is being edited and the second is already drawn as markdown.
+pub fn row_math(rows: &[String], cursor_line: Option<i32>) -> Vec<RowMath> {
+    let blocks = fenced_blocks(rows, cursor_line);
+    let mut found = Vec::new();
+
+    for (line, row) in rows.iter().enumerate() {
+        if cursor_line == Some(line as i32) {
+            continue;
+        }
+        if blocks
+            .iter()
+            .any(|block| line >= block.first_line && line <= block.last_line)
+        {
+            continue;
+        }
+        found.extend(spans_in_row(row).into_iter().map(|span| RowMath {
+            line,
+            start_column: span.start,
+            end_column: span.end,
+            source: span.source,
+            style: span.style,
+        }));
+    }
+
+    found
+}
+
+struct Span {
+    start: usize,
+    end: usize,
+    source: String,
+    style: MathStyle,
+}
+
+/// A `$` opens math only when something that is not a space follows it, which
+/// keeps a shell prompt (`$ ls`) out of the scan. A closing `$` must be
+/// preceded by something that is not a space, so `cost $5 and $6` stays prose.
+fn spans_in_row(row: &str) -> Vec<Span> {
+    let chars: Vec<char> = row.chars().collect();
+    let mut spans = Vec::new();
+    let mut index = 0;
+
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 2,
+            '$' if chars.get(index + 1) == Some(&'$') => {
+                match closing(&chars, index + 2, &['$', '$']) {
+                    Some(close) => {
+                        let source: String = chars[index + 2..close].iter().collect();
+                        if !source.trim().is_empty() {
+                            spans.push(Span {
+                                start: index,
+                                end: close + 2,
+                                source,
+                                style: MathStyle::Display,
+                            });
+                        }
+                        index = close + 2;
+                    }
+                    None => index += 2,
+                }
+            }
+            '$' if matches!(chars.get(index + 1), Some(next) if !next.is_whitespace() && *next != '$') => {
+                match closing_inline(&chars, index + 1) {
+                    Some(close) => {
+                        let source: String = chars[index + 1..close].iter().collect();
+                        spans.push(Span {
+                            start: index,
+                            end: close + 1,
+                            source,
+                            style: MathStyle::Inline,
+                        });
+                        index = close + 1;
+                    }
+                    None => index += 1,
+                }
+            }
+            _ => index += 1,
+        }
+    }
+
+    spans
+}
+
+fn closing(chars: &[char], from: usize, delimiter: &[char]) -> Option<usize> {
+    let mut index = from;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            index += 2;
+            continue;
+        }
+        if index + delimiter.len() <= chars.len()
+            && chars[index..index + delimiter.len()] == *delimiter
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// A candidate that is itself the first half of `$$` closes nothing, so the
+/// display delimiter is not mistaken for the end of inline math.
+fn closing_inline(chars: &[char], from: usize) -> Option<usize> {
+    let mut index = from;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            index += 2;
+            continue;
+        }
+        if chars[index] == '$'
+            && index > 0
+            && !chars[index - 1].is_whitespace()
+            && chars.get(index + 1) != Some(&'$')
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
 /// Theming for a rendered block, taken from the terminal's own style so the
 /// markdown does not look like a foreign widget dropped into the grid.
 #[derive(Clone)]
@@ -619,6 +765,70 @@ fn render_math(
         .into_any_element()
 }
 
+/// Draws one plain-row formula inside the cells its source occupied.
+///
+/// `baseline` is the row's text baseline; an inline formula is shifted so its
+/// own baseline lands there, otherwise it would sit a few pixels above the
+/// prose around it. A display formula owns its line, so it is centered
+/// instead.
+pub fn row_math_overlay(
+    math: &RowMath,
+    style: &BlockStyle,
+    width: gpui::Pixels,
+    line_height: gpui::Pixels,
+    baseline: gpui::Pixels,
+    cx: &mut App,
+) -> AnyElement {
+    let source = SharedString::from(math.source.clone());
+    let formula = match math_image(&source, math.style, cx) {
+        Some(image) => {
+            let mut em = style.font_size * MATH_FONT_SCALE;
+            if image.width_em > 0.0 && image.width_em * em > f32::from(width) {
+                // At its natural size the formula would paint over the cells
+                // after the source it replaces.
+                em = f32::from(width) / image.width_em;
+            }
+            let height = image.total_height_em * em;
+            let depth = image.depth_em * em;
+            let top = match math.style {
+                MathStyle::Inline => baseline - px(height - depth),
+                MathStyle::Display => (line_height - px(height)) / 2.0,
+            };
+            div()
+                .absolute()
+                .top(top)
+                .left_0()
+                .h(px(height))
+                .w(px(image.width_em * em))
+                .child(
+                    svg()
+                        .data(&image.svg)
+                        .w(px(image.width_em * em))
+                        .h(px(height))
+                        .text_color(style.text),
+                )
+                .into_any_element()
+        }
+        None => div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .text_color(style.muted)
+            .child(source)
+            .into_any_element(),
+    };
+
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .bg(style.background)
+        .font_family(style.font_family.clone())
+        .text_size(px(style.font_size))
+        .child(formula)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +882,55 @@ mod tests {
             cx.update(|cx| math_image(&source, MathStyle::Inline, cx).is_some()),
             "the background render must be cached for the next frame"
         );
+    }
+
+    #[test]
+    fn finds_inline_math_in_a_plain_row() {
+        let rows = rows(&["energy $E=mc^2$ here"]);
+        let math = row_math(&rows, None);
+
+        assert_eq!(math.len(), 1);
+        assert_eq!(math[0].line, 0);
+        assert_eq!(math[0].start_column, 7);
+        assert_eq!(math[0].end_column, 15);
+        assert_eq!(math[0].source, "E=mc^2");
+        assert_eq!(math[0].style, MathStyle::Inline);
+    }
+
+    #[test]
+    fn finds_display_math_in_a_plain_row() {
+        let rows = rows(&["  $$x^2$$  "]);
+        let math = row_math(&rows, None);
+
+        assert_eq!(math.len(), 1);
+        assert_eq!(math[0].source, "x^2");
+        assert_eq!(math[0].style, MathStyle::Display);
+        assert_eq!(math[0].start_column, 2);
+        assert_eq!(math[0].end_column, 9);
+    }
+
+    #[test]
+    fn leaves_prose_that_merely_spends_money_alone() {
+        let rows = rows(&["$ cargo build", "cost $5 and $6", "a \\$x\\$ b"]);
+        assert!(row_math(&rows, None).is_empty());
+    }
+
+    #[test]
+    fn ignores_the_cursor_row_and_fenced_rows() {
+        let rows = rows(&["```", "$x$", "```", "total $y$"]);
+        let math = row_math(&rows, Some(3));
+        assert!(math.is_empty());
+
+        let math = row_math(&rows, None);
+        assert_eq!(math.len(), 1);
+        assert_eq!(math[0].line, 3);
+        assert_eq!(math[0].source, "y");
+    }
+
+    #[test]
+    fn ignores_an_unclosed_dollar() {
+        let rows = rows(&["$x + 1", "2 * $3"]);
+        assert!(row_math(&rows, None).is_empty());
     }
 
     #[test]

@@ -2102,12 +2102,9 @@ impl Element for TerminalElement {
                     None
                 };
 
-                let markdown_overlays = if TerminalSettings::get_global(cx).math_mode
-                    == MathMode::Off
-                {
-                    // `off` costs nothing per frame: not even the rows are read.
-                    Vec::new()
-                } else {
+                let math_mode = TerminalSettings::get_global(cx).math_mode;
+                let mut markdown_overlays = Vec::new();
+                if math_mode != MathMode::Off {
                     let terminal = self.terminal.read(cx);
                     // A block under the live cursor is left as text, otherwise the
                     // user would be editing rows they cannot see.
@@ -2115,6 +2112,14 @@ impl Element for TerminalElement {
                         .then_some(terminal.last_content.cursor.point.line);
                     let blocks =
                         terminal_markdown::visible_blocks(&terminal.last_content, cursor_line);
+                    // Everything read from the terminal is collected before the
+                    // overlays are built: laying one out needs `cx` mutably, and
+                    // the rows are borrowed from the terminal entity.
+                    let row_math = if math_mode == MathMode::Mathed {
+                        terminal_markdown::visible_row_math(&terminal.last_content, cursor_line)
+                    } else {
+                        Vec::new()
+                    };
                     let font_size = text_style.font_size.to_pixels(window.rem_size());
                     let colors = cx.theme().colors();
                     let style = terminal_markdown::BlockStyle {
@@ -2127,31 +2132,67 @@ impl Element for TerminalElement {
                         code_background: colors.element_background,
                         background: background_color,
                     };
-                    blocks
-                        .into_iter()
-                        .map(|block| {
-                            let block_bounds = Bounds::new(
-                                point(
-                                    dimensions.bounds.origin.x,
-                                    dimensions.bounds.origin.y
-                                        + px(block.first_line as f32 * line_height_px),
-                                ) - point(px(0.), scroll_top),
-                                size(
-                                    dimensions.width(),
-                                    px((block.last_line - block.first_line + 1) as f32
-                                        * line_height_px),
-                                ),
-                            );
-                            let mut element = terminal_markdown::overlay(&block, &style, cx);
-                            element.prepaint_as_root(
-                                block_bounds.origin,
-                                block_bounds.size.into(),
-                                window,
-                                cx,
-                            );
-                            (block_bounds, element)
-                        })
-                        .collect::<Vec<_>>()
+                    let text_system = cx.text_system();
+                    let font_id = text_system.resolve_font(&text_style.font());
+                    let ascent = text_system.ascent(font_id, font_size);
+                    // `TextSystem::descent` is signed on some platforms; the
+                    // baseline wants its magnitude.
+                    let descent = text_system.descent(font_id, font_size).abs();
+                    let baseline = (px(line_height_px) - ascent - descent) / 2.0 + ascent;
+                    let line_height = px(line_height_px);
+
+                    markdown_overlays.extend(blocks.into_iter().map(|block| {
+                        let block_bounds = Bounds::new(
+                            point(
+                                dimensions.bounds.origin.x,
+                                dimensions.bounds.origin.y
+                                    + px(block.first_line as f32 * line_height_px),
+                            ) - point(px(0.), scroll_top),
+                            size(
+                                dimensions.width(),
+                                px((block.last_line - block.first_line + 1) as f32 * line_height_px),
+                            ),
+                        );
+                        let mut element = terminal_markdown::overlay(&block, &style, cx);
+                        element.prepaint_as_root(
+                            block_bounds.origin,
+                            block_bounds.size.into(),
+                            window,
+                            cx,
+                        );
+                        (block_bounds, element)
+                    }));
+
+                    for math in row_math {
+                        let math_bounds = Bounds::new(
+                            point(
+                                dimensions.bounds.origin.x
+                                    + dimensions.cell_width * math.start_column as f32,
+                                dimensions.bounds.origin.y
+                                    + px(math.line as f32 * line_height_px),
+                            ) - point(px(0.), scroll_top),
+                            size(
+                                dimensions.cell_width
+                                    * (math.end_column - math.start_column) as f32,
+                                line_height,
+                            ),
+                        );
+                        let mut element = terminal_markdown::row_math_overlay(
+                            &math,
+                            &style,
+                            math_bounds.size.width,
+                            line_height,
+                            baseline,
+                            cx,
+                        );
+                        element.prepaint_as_root(
+                            math_bounds.origin,
+                            math_bounds.size.into(),
+                            window,
+                            cx,
+                        );
+                        markdown_overlays.push((math_bounds, element));
+                    }
                 };
 
                 LayoutState {
