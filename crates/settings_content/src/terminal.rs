@@ -236,6 +236,14 @@ pub struct TerminalSettingsContent {
     ///
     /// Default: "off"
     pub bell: Option<TerminalBell>,
+    /// How fenced markdown blocks and math in terminal output are drawn.
+    ///
+    /// - "off": terminal output is drawn as plain cells.
+    /// - "overlay": fenced blocks are rendered as markdown, including math.
+    /// - "mathed": like "overlay", with math recognized in plain rows too.
+    ///
+    /// Default: "off"
+    pub math_mode: Option<MathMode>,
 }
 
 crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
@@ -245,7 +253,7 @@ crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
         cursor_shape, blinking, alternate_scroll, option_as_meta, copy_on_select,
         keep_selection_on_copy, open_links_in_mouse_mode, button, dock, starts_open, flexible,
         default_width, default_height, max_scroll_history_lines, scroll_multiplier, toolbar,
-        scrollbar, minimum_contrast, show_count_badge, bell,
+        scrollbar, minimum_contrast, show_count_badge, bell, math_mode,
     },
     defaults: {},
 });
@@ -484,6 +492,31 @@ pub enum TerminalBell {
     System,
     /// Do not play any sound.
     Off,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MathMode {
+    /// Draw terminal output as plain cells.
+    #[default]
+    Off,
+    /// Render fenced markdown blocks, including math, over their rows.
+    Overlay,
+    /// Like `Overlay`, and also treat math outside fenced blocks as math.
+    Mathed,
 }
 
 #[derive(

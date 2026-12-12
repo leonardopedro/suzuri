@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, px,
-    svg,
+    AnyElement, App, AppContext as _, FontWeight, Hsla, IntoElement, ParentElement, SharedString,
+    Styled, div, px, svg,
 };
 use math_render::{MathStyle, MathTheme};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -364,9 +364,18 @@ struct MathImage {
     depth_em: f32,
 }
 
+/// Where a formula is in the render pipeline.
+#[derive(Clone)]
+enum MathEntry {
+    /// RaTeX is running on a background thread; the source is shown instead.
+    Pending,
+    Ready(Arc<MathImage>),
+    Failed,
+}
+
 #[derive(Default)]
 struct MathCache {
-    images: HashMap<(SharedString, MathStyle), Option<Arc<MathImage>>>,
+    images: HashMap<(SharedString, MathStyle), MathEntry>,
     /// Parsed sources, so a terminal that repaints for a blinking cursor does
     /// not re-parse every visible block each frame.
     blocks: HashMap<SharedString, Arc<Vec<BlockNode>>>,
@@ -378,37 +387,70 @@ impl gpui::Global for MathCache {}
 /// read as shrunken next to the terminal's monospace text.
 const MATH_FONT_SCALE: f32 = 1.21;
 
+/// Returns a finished formula, starting its render the first time it is seen.
+///
+/// Parsing and typesetting a formula is far too slow to do while laying out a
+/// frame, and the terminal repaints continuously, so the work happens on the
+/// background executor and the source is drawn until it lands.
 fn math_image(source: &SharedString, style: MathStyle, cx: &mut App) -> Option<Arc<MathImage>> {
     let key = (source.clone(), style);
-    if let Some(cached) = cx.default_global::<MathCache>().images.get(&key) {
-        return cached.clone();
-    }
+    let cached = cx
+        .try_global::<MathCache>()
+        .and_then(|cache| cache.images.get(&key).cloned());
 
-    let rendered = math_render::render_to_svg(
-        source,
-        style,
-        &MathTheme {
-            text_color: gpui::black(),
-            font_size: 64.0,
-        },
-    );
-    let image = match rendered {
-        Ok(rendered) => Some(Arc::new(MathImage {
-            svg: Arc::from(rendered.svg.into_bytes()),
-            width_em: rendered.width_em,
-            total_height_em: rendered.height_em + rendered.depth_em,
-            depth_em: rendered.depth_em,
-        })),
-        Err(error) => {
-            log::debug!("terminal markdown: formula {source:?} did not render: {error:#}");
+    match cached {
+        Some(MathEntry::Ready(image)) => Some(image),
+        Some(MathEntry::Pending) | Some(MathEntry::Failed) => None,
+        None => {
+            request_math_render(key, cx);
             None
         }
-    };
+    }
+}
 
+fn request_math_render(key: (SharedString, MathStyle), cx: &mut App) {
     cx.default_global::<MathCache>()
         .images
-        .insert(key, image.clone());
-    image
+        .insert(key.clone(), MathEntry::Pending);
+
+    // `svg()` paints through an alpha mask and takes its color from the
+    // element's style, so the fill baked into the document never shows: one
+    // render serves every theme.
+    let theme = MathTheme {
+        text_color: gpui::black(),
+        font_size: 64.0,
+    };
+    cx.spawn(async move |cx| {
+        let rendered = cx
+            .background_spawn({
+                let key = key.clone();
+                async move { math_render::render_to_svg(&key.0, key.1, &theme) }
+            })
+            .await;
+
+        cx.update(|cx| {
+            let entry = match rendered {
+                Ok(rendered) => MathEntry::Ready(Arc::new(MathImage {
+                    svg: Arc::from(rendered.svg.into_bytes()),
+                    width_em: rendered.width_em,
+                    total_height_em: rendered.height_em + rendered.depth_em,
+                    depth_em: rendered.depth_em,
+                })),
+                Err(error) => {
+                    log::debug!(
+                        "terminal markdown: formula {:?} did not render: {error:#}",
+                        key.0
+                    );
+                    MathEntry::Failed
+                }
+            };
+            cx.global_mut::<MathCache>().images.insert(key, entry);
+            // The overlays read the cache while laying out, so every window
+            // showing the terminal needs a repaint to pick the image up.
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 /// Builds the element for one block. The caller lays it out over the block's
@@ -616,6 +658,20 @@ mod tests {
         assert!(matches!(blocks[1], BlockNode::ListItem { .. }));
         assert!(matches!(blocks[2], BlockNode::ListItem { .. }));
         assert!(matches!(blocks[3], BlockNode::Paragraph(_)));
+    }
+
+    #[gpui::test]
+    fn formulas_render_off_the_main_thread(cx: &mut gpui::TestAppContext) {
+        let source = SharedString::from("\\frac{1}{2}");
+        assert!(
+            cx.update(|cx| math_image(&source, MathStyle::Inline, cx).is_none()),
+            "the first draw must not wait for RaTeX"
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| math_image(&source, MathStyle::Inline, cx).is_some()),
+            "the background render must be cached for the next frame"
+        );
     }
 
     #[test]

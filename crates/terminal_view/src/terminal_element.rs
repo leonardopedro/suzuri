@@ -21,7 +21,7 @@ use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
     Range, SelectionSide, Terminal, TerminalBounds,
     is_app_chosen_exact_color as terminal_is_app_chosen_exact_color, is_default_background_color,
-    terminal_settings::TerminalSettings,
+    terminal_settings::{MathMode, TerminalSettings},
 };
 use theme::{ActiveTheme, Theme};
 use theme_settings::ThemeSettings;
@@ -2102,7 +2102,12 @@ impl Element for TerminalElement {
                     None
                 };
 
-                let markdown_overlays = {
+                let markdown_overlays = if TerminalSettings::get_global(cx).math_mode
+                    == MathMode::Off
+                {
+                    // `off` costs nothing per frame: not even the rows are read.
+                    Vec::new()
+                } else {
                     let terminal = self.terminal.read(cx);
                     // A block under the live cursor is left as text, otherwise the
                     // user would be editing rows they cannot see.
