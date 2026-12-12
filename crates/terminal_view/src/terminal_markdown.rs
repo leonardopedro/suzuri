@@ -852,6 +852,19 @@ pub fn block_growth(content_height: Pixels, spanned_rows: usize, line_height: Pi
     (f32::from(content_height) - spanned_rows as f32 * f32::from(line_height)).max(0.0)
 }
 
+/// Whether a selection over these rows shows the source they hold.
+///
+/// A block or formula is drawn over the rows its source occupies, which would
+/// hide both the text and the selection highlight. Selecting those rows gives
+/// the source back, the same way the cursor's own row stays raw.
+pub fn selection_reveals(
+    selection_lines: Option<(i32, i32)>,
+    first_line: i32,
+    last_line: i32,
+) -> bool {
+    selection_lines.is_some_and(|(start, end)| start <= last_line && first_line <= end)
+}
+
 /// Where each screen row is painted.
 ///
 /// A row is one line high unless a formula on it is taller. The extra height is
@@ -1470,5 +1483,17 @@ mod tests {
         assert!(inline.iter().any(|node| node.italic));
         assert!(inline.iter().any(|node| node.code));
         assert!(inline.iter().any(|node| node.math == Some(MathStyle::Inline)));
+    }
+
+    #[test]
+    fn a_selection_reveals_the_rows_it_covers() {
+        // Rows 5 to 6 of a formula that sits on row 5 alone.
+        assert!(selection_reveals(Some((5, 6)), 5, 5));
+        // A block that opens above the selection still shows its source.
+        assert!(selection_reveals(Some((4, 4)), 2, 6));
+        // Rows the selection misses keep their overlay.
+        assert!(!selection_reveals(Some((0, 1)), 2, 6));
+        // A click leaves no selection, so nothing is uncovered.
+        assert!(!selection_reveals(None, 2, 6));
     }
 }

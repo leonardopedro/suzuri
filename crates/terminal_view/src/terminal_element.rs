@@ -52,14 +52,24 @@ pub struct LayoutState {
     display_offset: usize,
     hyperlink_tooltip: Option<AnyElement>,
     block_below_cursor_element: Option<AnyElement>,
-    /// Rendered fenced markdown blocks, painted over their rows.
-    markdown_overlays: Vec<(Bounds<Pixels>, AnyElement)>,
+    /// Rendered fenced markdown blocks and formulas, painted over their rows.
+    markdown_overlays: Vec<RowOverlay>,
+    /// Screen rows a selection runs across, which show their source instead of
+    /// the overlay that would cover them.
+    selection_lines: Option<(i32, i32)>,
     /// The commands offered for the formula being typed at the prompt.
     math_completion_popup: Option<AnyElement>,
     /// Where each screen row sits, including rows a formula made taller.
     row_tops: terminal_markdown::RowTops,
     base_text_style: TextStyle,
     content_mode: ContentMode,
+}
+
+/// A rendered overlay and the screen rows it hides.
+struct RowOverlay {
+    bounds: Bounds<Pixels>,
+    lines: (i32, i32),
+    element: AnyElement,
 }
 
 impl LayoutState {
@@ -1997,6 +2007,18 @@ impl Element for TerminalElement {
                 // Copied out so the borrow of the terminal ends here: laying a
                 // fenced block out for its height needs the app mutably.
                 let (cursor_char, cursor_cell) = (*cursor_char, *cursor);
+                // A click leaves an empty selection, which must not uncover the
+                // overlay under the pointer.
+                let selection = *selection;
+                let selection_lines = selection
+                    .filter(|selection| selection.start != selection.end)
+                    .map(|selection| {
+                        let offset = i32::try_from(display_offset).unwrap_or(i32::MAX);
+                        (
+                            selection.start.line.saturating_add(offset),
+                            selection.end.line.saturating_add(offset),
+                        )
+                    });
 
                 // searches, highlights to a single range representations
                 let mut relative_highlighted_ranges = Vec::new();
@@ -2303,7 +2325,11 @@ impl Element for TerminalElement {
                             window,
                             cx,
                         );
-                        (block_bounds, element)
+                        RowOverlay {
+                            bounds: block_bounds,
+                            lines: (block.first_line as i32, block.last_line as i32),
+                            element,
+                        }
                     }));
 
                     for math in row_math {
@@ -2339,7 +2365,11 @@ impl Element for TerminalElement {
                             window,
                             cx,
                         );
-                        markdown_overlays.push((math_bounds, element));
+                        markdown_overlays.push(RowOverlay {
+                            bounds: math_bounds,
+                            lines: (math.line as i32, math.line as i32),
+                            element,
+                        });
                     }
 
                     // A command is offered while it is being typed at the
@@ -2423,6 +2453,7 @@ impl Element for TerminalElement {
                     batched_text_runs,
                     block_element_rects,
                     markdown_overlays,
+                    selection_lines,
                     cursor,
                     ime_cursor_bounds,
                     background_color,
@@ -2588,9 +2619,19 @@ impl Element for TerminalElement {
                             window,
                         );
                     }
-                    for (bounds, element) in &mut markdown_overlays {
-                        window.paint_quad(fill(*bounds, layout.background_color));
-                        element.paint(window, cx);
+                    for overlay in &mut markdown_overlays {
+                        // A selection over these rows shows the source they hold,
+                        // the way the caret row does, so the highlight and text
+                        // stay visible instead of sitting under the overlay.
+                        if terminal_markdown::selection_reveals(
+                            layout.selection_lines,
+                            overlay.lines.0,
+                            overlay.lines.1,
+                        ) {
+                            continue;
+                        }
+                        window.paint_quad(fill(overlay.bounds, layout.background_color));
+                        overlay.element.paint(window, cx);
                     }
                     let text_paint_time = text_paint_start.elapsed();
 
