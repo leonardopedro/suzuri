@@ -10,7 +10,6 @@ use gpui::{
 };
 use ui::prelude::*;
 use util::ResultExt;
-use workspace::Workspace;
 use workspace::item::{Item, ItemEvent};
 
 use crate::compositor::{
@@ -46,7 +45,7 @@ impl WaylandView {
         title: String,
         app_id: String,
         window: &mut Window,
-        cx: &mut Context<Workspace>,
+        cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
             let focus_handle = cx.focus_handle();
