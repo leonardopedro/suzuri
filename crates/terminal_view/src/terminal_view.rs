@@ -4055,4 +4055,80 @@ mod tests {
             "a formula taller than its source's rows must grow the block's rows"
         );
     }
+
+    #[gpui::test]
+    async fn completes_latex_commands_at_the_prompt(cx: &mut TestAppContext) {
+        use terminal::terminal_settings::MathMode;
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let mut settings = TerminalSettings::get_global(cx).clone();
+            settings.math_mode = MathMode::Mathed;
+            TerminalSettings::override_global(settings, cx);
+        });
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(b"$ echo \"$\\fra", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let completion = terminal_view
+            .read_with(&cx, |view, _| view.math_completion.clone())
+            .expect("a partial command inside math offers completions");
+        assert_eq!(completion.completion.fragment, "\\fra");
+        assert!(
+            completion.completion.candidates.contains(&"\\frac"),
+            "`\\frac` must be offered for `\\fra`, got {:?}",
+            completion.completion.candidates
+        );
+
+        let tab = Keystroke::parse("tab").unwrap();
+        let consumed = terminal_view.update(&mut cx, |view, cx| {
+            view.handle_math_completion_key(&tab, cx)
+        });
+        assert!(consumed, "the completion list must use the tab keystroke");
+        terminal.update(&mut cx, |terminal, _| {
+            assert_eq!(
+                terminal.take_input_log(),
+                vec![b"c".to_vec()],
+                "only the rest of the highlighted command is typed into the shell"
+            );
+        });
+        assert!(
+            terminal_view.read_with(&cx, |view, _| view.math_completion.is_none()),
+            "accepting a command closes the list"
+        );
+    }
+
+    #[gpui::test]
+    async fn overlay_mode_offers_no_math_completions(cx: &mut TestAppContext) {
+        use terminal::terminal_settings::MathMode;
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let mut settings = TerminalSettings::get_global(cx).clone();
+            settings.math_mode = MathMode::Overlay;
+            TerminalSettings::override_global(settings, cx);
+        });
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(b"$ echo \"$\\fra", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            terminal_view.read_with(&cx, |view, _| view.math_completion.is_none()),
+            "`overlay` keeps the shell to itself, so it must not complete commands"
+        );
+    }
 }
