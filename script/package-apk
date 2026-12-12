@@ -22,7 +22,13 @@ help_info() {
     --so PATH         The cross-compiled libsuzuri.so to package (required).
     --abi ABI         Android ABI directory: arm64-v8a, armeabi-v7a, x86, x86_64.
                       Default: read from the ELF header of --so.
-    --package NAME    Application id, replacing the manifest's com.termux.
+    --flavor NAME     Distribution flavor: sideload (default) keeps the manifest's
+                      com.termux app id, so the app installs into
+                      /data/data/com.termux/files/usr and can use Termux's own
+                      packages; fdroid uses app.suzuri, which must be installed
+                      alongside Termux and cannot run com.termux packages.
+                      The flavor also names the default output file.
+    --package NAME    Application id, replacing the flavor's app id.
     --emoji-font PATH Bundle a CBDT NotoColorEmoji.ttf into assets/fonts/.
     --termux-bootstrap PATH
                       Bundle Termux bootstrap-<arch>.zip into assets/termux/.
@@ -39,6 +45,11 @@ help_info() {
                          CBDT NotoColorEmoji.ttf source when --emoji-font is not passed.
     SUZURI_TERMUX_BOOTSTRAP
                          Termux bootstrap-<arch>.zip source when --termux-bootstrap is not passed.
+    SOURCE_DATE_EPOCH    Timestamp (seconds since the epoch) written into every
+                         APK entry. Default: the commit time of HEAD, so two
+                         builds of one commit differ only by the inputs. Every
+                         entry is rewritten with it before zipalign, because
+                         `jar` stamps META-INF/ with the wall clock.
     ANDROID_TOOLCHAIN_BIN
                          Directory of wrapper executables searched before
                          build-tools, for hosts that cannot exec the SDK's own
@@ -59,6 +70,7 @@ die() {
 so=""
 abi=""
 output=""
+flavor="sideload"
 package=""
 emoji_font=""
 termux_bootstrap=""
@@ -76,6 +88,11 @@ while [[ $# -gt 0 ]]; do
     --abi)
       [[ $# -ge 2 ]] || die "--abi needs a value"
       abi=$2
+      shift 2
+      ;;
+    --flavor)
+      [[ $# -ge 2 ]] || die "--flavor needs a value"
+      flavor=$2
       shift 2
       ;;
     --package)
@@ -106,6 +123,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case $flavor in
+  sideload) flavor_package=com.termux ;;
+  fdroid) flavor_package=app.suzuri ;;
+  *) die "Unknown flavor '$flavor'; expected sideload or fdroid." ;;
+esac
+if [[ -z "$package" ]]; then
+  package=$flavor_package
+fi
+
 [[ -n "$so" ]] || die "--so is required: the Android library is not part of the default build,
 so there is no library to package (see docs/src/development/android.md)."
 [[ -f "$so" ]] || die "Library not found: $so"
@@ -132,7 +158,7 @@ if [[ -n "${ANDROID_TOOLCHAIN_BIN:-}" ]]; then
   export PATH="$ANDROID_TOOLCHAIN_BIN:$PATH"
 fi
 
-for tool in aapt2 zipalign apksigner keytool jar javac d8 readelf; do
+for tool in aapt2 zipalign apksigner keytool jar javac d8 readelf python3; do
   command -v "$tool" >/dev/null || die "$tool not found; add build-tools to ANDROID_BUILD_TOOLS and set JAVA_HOME."
 done
 
@@ -188,16 +214,40 @@ IFS=. read -r major minor patch <<<"$base_version"
 version_code=$((10#$major * 10000 + 10#$minor * 100 + 10#$patch))
 
 if [[ -z "$output" ]]; then
-  output="target/release/suzuri_${apk_version}_${abi}.apk"
+  flavor_suffix=""
+  if [[ "$flavor" != sideload ]]; then
+    flavor_suffix="-$flavor"
+  fi
+  output="target/release/suzuri${flavor_suffix}_${apk_version}_${abi}.apk"
 fi
 mkdir -p "$(dirname "$output")"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Reproducibility: every entry's timestamp comes from one value, and that value
+# defaults to the commit being built rather than to the moment of the build.
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
+  SOURCE_DATE_EPOCH=$(git log -1 --format=%ct 2>/dev/null \
+    || stat -c %Y crates/zed/Cargo.toml)
+fi
+[[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] \
+  || die "SOURCE_DATE_EPOCH must be an integer number of seconds, got '$SOURCE_DATE_EPOCH'."
+export SOURCE_DATE_EPOCH
+
 res_dir="$work/res"
 mkdir -p "$res_dir"
 cp -a crates/zed/android/res/. "$res_dir/"
+# `cp -a` keeps the checkout's mtimes, and `aapt2 compile` records them, so the
+# resources are pinned to the same instant as everything else.
+find "$res_dir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+# Zip cannot store a timestamp before 1980, and a negative epoch would make
+# every entry the same arbitrary value rather than the commit's.
+if (( SOURCE_DATE_EPOCH < 315532800 )); then
+  zip_epoch=315532800
+else
+  zip_epoch=$SOURCE_DATE_EPOCH
+fi
 
 icon_source=${SUZURI_ANDROID_ICON:-crates/zed/resources/app-icon.png}
 [[ -f "$icon_source" ]] || die "Launcher icon not found: $icon_source"
@@ -220,14 +270,33 @@ fi
 termux_bootstrap=${termux_bootstrap:-${SUZURI_TERMUX_BOOTSTRAP:-}}
 if [[ -n "$termux_bootstrap" ]]; then
   [[ -f "$termux_bootstrap" ]] || die "Termux bootstrap archive not found: $termux_bootstrap"
+  if [[ "$flavor" == fdroid ]]; then
+    echo "warning: the Termux bootstrap is built for /data/data/com.termux/files/usr
+(its binaries carry that prefix in their runpaths), so it will not run under the
+fdroid flavor's app.suzuri prefix. That flavor needs a bootstrap and packages
+converted to its prefix; see PLAN_termux_avm_pkg.md." >&2
+  fi
   mkdir -p "$assets_dir/termux"
   install -m 644 "$termux_bootstrap" "$assets_dir/termux/bootstrap.zip"
+fi
+
+# aapt2 --rename-manifest-package rewrites the package attribute only. The SAF
+# provider authority is a plain string that other apps resolve by name, so two
+# installed app ids would both declare com.termux.documents and Android would
+# keep just one of the providers. Tie the authority to the app id instead.
+manifest=crates/zed/android/AndroidManifest.xml
+if [[ "$package" != com.termux ]]; then
+  manifest="$work/AndroidManifest.xml"
+  sed "s|android:authorities=\"com\.termux\.documents\"|android:authorities=\"$package.documents\"|g" \
+    crates/zed/android/AndroidManifest.xml > "$manifest"
+  grep -q "android:authorities=\"$package.documents\"" "$manifest" \
+    || die "Could not rewrite the documents provider authority to $package.documents."
 fi
 
 link=(
   aapt2 link
   -I "$android_jar"
-  --manifest crates/zed/android/AndroidManifest.xml
+  --manifest "$manifest"
   --min-sdk-version "$min_sdk"
   --target-sdk-version "$target_sdk"
   --version-code "$version_code"
@@ -239,9 +308,7 @@ if [[ -d "$assets_dir" ]] && find "$assets_dir" -type f -print -quit | grep -q .
   # Keep fonts and bootstrap archives uncompressed so AAssetManager can map them directly.
   link+=(-A "$assets_dir" -0 ttf -0 zip)
 fi
-if [[ -n "$package" ]]; then
-  link+=(--rename-manifest-package "$package")
-fi
+link+=(--rename-manifest-package "$package")
 "${link[@]}"
 
 mkdir -p "$work/stage/lib/$abi"
@@ -262,16 +329,41 @@ javac \
   "${java_sources[@]}"
 
 mkdir -p "$work/dex"
+mapfile -t class_files < <(find "$work/classes" -name '*.class' -print | LC_ALL=C sort)
+[[ ${#class_files[@]} -gt 0 ]] || die "javac produced no .class files."
 d8 \
   --min-api "$min_sdk" \
   --lib "$android_jar" \
   --output "$work/dex" \
-  $(find "$work/classes" -name '*.class' -print)
+  "${class_files[@]}"
 [[ -f "$work/dex/classes.dex" ]] || die "d8 did not produce a classes.dex."
 install -m 644 "$work/dex/classes.dex" "$work/stage/classes.dex"
 jar --update --file "$work/unsigned.apk" -C "$work/stage" classes.dex
 
-zipalign -f 4 "$work/unsigned.apk" "$work/aligned.apk"
+# `jar --update` writes META-INF/ and any entry it rewrites with the current
+# time, and aapt2's own entry order is not stable, so the archive is rebuilt
+# once: entries in name order, every timestamp `SOURCE_DATE_EPOCH`, and each
+# entry's storage method kept (assets that `aapt2 link -0` left uncompressed
+# must stay that way for AAssetManager to map them).
+python3 - "$work/unsigned.apk" "$work/deterministic.apk" "$zip_epoch" <<'PY'
+import sys, time, zipfile
+
+source, target, epoch = sys.argv[1], sys.argv[2], int(sys.argv[3])
+stamp = time.gmtime(epoch)[:6]
+with zipfile.ZipFile(source) as archive:
+    entries = [(info, archive.read(info.filename)) for info in archive.infolist()]
+entries.sort(key=lambda pair: pair[0].filename)
+with zipfile.ZipFile(target, "w") as archive:
+    for info, data in entries:
+        entry = zipfile.ZipInfo(info.filename, date_time=stamp)
+        entry.compress_type = info.compress_type
+        entry.external_attr = info.external_attr
+        entry.internal_attr = info.internal_attr
+        entry.create_system = info.create_system
+        archive.writestr(entry, data)
+PY
+
+zipalign -f 4 "$work/deterministic.apk" "$work/aligned.apk"
 
 keystore=${SUZURI_RELEASE_KEYSTORE:-}
 if [[ -n "$keystore" ]]; then
