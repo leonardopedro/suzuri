@@ -34,7 +34,8 @@ use std::mem;
 use std::{fmt::Debug, rc::Rc};
 
 use crate::{
-    BlockContext, BlockProperties, ContentMode, TerminalMode, TerminalView, terminal_markdown,
+    BlockContext, BlockProperties, ContentMode, MathCompletionState, TerminalMode, TerminalView,
+    terminal_markdown,
 };
 
 /// The information generated during layout that is necessary for painting.
@@ -53,6 +54,8 @@ pub struct LayoutState {
     block_below_cursor_element: Option<AnyElement>,
     /// Rendered fenced markdown blocks, painted over their rows.
     markdown_overlays: Vec<(Bounds<Pixels>, AnyElement)>,
+    /// The commands offered for the formula being typed at the prompt.
+    math_completion_popup: Option<AnyElement>,
     /// Where each screen row sits, including rows a formula made taller.
     row_tops: terminal_markdown::RowTops,
     base_text_style: TextStyle,
@@ -1991,6 +1994,9 @@ impl Element for TerminalElement {
                     ..
                 } = &self.terminal.read(cx).last_content;
                 let display_offset = *display_offset;
+                // Copied out so the borrow of the terminal ends here: laying a
+                // fenced block out for its height needs the app mutably.
+                let (cursor_char, cursor_cell) = (*cursor_char, *cursor);
 
                 // searches, highlights to a single range representations
                 let mut relative_highlighted_ranges = Vec::new();
@@ -2083,7 +2089,8 @@ impl Element for TerminalElement {
                     Vec::new(),
                 );
                 let mut row_math = Vec::new();
-                let mut blocks = Vec::new();
+                let mut block_contents: Vec<(terminal_markdown::FencedBlock, AnyElement)> =
+                    Vec::new();
                 let mut block_style = None;
                 let mut baseline = px(0.0);
                 if math_mode != MathMode::Off {
@@ -2092,7 +2099,8 @@ impl Element for TerminalElement {
                     // user would be editing rows they cannot see.
                     let cursor_line = (terminal.last_content.display_offset == 0)
                         .then_some(terminal.last_content.cursor.point.line);
-                    blocks = terminal_markdown::visible_blocks(&terminal.last_content, cursor_line);
+                    let mut blocks =
+                        terminal_markdown::visible_blocks(&terminal.last_content, cursor_line);
                     row_math = match math_mode {
                         MathMode::Off => Vec::new(),
                         // `overlay` replaces inline formulas where they sit; a
@@ -2126,23 +2134,58 @@ impl Element for TerminalElement {
                     // baseline wants its magnitude.
                     let descent = text_system.descent(font_id, font_size).abs();
                     baseline = (px(line_height_px) - ascent - descent) / 2.0 + ascent;
+                    let screen_lines = terminal.last_content.screen_lines;
+                    let mut growth = terminal_markdown::row_growth(
+                        &row_math,
+                        px(line_height_px),
+                        f32::from(font_size),
+                        dimensions.cell_width,
+                        screen_lines,
+                        cx,
+                    );
+                    // A block is drawn over one row per source line, but its
+                    // markdown wraps and its formulas are taller than a line,
+                    // so the only way to know how much room it needs is to lay
+                    // it out. The extra height goes on the block's last row,
+                    // which grows the block's box without moving the rows
+                    // after it.
+                    for block in blocks.drain(..) {
+                        // An element can only be laid out once, so the height
+                        // is measured on a copy that is then thrown away and
+                        // the block is built again for the painter.
+                        let mut measured = terminal_markdown::block_content(&block, &style, cx);
+                        let content_size = measured.layout_as_root(
+                            size(
+                                AvailableSpace::Definite(dimensions.width()),
+                                AvailableSpace::MaxContent,
+                            ),
+                            window,
+                            cx,
+                        );
+                        let spanned_rows = block.last_line - block.first_line + 1;
+                        let extra = terminal_markdown::block_growth(
+                            content_size.height,
+                            spanned_rows,
+                            px(line_height_px),
+                        );
+                        if extra > 0.0
+                            && let Some(slot) = growth.get_mut(block.last_line)
+                        {
+                            *slot += extra;
+                        }
+                        let content = terminal_markdown::block_content(&block, &style, cx);
+                        block_contents.push((block, content));
+                    }
                     rows = terminal_markdown::RowTops::new(
                         dimensions.bounds.origin.y,
                         px(line_height_px),
-                        terminal_markdown::row_growth(
-                            &row_math,
-                            px(line_height_px),
-                            f32::from(font_size),
-                            dimensions.cell_width,
-                            terminal.last_content.screen_lines,
-                            cx,
-                        ),
+                        growth,
                     );
                     block_style = Some(style);
                 }
                 // Layout cursor. Rectangle is used for IME, so we should lay it out even
                 // if we don't end up showing it.
-                let cursor_point = DisplayCursor::from(cursor.point, display_offset);
+                let cursor_point = DisplayCursor::from(cursor_cell.point, display_offset);
                 let cursor_text = {
                     let str_trxt = cursor_char.to_string();
                     let len = str_trxt.len();
@@ -2176,12 +2219,12 @@ impl Element for TerminalElement {
                         },
                     );
 
-                let cursor = if let CursorShape::Hidden = cursor.shape {
+                let cursor = if let CursorShape::Hidden = cursor_cell.shape {
                     None
                 } else {
                     let focused = self.focused;
                     ime_cursor_bounds.map(move |bounds| {
-                        let (shape, text) = match cursor.shape {
+                        let (shape, text) = match cursor_cell.shape {
                             CursorShape::Block if !focused => (EditorCursorShape::Hollow, None),
                             CursorShape::Block => (EditorCursorShape::Block, Some(cursor_text)),
                             CursorShape::Underline if !focused => (EditorCursorShape::Hollow, None),
@@ -2237,8 +2280,9 @@ impl Element for TerminalElement {
                 };
 
                 let mut markdown_overlays = Vec::new();
+                let mut math_completion_popup = None;
                 if let Some(style) = &block_style {
-                    markdown_overlays.extend(blocks.into_iter().map(|block| {
+                    markdown_overlays.extend(block_contents.into_iter().map(|(block, content)| {
                         let top = rows.top_offset(block.first_line as i32);
                         let bottom = rows.top_offset(block.last_line as i32)
                             + rows.height(block.last_line as i32);
@@ -2247,7 +2291,12 @@ impl Element for TerminalElement {
                                 - point(px(0.), scroll_top),
                             size(dimensions.width(), bottom - top),
                         );
-                        let mut element = terminal_markdown::overlay(&block, style, cx);
+                        let mut element = div()
+                            .size_full()
+                            .overflow_hidden()
+                            .bg(style.background)
+                            .child(content)
+                            .into_any_element();
                         element.prepaint_as_root(
                             block_bounds.origin,
                             block_bounds.size.into(),
@@ -2292,6 +2341,75 @@ impl Element for TerminalElement {
                         );
                         markdown_overlays.push((math_bounds, element));
                     }
+
+                    // A command is offered while it is being typed at the
+                    // prompt, which only happens on the cursor's row, and only
+                    // in `mathed`: `overlay` keeps the shell to itself.
+                    let completion = if matches!(math_mode, MathMode::Mathed)
+                        && self.focused
+                        && display_offset == 0
+                    {
+                        let screen_rows =
+                            terminal_markdown::screen_rows(&self.terminal.read(cx).last_content);
+                        terminal_markdown::math_completion(
+                            &screen_rows,
+                            (cursor_cell.point.line, cursor_cell.point.column),
+                        )
+                    } else {
+                        None
+                    };
+                    let selected = match &completion {
+                        Some(completion) => self
+                            .terminal_view
+                            .read(cx)
+                            .math_completion
+                            .as_ref()
+                            .filter(|state| &state.completion == completion)
+                            .map_or(0, |state| {
+                                state.selected.min(completion.candidates.len() - 1)
+                            }),
+                        None => 0,
+                    };
+
+                    math_completion_popup = completion.as_ref().map(|completion| {
+                        let mut popup =
+                            terminal_markdown::completion_popup(completion, selected, style);
+                        let popup_size = popup.layout_as_root(
+                            size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                            window,
+                            cx,
+                        );
+                        let cell_width = dimensions.cell_width;
+                        let cursor_line = cursor_cell.point.line;
+                        let row_top = dimensions.bounds.origin.y + rows.top_offset(cursor_line);
+                        let row_height = rows.height(cursor_line);
+                        let mut origin = GpuiPoint::new(
+                            dimensions.bounds.origin.x
+                                + cell_width * cursor_cell.point.column as f32,
+                            row_top + row_height,
+                        ) - GpuiPoint::new(px(0.), scroll_top);
+                        // Tail of the terminal: a list under the prompt row
+                        // would hang off the bottom, so it opens upwards.
+                        let bottom = bounds.origin.y + bounds.size.height;
+                        if origin.y + popup_size.height > bottom {
+                            origin.y = row_top - popup_size.height - scroll_top.max(px(0.));
+                        }
+                        origin.x = origin
+                            .x
+                            .min(bounds.origin.x + bounds.size.width - popup_size.width);
+                        popup.prepaint_as_root(origin, popup_size.into(), window, cx);
+                        popup
+                    });
+
+                    self.terminal_view.update(cx, |terminal_view, _| {
+                        let next = completion.map(|completion| MathCompletionState {
+                            completion,
+                            selected,
+                        });
+                        if terminal_view.math_completion != next {
+                            terminal_view.math_completion = next;
+                        }
+                    });
                 };
 
                 // The core maps pointer positions with a uniform row grid, so
@@ -2314,6 +2432,7 @@ impl Element for TerminalElement {
                     display_offset,
                     hyperlink_tooltip,
                     block_below_cursor_element,
+                    math_completion_popup,
                     row_tops: rows,
                     base_text_style: text_style,
                     content_mode,
@@ -2383,6 +2502,7 @@ impl Element for TerminalElement {
             let original_cursor = layout.cursor.take();
             let hyperlink_tooltip = layout.hyperlink_tooltip.take();
             let block_below_cursor_element = layout.block_below_cursor_element.take();
+            let math_completion_popup = layout.math_completion_popup.take();
             self.interactivity.paint(
                 global_id,
                 inspector_id,
@@ -2526,6 +2646,10 @@ impl Element for TerminalElement {
                     }
 
                     if let Some(mut element) = block_below_cursor_element {
+                        element.paint(window, cx);
+                    }
+
+                    if let Some(mut element) = math_completion_popup {
                         element.paint(window, cx);
                     }
 

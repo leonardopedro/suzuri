@@ -159,6 +159,10 @@ pub struct TerminalView {
     /// Row geometry as last laid out, including the rows a formula made
     /// taller; pointer positions have to be mapped back through it.
     pub(crate) math_row_tops: terminal_markdown::RowTops,
+    /// The commands offered for the formula being typed at the prompt, as the
+    /// last frame found them. The element refreshes it every frame; the keys
+    /// only move through it and accept a command.
+    pub(crate) math_completion: Option<MathCompletionState>,
     pub(crate) long_press_char_selection: bool,
     pub(crate) selection_handle_drag: Option<TerminalSelectionHandleDrag>,
     pub(crate) last_selection_handles: editor::SelectionHandles,
@@ -170,6 +174,14 @@ pub struct TerminalView {
     rename_editor_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _terminal_subscriptions: Vec<Subscription>,
+}
+
+/// A completion list the terminal is showing over the cursor row.
+#[derive(Clone, PartialEq)]
+pub(crate) struct MathCompletionState {
+    pub(crate) completion: terminal_markdown::MathCompletion,
+    /// Index into `completion.candidates` of the highlighted command.
+    pub(crate) selected: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -311,6 +323,7 @@ impl TerminalView {
             block_below_cursor: None,
             scroll_top: Pixels::ZERO,
             math_row_tops: terminal_markdown::RowTops::default(),
+            math_completion: None,
             long_press_char_selection: false,
             selection_handle_drag: None,
             last_selection_handles: editor::SelectionHandles::default(),
@@ -1441,6 +1454,11 @@ impl TerminalView {
         self.clear_bell(cx);
         self.pause_cursor_blinking(window, cx);
 
+        if self.handle_math_completion_key(&event.keystroke, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
         if event.prefer_character_input
             && event.keystroke.key_char.is_some()
             && !self.terminal.read(cx).vi_mode_enabled()
@@ -1450,6 +1468,62 @@ impl TerminalView {
 
         if self.process_keystroke(&event.keystroke, cx) {
             cx.stop_propagation();
+        }
+    }
+
+    /// Moves through or accepts the math completion list. Returns whether the
+    /// keystroke was used, so the shell does not see it too.
+    fn handle_math_completion_key(
+        &mut self,
+        keystroke: &Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(state) = self.math_completion.as_ref() else {
+            return false;
+        };
+        if keystroke.modifiers.modified() {
+            return false;
+        }
+
+        match keystroke.key.as_str() {
+            "up" | "down" => {
+                let count = state.completion.candidates.len();
+                let step = if keystroke.key == "up" { count - 1 } else { 1 };
+                let selected = (state.selected + step) % count;
+                if let Some(state) = self.math_completion.as_mut() {
+                    state.selected = selected;
+                }
+                cx.notify();
+                true
+            }
+            "tab" | "enter" => {
+                let Some(state) = self.math_completion.take() else {
+                    return false;
+                };
+                let Some(candidate) = state.completion.candidates.get(state.selected) else {
+                    return false;
+                };
+                let Some(remainder) = state.completion.remainder(candidate) else {
+                    return false;
+                };
+                if !remainder.is_empty() {
+                    self.terminal.update(cx, |terminal, _| {
+                        terminal.input(remainder.as_bytes().to_vec());
+                    });
+                }
+                true
+            }
+            "escape" => {
+                self.math_completion = None;
+                cx.notify();
+                true
+            }
+            _ => {
+                // Anything else changes the command being typed, and the next
+                // frame reads the new one off the grid.
+                self.math_completion = None;
+                false
+            }
         }
     }
 
@@ -3944,5 +4018,41 @@ mod tests {
                 text
             );
         });
+    }
+
+    #[gpui::test]
+    async fn renders_a_fenced_block_with_a_tall_formula(cx: &mut TestAppContext) {
+        use terminal::terminal_settings::MathMode;
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, _terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let mut settings = TerminalSettings::get_global(cx).clone();
+            settings.math_mode = MathMode::Mathed;
+            TerminalSettings::override_global(settings, cx);
+        });
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(
+                b"```\r\n$$\\frac{\\frac{a}{b}}{\\frac{c}{d}}$$\r\n```\r\n~ $ ",
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        // The formula finishes rendering off the main thread, so a second frame
+        // is the one that can measure the block at its full height.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            !_terminal_view.read_with(&cx, |view, _| view.math_row_tops.is_uniform()),
+            "a formula taller than its source's rows must grow the block's rows"
+        );
     }
 }

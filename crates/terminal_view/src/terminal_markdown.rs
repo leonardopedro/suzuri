@@ -637,16 +637,19 @@ fn request_math_render(key: (SharedString, MathStyle), cx: &mut App) {
     .detach();
 }
 
-/// Builds the element for one block. The caller lays it out over the block's
-/// rows and paints it instead of the cells underneath.
-pub fn overlay(block: &FencedBlock, style: &BlockStyle, cx: &mut App) -> AnyElement {
+/// Builds the element for one block, at the height its content needs.
+///
+/// The caller lays it out to learn that height, since markdown wraps and a
+/// formula is taller than a line: the rows the block is drawn over only know
+/// how many lines the source was. It then paints the block over as many rows
+/// as the content asked for, instead of the cells underneath.
+pub fn block_content(block: &FencedBlock, style: &BlockStyle, cx: &mut App) -> AnyElement {
     let mut container = div()
         .flex()
         .flex_col()
         .gap_1()
         .p_2()
-        .size_full()
-        .overflow_hidden()
+        .w_full()
         .bg(style.background)
         .text_color(style.text)
         .font_family(style.font_family.clone())
@@ -840,6 +843,15 @@ pub fn row_growth(
     growth
 }
 
+/// Extra height, in pixels, a fenced block needs beyond the rows it covers.
+///
+/// The rows come from the grid, one per source line, but the rendered markdown
+/// is taller when a paragraph wraps or a formula takes more than a line, so a
+/// block can need more room than its source's rows give it.
+pub fn block_growth(content_height: Pixels, spanned_rows: usize, line_height: Pixels) -> f32 {
+    (f32::from(content_height) - spanned_rows as f32 * f32::from(line_height)).max(0.0)
+}
+
 /// Where each screen row is painted.
 ///
 /// A row is one line high unless a formula on it is taller. The extra height is
@@ -992,6 +1004,223 @@ pub fn row_math_overlay(
         .into_any_element()
 }
 
+/// LaTeX commands offered while a formula is typed at a prompt.
+///
+/// Hand-picked rather than the whole of KaTeX: the list is read at a glance on
+/// a terminal screen, and these are the commands a formula typed at a shell
+/// prompt reaches for.
+const MATH_COMMANDS: &[&str] = &[
+    "\\Delta",
+    "\\Gamma",
+    "\\Lambda",
+    "\\Leftarrow",
+    "\\Leftrightarrow",
+    "\\Omega",
+    "\\Phi",
+    "\\Pi",
+    "\\Psi",
+    "\\Re",
+    "\\Rightarrow",
+    "\\Sigma",
+    "\\Theta",
+    "\\approx",
+    "\\bar",
+    "\\begin",
+    "\\binom",
+    "\\bmod",
+    "\\cap",
+    "\\cdot",
+    "\\cdots",
+    "\\cos",
+    "\\cup",
+    "\\ddot",
+    "\\ddots",
+    "\\dfrac",
+    "\\div",
+    "\\dot",
+    "\\end",
+    "\\equiv",
+    "\\exists",
+    "\\forall",
+    "\\frac",
+    "\\gamma",
+    "\\geq",
+    "\\gg",
+    "\\hat",
+    "\\hbar",
+    "\\in",
+    "\\infty",
+    "\\int",
+    "\\langle",
+    "\\lceil",
+    "\\ldots",
+    "\\lfloor",
+    "\\leq",
+    "\\lim",
+    "\\ll",
+    "\\log",
+    "\\mapsto",
+    "\\mathbf",
+    "\\mathbb",
+    "\\mathcal",
+    "\\mathrm",
+    "\\max",
+    "\\min",
+    "\\nabla",
+    "\\neq",
+    "\\notin",
+    "\\oint",
+    "\\operatorname",
+    "\\overline",
+    "\\partial",
+    "\\pm",
+    "\\prod",
+    "\\propto",
+    "\\qquad",
+    "\\quad",
+    "\\rangle",
+    "\\rceil",
+    "\\rfloor",
+    "\\right",
+    "\\sim",
+    "\\sqrt",
+    "\\subset",
+    "\\subseteq",
+    "\\sum",
+    "\\supset",
+    "\\tan",
+    "\\text",
+    "\\tfrac",
+    "\\tilde",
+    "\\times",
+    "\\to",
+    "\\underline",
+    "\\underset",
+    "\\vec",
+    "\\vdots",
+    "\\xrightarrow",
+];
+
+/// How many commands the list shows at once.
+const MATH_COMPLETION_LIMIT: usize = 8;
+
+/// The command being typed at the cursor, and what could finish it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MathCompletion {
+    /// The partial command as typed, backslash included.
+    pub fragment: String,
+    /// Commands that start with it.
+    pub candidates: Vec<&'static str>,
+}
+
+impl MathCompletion {
+    /// What accepting `candidate` has to type into the prompt.
+    pub fn remainder<'a>(&self, candidate: &'a str) -> Option<&'a str> {
+        candidate.strip_prefix(&self.fragment)
+    }
+}
+
+/// What a formula being typed at `cursor` could become.
+///
+/// A command only completes inside `$…$` on the cursor's own row: outside math
+/// a backslash belongs to the shell, which completes paths of its own.
+pub fn math_completion(rows: &[String], cursor: (i32, usize)) -> Option<MathCompletion> {
+    let (line, column) = cursor;
+    let line = usize::try_from(line).ok()?;
+    let typed: String = rows.get(line)?.chars().take(column).collect();
+
+    let fragment = typed.get(typed.rfind('\\')?..)?;
+    let name = fragment.strip_prefix('\\')?;
+    if name.is_empty() || name.len() > 16 || !name.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    // The whole row is scanned, fragment included: an opening `$` is only an
+    // opener because of what was typed after it.
+    if !inside_math(&typed) {
+        return None;
+    }
+
+    let candidates: Vec<&'static str> = MATH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|command| command.len() > fragment.len() && command.starts_with(fragment))
+        .take(MATH_COMPLETION_LIMIT)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    Some(MathCompletion {
+        fragment: fragment.to_owned(),
+        candidates,
+    })
+}
+
+/// Whether `typed` ends inside a formula.
+///
+/// Opening uses the renderer's rule: a `$` only opens math when something that
+/// is not a space follows it, which keeps a shell prompt's `$` out of the
+/// count. `$$` opens display math as one delimiter rather than two.
+fn inside_math(typed: &str) -> bool {
+    let characters: Vec<char> = typed.chars().collect();
+    let mut open = false;
+    let mut index = 0;
+
+    while index < characters.len() {
+        match characters[index] {
+            '\\' => index += 2,
+            '$' => {
+                let next = if characters.get(index + 1) == Some(&'$') {
+                    index + 2
+                } else {
+                    index + 1
+                };
+                open = if open {
+                    false
+                } else {
+                    characters
+                        .get(next)
+                        .is_some_and(|character| !character.is_whitespace())
+                };
+                index = next;
+            }
+            _ => index += 1,
+        }
+    }
+
+    open
+}
+
+/// The commands a formula being typed could become, drawn beside the cursor
+/// with `selected` highlighted.
+pub fn completion_popup(
+    completion: &MathCompletion,
+    selected: usize,
+    style: &BlockStyle,
+) -> AnyElement {
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .p_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(style.muted)
+        .bg(style.code_background)
+        .font_family(style.mono_family.clone())
+        .text_size(px(style.font_size))
+        .text_color(style.text);
+
+    for (index, command) in completion.candidates.iter().enumerate() {
+        let mut row = div().px_1().child(SharedString::from(*command));
+        if index == selected {
+            row = row.bg(style.accent).text_color(style.background);
+        }
+        list = list.child(row);
+    }
+
+    list.into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,6 +1333,57 @@ mod tests {
         let needed = 3.0 * 14.0 * MATH_FONT_SCALE + 14.0 * ROW_MATH_CLEARANCE_EM - 20.0;
         assert!((growth[0] - needed).abs() < 0.01);
         assert_eq!(growth[1], 0.0);
+    }
+
+    #[test]
+    fn completes_a_command_inside_a_formula() {
+        // The prompt's own `$` is followed by a space, so it opens nothing.
+        let rows = rows(&["~ $ echo \"$\\fra", "no math here"]);
+        let column = rows[0].chars().count();
+
+        let completion = math_completion(&rows, (0, column)).expect("a partial command completes");
+        assert_eq!(completion.fragment, "\\fra");
+        assert!(completion.candidates.contains(&"\\frac"));
+        assert_eq!(completion.remainder("\\frac"), Some("c"));
+    }
+
+    #[test]
+    fn a_backslash_outside_math_belongs_to_the_shell() {
+        let rows = rows(&["ls \\fra", "$x$ then \\fra", "\\$x\\$ \\fra"]);
+        let column = rows[0].chars().count();
+
+        assert!(math_completion(&rows, (0, column)).is_none());
+        assert!(math_completion(&rows, (1, column)).is_none());
+        assert!(math_completion(&rows, (2, column)).is_none());
+    }
+
+    #[test]
+    fn display_math_completes_too() {
+        let rows = rows(&["typing $$\\fra"]);
+        let column = rows[0].chars().count();
+
+        let completion = math_completion(&rows, (0, column)).expect("display math completes");
+        assert_eq!(completion.fragment, "\\fra");
+    }
+
+    #[test]
+    fn an_unknown_command_offers_nothing() {
+        let rows = rows(&["$\\zzz"]);
+        let column = rows[0].chars().count();
+        assert!(math_completion(&rows, (0, column)).is_none());
+    }
+
+    #[test]
+    fn a_complete_command_is_not_offered_again() {
+        let rows = rows(&["$\\frac"]);
+        let column = rows[0].chars().count();
+        assert!(math_completion(&rows, (0, column)).is_none());
+    }
+
+    #[test]
+    fn a_block_taller_than_its_rows_asks_for_the_difference() {
+        assert_eq!(block_growth(px(100.0), 3, px(20.0)), 40.0);
+        assert_eq!(block_growth(px(40.0), 3, px(20.0)), 0.0);
     }
 
     #[test]
