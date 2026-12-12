@@ -56,6 +56,34 @@ found there first.
 Android requires it to increase monotonically; the release channel only affects
 `versionName`.
 
+### Flavors
+
+`--flavor` selects the application id, and the application id is also the app's
+data directory and therefore the Termux prefix:
+
+| `--flavor` | app id | prefix | packages |
+| --- | --- | --- | --- |
+| `sideload` (default) | `com.termux` | `/data/data/com.termux/files/usr` | Termux's own, including the `linux.airma.de` mirror |
+| `fdroid` | `app.suzuri` | `/data/data/app.suzuri/files/usr` | none yet; needs packages built for that prefix |
+
+The default flavor deliberately keeps Termux's application id, so the APK
+installs as a replacement for Termux, shares its data directory, and runs the
+signed upstream packages unchanged. F-Droid requires a distinct application id
+and rejects forks that reuse the original one, so the store build is
+`app.suzuri`: it installs side by side with Termux but cannot run `com.termux`
+packages, because every deb payload is an absolute
+`/data/data/com.termux/files/usr/...` path. For that reason the `fdroid` flavor
+writes a `sources.list` with no repository enabled, and bundling the upstream
+bootstrap prints a warning (its binaries carry the `com.termux` prefix in their
+runpaths). Converting packages to the `app.suzuri` prefix is
+`PLAN_termux_avm_pkg.md`.
+
+The flavor also makes the SAF provider authority follow the app id
+(`<app id>.documents`), so two installed builds do not compete for one
+`com.termux.documents` provider, and it names the default output file
+(`suzuri-fdroid_<version>_<abi>.apk`). `--package` still overrides the app id
+for a one-off test install.
+
 ## The platform backend
 
 `crates/gpui_android` implements this workspace's `gpui::Platform` and
@@ -91,6 +119,14 @@ What the crate does:
   through `set_back_handler`/`set_back_enabled`.
 - Window resize, safe-area/IME inset hooks, appearance from the night-mode
   configuration, and frame requests paced by the activity.
+
+The editor's own window never goes through the embedded compositor: `AndroidWindow`
+creates a `wgpu` surface from the activity's `ANativeWindow`, so frames are
+presented to SurfaceFlinger by the app itself. `crates/wayland_view` exists only for
+GUI apps started from the terminal. Its socket is bound at startup so that
+`$WAYLAND_DISPLAY` resolves, but the compositor thread blocks until a client
+connects and blocks again after the last one disconnects, so an idle editor costs no
+wakeups or frames.
 
 `cargo check -p gpui_android --target aarch64-linux-android` passes, as does
 clippy for the crate. `gpui` and `gpui_wgpu` already build for that target, so no

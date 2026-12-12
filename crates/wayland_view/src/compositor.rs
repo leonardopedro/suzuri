@@ -2182,7 +2182,9 @@ fn run_compositor_loop(
                 revents: 0,
             });
         }
+        let mut has_clients = false;
         if let Ok(mut guard) = shared.lock() {
+            has_clients = !guard.clients.is_empty();
             for client in &mut guard.clients {
                 client.flush_output();
                 poll_fds.push(libc::pollfd {
@@ -2198,13 +2200,28 @@ fn run_compositor_loop(
             }
         }
 
-        let timeout_ms = if wake_fd.is_some() { 100 } else { 15 };
+        // Without a client there is nothing to dispatch, so the compositor blocks
+        // until one connects instead of waking on a timer. On Android the editor
+        // renders its own window straight to the native surface, and this thread
+        // must stay idle (no wakeups) unless a Wayland app is actually running.
+        // A missing wake fd cannot interrupt the block, so keep the old timeout.
+        let timeout_ms = if wake_fd.is_none() {
+            15
+        } else if has_clients {
+            100
+        } else {
+            -1
+        };
         unsafe {
             libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, timeout_ms);
         }
 
         if let Some(fd) = wake_fd {
             drain_wake_fd(fd);
+        }
+
+        if !has_clients {
+            continue;
         }
 
         let mut emitted = Vec::new();
