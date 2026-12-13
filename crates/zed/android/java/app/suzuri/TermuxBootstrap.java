@@ -46,6 +46,23 @@ final class TermuxBootstrap {
     // the manifest declares app.suzuri and only the sideload flavor is renamed
     // to com.termux, so the id has to be named here rather than read back.
     private static final String MIRROR_PREFIX_APP_ID = "com.termux";
+    // The package channel this build hydrates from. `script/package-apk`
+    // substitutes the three values from the build's environment, so a build
+    // that names no channel gets empty strings, `hasChannel` refuses them, and
+    // nothing is fetched: a channel is chosen by the build, not by a default
+    // the source would have to guess.
+    private static final String CHANNEL_URL = "@SUZURI_CHANNEL_URL@";
+    private static final String CHANNEL_SIGNER = "@SUZURI_CHANNEL_SIGNER@";
+    private static final String CHANNEL_EPOCH = "@SUZURI_CHANNEL_EPOCH@";
+    // The Tier 0 bootstrap is the first thing a profile installs: the shell,
+    // the certificate bundle and the terminfo it names all come from it.
+    private static final String CHANNEL_BOOTSTRAP_PACKAGE = "tier0-bootstrap";
+    // The `pkg` shim reads the same channel this class hydrated from, so the
+    // shell cannot be pointed at a channel the app never verified.
+    private static final String CHANNEL_FILE_REL = "etc/avm/channel";
+    private static final long CLAIM_MAX_AGE_SECONDS = 2592000L;
+    private static final long CLAIM_MAX_BYTES = 64 * 1024;
+    private static final int AVM_TIMEOUT_SECONDS = 900;
     private static final String UNSERVED_PREFIX_SOURCES =
             "# No repository is enabled: the linux.airma.de mirror carries Termux\n"
                     + "# packages built for /data/data/com.termux/files/usr, and this build\n"
@@ -110,6 +127,7 @@ final class TermuxBootstrap {
 
             configurePackageMirror(prefixDir, context.getPackageName());
             installAvmCli(context, prefixDir);
+            hydrateProfile(filesDir, prefixDir);
             installPkgShim(context, filesDir);
             ensureDirectory(new File(prefixDir, "tmp"), 0700);
             return runSecondStage(homeDir, prefixDir);
@@ -140,6 +158,220 @@ final class TermuxBootstrap {
             Log.e(LOG_TAG, "avm-pkg install failed", error);
             return false;
         }
+    }
+
+    // A build can name a package channel, and then the profile is installed
+    // from it on the first launch instead of shipped in the APK. Every step
+    // that decides what may be installed runs here, before the shell opens:
+    // the claim is verified (signature, epoch, freshness) and then `install`
+    // verifies the signed manifest of every package and of its dependencies.
+    // A refusal leaves the Termux prefix in place, so the shell still opens.
+    static boolean hydrateProfile(File filesDir, File prefixDir) {
+        if (!hasChannel()) {
+            Log.i(LOG_TAG, "No package channel is set for this build; nothing is hydrated");
+            return false;
+        }
+        try {
+            writeChannelFile(filesDir);
+        } catch (IOException | ErrnoException error) {
+            Log.e(LOG_TAG, "Could not record the package channel", error);
+            return false;
+        }
+        File record = new File(filesDir, "etc/avm/installed.toml");
+        if (record.isFile()) {
+            Log.i(LOG_TAG, "The profile already holds installed packages; not hydrating again");
+            return true;
+        }
+        File avmPkg = new File(prefixDir, "bin/avm-pkg");
+        if (!avmPkg.isFile()) {
+            Log.w(LOG_TAG, "No avm-pkg at " + avmPkg.getAbsolutePath() + "; cannot hydrate");
+            return false;
+        }
+        File tmpDir = new File(filesDir, "tmp");
+        File claim = new File(tmpDir, CHANNEL_EPOCH + ".claim");
+        try {
+            ensureDirectory(tmpDir, 0700);
+            String claimUrl = httpsUrl() + "/claims/" + CHANNEL_EPOCH + ".claim";
+            Log.i(LOG_TAG, "Fetching the channel claim from " + claimUrl);
+            download(claimUrl, claim);
+            if (runAvmPkg(avmPkg, filesDir, tmpDir, "init") != 0) {
+                Log.e(LOG_TAG, "avm-pkg init failed; the profile is not hydrated");
+                return false;
+            }
+            if (runAvmPkg(
+                            avmPkg,
+                            filesDir,
+                            tmpDir,
+                            "claim",
+                            "verify",
+                            "--claim",
+                            claim.getAbsolutePath(),
+                            "--trust",
+                            CHANNEL_SIGNER,
+                            "--epoch",
+                            CHANNEL_EPOCH,
+                            "--max-age",
+                            Long.toString(CLAIM_MAX_AGE_SECONDS))
+                    != 0) {
+                Log.e(LOG_TAG, "The channel claim was refused; nothing was installed");
+                return false;
+            }
+            if (runAvmPkg(
+                            avmPkg,
+                            filesDir,
+                            tmpDir,
+                            "install",
+                            CHANNEL_BOOTSTRAP_PACKAGE,
+                            "--remote",
+                            CHANNEL_URL,
+                            "--allow-signer",
+                            CHANNEL_SIGNER,
+                            "--claim",
+                            claim.getAbsolutePath(),
+                            "--trust",
+                            CHANNEL_SIGNER,
+                            "--epoch",
+                            CHANNEL_EPOCH)
+                    != 0) {
+                Log.e(LOG_TAG, "Installing " + CHANNEL_BOOTSTRAP_PACKAGE + " failed");
+                return false;
+            }
+            Log.i(LOG_TAG, "Profile hydrated from " + CHANNEL_URL);
+            return true;
+        } catch (IOException | ErrnoException error) {
+            Log.e(LOG_TAG, "Profile hydration failed", error);
+            return false;
+        } finally {
+            if (pathExistsRaw(claim) && !claim.delete()) {
+                Log.w(LOG_TAG, "Could not remove the downloaded claim " + claim.getAbsolutePath());
+            }
+        }
+    }
+
+    // Three values decide whether this build hydrates at all; an empty or
+    // half-filled build must not produce a fetch, so each one is checked for
+    // the shape the channel really has. The placeholders are refused too, so a
+    // build that compiles the sources without `script/package-apk` fetches
+    // nothing rather than asking a bucket for `@SUZURI_CHANNEL_URL@`.
+    private static boolean hasChannel() {
+        if (!CHANNEL_URL.startsWith("https-static://") || CHANNEL_URL.contains("@")) {
+            return false;
+        }
+        if (CHANNEL_SIGNER.length() != 3904 || CHANNEL_SIGNER.contains("@")) {
+            return false;
+        }
+        for (int index = 0; index < CHANNEL_SIGNER.length(); index++) {
+            if (Character.digit(CHANNEL_SIGNER.charAt(index), 16) < 0) {
+                return false;
+            }
+        }
+        if (CHANNEL_EPOCH.isEmpty() || CHANNEL_EPOCH.contains("@")) {
+            return false;
+        }
+        for (int index = 0; index < CHANNEL_EPOCH.length(); index++) {
+            if (!Character.isDigit(CHANNEL_EPOCH.charAt(index))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // `https-static://` is the locator avm-pkg reads a static bucket by; the
+    // claim is fetched before avm-pkg runs, so the one URL is spelled out for
+    // the HTTPS stack.
+    private static String httpsUrl() {
+        String base = CHANNEL_URL.substring("https-static://".length());
+        return "https://" + base.replaceAll("/+$", "");
+    }
+
+    private static void writeChannelFile(File filesDir) throws IOException, ErrnoException {
+        File channelFile = new File(filesDir, CHANNEL_FILE_REL);
+        File parent = channelFile.getParentFile();
+        if (parent != null) {
+            ensureDirectory(parent, 0700);
+        }
+        String contents =
+                "# Written by the app: the channel it hydrated from. The `pkg` shim\n"
+                        + "# reads these three values so the shell installs from the same channel.\n"
+                        + "AVM_CHANNEL_URL="
+                        + CHANNEL_URL
+                        + "\nAVM_CHANNEL_SIGNER="
+                        + CHANNEL_SIGNER
+                        + "\nAVM_CHANNEL_EPOCH="
+                        + CHANNEL_EPOCH
+                        + "\n";
+        try (FileOutputStream output = new FileOutputStream(channelFile)) {
+            output.write(contents.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    // One claim object, bounded: a channel claim is a few kilobytes, and a body
+    // that is not is a reason to stop before it is written to the app's files.
+    private static void download(String url, File destination) throws IOException {
+        java.net.HttpURLConnection connection =
+                (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        connection.setConnectTimeout(30_000);
+        connection.setReadTimeout(60_000);
+        connection.setInstanceFollowRedirects(true);
+        try (InputStream body = connection.getInputStream();
+                FileOutputStream output = new FileOutputStream(destination)) {
+            byte[] buffer = new byte[8192];
+            long written = 0;
+            int readBytes;
+            while ((readBytes = body.read(buffer)) != -1) {
+                written += readBytes;
+                if (written > CLAIM_MAX_BYTES) {
+                    throw new IOException("The channel claim is larger than " + CLAIM_MAX_BYTES + " bytes");
+                }
+                output.write(buffer, 0, readBytes);
+            }
+            if (written == 0) {
+                throw new IOException("The channel answered with an empty claim");
+            }
+        }
+    }
+
+    // avm-pkg is given the profile environment the app itself uses, so the
+    // install lands in the files directory this build runs from.
+    private static int runAvmPkg(File avmPkg, File filesDir, File tmpDir, String... arguments)
+            throws IOException {
+        List<String> command = new ArrayList<>();
+        command.add(avmPkg.getAbsolutePath());
+        for (String argument : arguments) {
+            command.add(argument);
+        }
+        ProcessBuilder builder = new ProcessBuilder(command);
+        builder.redirectErrorStream(true);
+        Map<String, String> environment = builder.environment();
+        environment.put("AVM_PREFIX", filesDir.getAbsolutePath());
+        environment.put("HOME", new File(filesDir, "home").getAbsolutePath());
+        environment.put("TMPDIR", tmpDir.getAbsolutePath());
+        environment.remove("LD_LIBRARY_PATH");
+        environment.remove("LD_PRELOAD");
+
+        Process process = builder.start();
+        try (BufferedReader reader =
+                new BufferedReader(
+                        new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                Log.i(LOG_TAG, "avm-pkg: " + line);
+            }
+        }
+        try {
+            return process.waitFor(java.util.concurrent.TimeUnit.SECONDS.toSeconds(AVM_TIMEOUT_SECONDS), java.util.concurrent.TimeUnit.SECONDS)
+                    ? process.exitValue()
+                    : killAndReport(process);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return killAndReport(process);
+        }
+    }
+
+    private static int killAndReport(Process process) {
+        process.destroy();
+        Log.e(LOG_TAG, "avm-pkg ran longer than " + AVM_TIMEOUT_SECONDS + "s and was stopped");
+        return -1;
     }
 
     // `pkg` belongs to the profile, not to the Termux prefix: the app puts

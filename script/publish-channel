@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+help_info() {
+  echo "
+  Usage: ${0##*/} <staging-dir> --seed PATH --epoch N [options]
+
+  Turn a staging \`avm-pkg\` repository into a static package channel: fill in
+  the two files object storage cannot synthesise, sign the channel snapshot,
+  verify it, and upload the result.
+
+  The staging directory is the \`fs:\` repository that \`avm-pkg push\` wrote
+  (\`packs/\`, \`manifests/\`, \`derivations/\`, \`index/<name>/<hex>\`). Reads on
+  the device are plain GETs against \`https-static://<host>/<channel>\`, so the
+  channel must publish:
+
+    packs/index.json          the pack list the static reader requires
+    index/<name>              one manifest list per package name
+    claims/<epoch>.claim      the signed snapshot of both
+
+  \`packs/index.json\` is written last on upload: a client that reads a list
+  naming a pack that is not there yet would fail a fetch that should succeed.
+
+  Options:
+    -h, --help            Display this help and exit.
+    --seed PATH           File holding the channel's 32-byte signing seed as
+                          64 hex characters. Required; this is the one secret.
+    --epoch N             The policy epoch the claim is signed at. A device
+                          refuses a claim older than the epoch it was built
+                          with, so a publish always names a new or the current
+                          one.
+    --channel NAME        Channel name in the snapshot (default: the staging
+                          directory's base name, e.g. \`stable\`).
+    --out DIR             Where the publish tree is written and uploaded from
+                          (default: <staging>/../<basename>-channel). It is
+                          replaced on every run.
+    --max-age SECONDS     Freshness bound checked after signing (default:
+                          2592000, 30 days).
+    --avm-pkg PATH        The avm-pkg to run (default: \$SUZURI_AVM_CLI, then
+                          \`avm-pkg\` on PATH).
+    --upload s3://BUCKET/PREFIX
+                          Upload every object with SigV4 PUTs, pack list last.
+                          Needs AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+                          AWS_ENDPOINT_URL (an R2 endpoint, region \`auto\`).
+    --print-upload        Print the PUT requests instead of sending them.
+
+  Environment:
+    AVM_PKG_STORE   Store the manifests are read from, if not the default.
+"
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+staging=''
+seed=''
+epoch=''
+channel=''
+max_age=2592000
+avm_pkg=${SUZURI_AVM_CLI:-avm-pkg}
+upload=''
+out=''
+print_upload=false
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -h | --help)
+      help_info
+      exit 0
+      ;;
+    --seed)
+      seed=${2:?--seed needs a path}
+      shift 2
+      ;;
+    --epoch)
+      epoch=${2:?--epoch needs a number}
+      shift 2
+      ;;
+    --channel)
+      channel=${2:?--channel needs a name}
+      shift 2
+      ;;
+    --max-age)
+      max_age=${2:?--max-age needs a number of seconds}
+      shift 2
+      ;;
+    --out)
+      out=${2:?--out needs a directory}
+      shift 2
+      ;;
+    --avm-pkg)
+      avm_pkg=${2:?--avm-pkg needs a path}
+      shift 2
+      ;;
+    --upload)
+      upload=${2:?--upload needs s3://bucket/prefix}
+      shift 2
+      ;;
+    --print-upload)
+      print_upload=true
+      shift
+      ;;
+    -*)
+      die "unknown option '$1' (try --help)"
+      ;;
+    *)
+      [[ -z $staging ]] || die "only one staging directory is read at a time, got '$staging' and '$1'"
+      staging=$1
+      shift
+      ;;
+  esac
+done
+
+[[ -n $staging ]] || die "a staging directory is required (try --help)"
+[[ -d $staging ]] || die "staging directory not found: $staging"
+[[ -n $seed ]] || die "--seed is required: the channel's claim is only worth what its key is"
+[[ -f $seed ]] || die "seed file not found: $seed"
+[[ $epoch =~ ^[0-9]+$ ]] || die "--epoch must be a whole number, got '$epoch'"
+[[ $max_age =~ ^[0-9]+$ ]] || die "--max-age must be a whole number of seconds, got '$max_age'"
+command -v python3 >/dev/null 2>&1 || die "python3 is needed to write the channel's JSON files"
+command -v "$avm_pkg" >/dev/null 2>&1 || die "avm-pkg not found at '$avm_pkg'"
+
+staging=${staging%/}
+[[ -d $staging/packs ]] || die "$staging has no packs/: push manifests to it first"
+[[ -d $staging/manifests ]] || die "$staging has no manifests/"
+[[ -d $staging/index ]] || die "$staging has no index/: push manifests to it first"
+channel=${channel:-$(basename "$staging")}
+out=${out:-$(dirname "$staging")/$(basename "$staging")-channel}
+[[ $channel != */* && -n $channel ]] || die "channel name '$channel' must be one path component"
+
+seed_hex=$(tr -d '[:space:]' <"$seed")
+[[ $seed_hex =~ ^[0-9a-fA-F]{64}$ ]] || die "$seed must hold 32 bytes as 64 hex characters"
+
+# Scratch files live beside the session's other artefacts, never in /tmp.
+work_root=${XDG_CACHE_HOME:-$HOME/.cache}/suzuri-debug
+mkdir -p "$work_root"
+work=$(mktemp -d "$work_root/publish-channel.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+# The publish tree is built rather than modified in place. A staging `fs:`
+# repository keeps one *directory* per package name (`index/<name>/<hex>`), and
+# a static reader wants one *file* of the same name (`index/<name>` JSON). The
+# filesystem cannot hold both, so the tree that is uploaded is assembled beside
+# the staging repository, with only the objects a static reader asks for.
+rm -rf "$out"
+mkdir -p "$out/packs" "$out/manifests" "$out/derivations" "$out/index" "$out/claims"
+for entry in "$staging"/packs/*.pack; do
+  [[ -f $entry ]] || die "$staging/packs holds no .pack file"
+  install -m 644 "$entry" "$out/packs/"
+done
+for entry in "$staging"/manifests/* "$staging"/derivations/*; do
+  if [[ -f $entry ]]; then
+    install -m 644 "$entry" "$out/$(basename "$(dirname "$entry")")/"
+  fi
+done
+
+# The two files object storage cannot synthesise, plus the snapshot they and
+# every pack describe.
+python3 - "$out" "$staging" "$channel" "$work/payload.json" <<'PY'
+import json, os, sys
+
+out, staging, channel, payload_path = sys.argv[1:5]
+
+def digest(name):
+    return len(name) == 64 and all(c in "0123456789abcdef" for c in name)
+
+packs = sorted(
+    entry[:-5] for entry in os.listdir(os.path.join(out, "packs")) if entry.endswith(".pack")
+)
+for pack in packs:
+    if not digest(pack):
+        sys.exit(f"pack name {pack!r} is not a 64-character hex digest")
+if not packs:
+    sys.exit(f"{out}/packs holds no <64-hex>.pack")
+with open(os.path.join(out, "packs", "index.json"), "w") as handle:
+    json.dump({"packs": [{"id": pack} for pack in packs]}, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+
+packages = []
+index_root = os.path.join(staging, "index")
+for name in sorted(os.listdir(index_root)):
+    entries = os.path.join(index_root, name)
+    if not os.path.isdir(entries):
+        continue
+    manifests = sorted(entry for entry in os.listdir(entries) if digest(entry))
+    if not manifests:
+        sys.exit(f"{entries} holds no <64-hex> manifest")
+    with open(os.path.join(out, "index", name), "w") as handle:
+        json.dump({"manifests": manifests}, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    packages.append({"name": name, "manifests": manifests})
+
+if not packages:
+    sys.exit(f"{staging}/index holds no package name")
+
+payload = {"format": "suzuri-channel/1", "channel": channel, "packs": packs, "packages": packages}
+with open(payload_path, "w") as handle:
+    json.dump(payload, handle, indent=2)
+    handle.write("\n")
+PY
+
+claim="$out/claims/$epoch.claim"
+signed=$("$avm_pkg" claim sign \
+  --bundle "$work/payload.json" \
+  --sign "$seed_hex" \
+  --epoch "$epoch" \
+  --claim-out "$claim")
+pubkey=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["pubkey"])' "$signed")
+[[ ${#pubkey} -eq 3904 ]] || die "the seed produced a ${#pubkey}-character key, not an ML-DSA-65 one"
+
+# Verify the bytes that will be published, not the ones in memory: a claim is
+# only as good as what a device reads back.
+"$avm_pkg" claim verify \
+  --claim "$claim" \
+  --trust "$pubkey" \
+  --epoch "$epoch" \
+  --max-age "$max_age" >"$work/verify.json" || die "the channel claim did not verify; nothing was uploaded"
+
+python3 - "$work/verify.json" "$claim" "$pubkey" <<'PY'
+import json, sys
+
+verify = json.load(open(sys.argv[1]))
+claim = verify["channel"]
+if claim is None:
+    sys.exit("the claim verified as a bundle manifest, not a channel snapshot")
+print(f"channel {claim['name']}: {claim['packs']} pack(s), {len(claim['packages'])} package name(s)")
+print(f"claim     {sys.argv[2]}")
+print(f"signer    {sys.argv[3]}")
+PY
+
+# Upload order: every object a client may name before the list that names it.
+mapfile -t objects < <(cd "$out" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort)
+[[ ${#objects[@]} -gt 0 ]] || die "$out holds no files to upload"
+
+upload_one() {
+  local relative=$1
+  local key="$prefix/$relative"
+  local endpoint=${AWS_ENDPOINT_URL%/}
+  curl --fail --silent --show-error \
+    --request PUT \
+    --aws-sigv4 "aws:amz:auto:s3" \
+    --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+    --header 'Content-Type: application/octet-stream' \
+    --data-binary "@$out/$relative" \
+    "$endpoint/$bucket/$key" >/dev/null
+}
+
+if [[ -n $upload ]]; then
+  [[ $upload == s3://*/* ]] || die "--upload must be s3://<bucket>/<prefix>, got '$upload'"
+  bucket_prefix=${upload#s3://}
+  bucket=${bucket_prefix%%/*}
+  prefix=${bucket_prefix#*/}
+  [[ -n $bucket && -n $prefix ]] || die "--upload needs both a bucket and a prefix"
+  if ! $print_upload; then
+    : "${AWS_ACCESS_KEY_ID:?--upload needs AWS_ACCESS_KEY_ID}"
+    : "${AWS_SECRET_ACCESS_KEY:?--upload needs AWS_SECRET_ACCESS_KEY}"
+    : "${AWS_ENDPOINT_URL:?--upload needs AWS_ENDPOINT_URL (the R2 endpoint)}"
+  fi
+  for relative in "${objects[@]}"; do
+    [[ $relative == packs/index.json ]] && continue
+    if $print_upload; then
+      echo "PUT ${AWS_ENDPOINT_URL%/}/$bucket/$prefix/$relative"
+    else
+      upload_one "$relative"
+    fi
+  done
+  # The pack list goes last, so no client reads a list before its packs exist.
+  if $print_upload; then
+    echo "PUT ${AWS_ENDPOINT_URL%/}/$bucket/$prefix/packs/index.json"
+  else
+    upload_one packs/index.json
+  fi
+  echo "published ${#objects[@]} object(s) to $upload"
+else
+  echo "wrote ${#objects[@]} object(s) to $out; pass --upload to publish them"
+fi

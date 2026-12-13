@@ -24,6 +24,19 @@ fi
 channel_url=${AVM_CHANNEL_URL:-}
 channel_signer=${AVM_CHANNEL_SIGNER:-}
 
+# The app writes the channel it hydrated from into the files directory, so a
+# shell installs from the same channel the app verified. Values already in the
+# environment win, so a caller can point one command at another channel.
+channel_config=${AVM_PREFIX:-}/etc/avm/channel
+if [ -z "$channel_url" ] && [ -r "$channel_config" ]; then
+    while IFS='=' read -r name value; do
+        case $name in
+            AVM_CHANNEL_URL) channel_url=${channel_url:-$value} ;;
+            AVM_CHANNEL_SIGNER) channel_signer=${channel_signer:-$value} ;;
+        esac
+    done <"$channel_config"
+fi
+
 usage() {
     cat <<'EOF'
 pkg install <name> [avm-pkg flags]   install a package from the channel

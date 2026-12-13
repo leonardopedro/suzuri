@@ -35,3 +35,24 @@ built-in terminal provides a full Termux userland at
   GPL-licensed Suzuri crates (`crates/zed/android/`, `crates/terminal/`,
   `crates/suzuri_android/`); Apache-2.0-licensed library crates (`gpui`,
   `gpui_android`, `util`) contain no GPL-3.0 code.
+
+## Package Channel
+
+A build can ship without the Termux bootstrap archive and install its own
+profile from a package channel instead (`PLAN_termux_avm_pkg.md`, Task 4.3).
+The channel is chosen by the build, never by the source tree:
+`script/package-apk` substitutes `SUZURI_CHANNEL_URL`, `SUZURI_CHANNEL_SIGNER`
+and `SUZURI_CHANNEL_EPOCH` into
+[`TermuxBootstrap.java`](java/app/suzuri/TermuxBootstrap.java), which then
+
+1. fetches `claims/<epoch>.claim` from that channel,
+2. runs `avm-pkg claim verify` against the build's ML-DSA-65 public key and
+   epoch, and
+3. runs `avm-pkg install tier0-bootstrap --allow-signer <key>`.
+
+The channel's signing key is ML-DSA-65 (FIPS 204). Its public key is the only
+part that reaches the APK; the 32-byte seed stays in the build environment and
+never enters this repository. `script/publish-channel` writes the channel, and
+`stable/claims/<epoch>.claim` names the packs and the package versions a device
+will accept. A build that names no channel hydrates nothing and keeps the
+Termux prefix described above.

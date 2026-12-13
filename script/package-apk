@@ -48,6 +48,12 @@ help_info() {
     SUZURI_TERMUX_BOOTSTRAP
                          Termux bootstrap-<arch>.zip source when --termux-bootstrap is not passed.
     SUZURI_AVM_CLI       avm-pkg source when --avm-cli is not passed.
+    SUZURI_CHANNEL_URL, SUZURI_CHANNEL_SIGNER, SUZURI_CHANNEL_EPOCH
+                         The package channel the app installs its profile from
+                         on first launch (an https-static:// locator, the
+                         channel's ML-DSA-65 public key as hex, and the epoch
+                         it was signed at). All three or none: a build without
+                         them hydrates nothing and keeps the Termux prefix.
     SOURCE_DATE_EPOCH    Timestamp (seconds since the epoch) written into every
                          APK entry. Default: the commit time of HEAD, so two
                          builds of one commit differ only by the inputs. Every
@@ -352,7 +358,47 @@ jar --update --file "$work/unsigned.apk" -C "$work/stage" "lib/$abi/libsuzuri.so
 # The Java sources are the activity's InputConnection shim and the certificate
 # verifier rustls-platform-verifier loads by name. They must be compiled against
 # the same platform jar the manifest is linked with.
-mapfile -t java_sources < <(find crates/zed/android/java -name '*.java' -print | sort)
+#
+# A build may name a package channel, and then the app hydrates its profile from
+# it on first launch. The three values are substituted into the sources here
+# rather than committed, so the repository holds no build's channel and a build
+# without one keeps the placeholders that make the app hydrate nothing.
+channel_url=${SUZURI_CHANNEL_URL:-}
+channel_signer=${SUZURI_CHANNEL_SIGNER:-}
+channel_epoch=${SUZURI_CHANNEL_EPOCH:-}
+if [[ -n "$channel_url$channel_signer$channel_epoch" ]]; then
+  [[ -n "$channel_url" && -n "$channel_signer" && -n "$channel_epoch" ]] \
+    || die "A channel needs all three of SUZURI_CHANNEL_URL, SUZURI_CHANNEL_SIGNER
+and SUZURI_CHANNEL_EPOCH; a build with only some of them would fetch from a
+channel its own key or epoch does not describe."
+  [[ "$channel_url" == https-static://* ]] \
+    || die "SUZURI_CHANNEL_URL must be an https-static:// locator, got '$channel_url'."
+fi
+java_dir="$work/java"
+mkdir -p "$java_dir"
+cp -a crates/zed/android/java/. "$java_dir/"
+python3 - "$java_dir" "$channel_url" "$channel_signer" "$channel_epoch" <<'PY'
+import os, sys
+
+root, url, signer, epoch = sys.argv[1:5]
+replacements = {
+    "@SUZURI_CHANNEL_URL@": url,
+    "@SUZURI_CHANNEL_SIGNER@": signer,
+    "@SUZURI_CHANNEL_EPOCH@": epoch,
+}
+for directory, _dirs, files in os.walk(root):
+    for name in files:
+        if not name.endswith(".java"):
+            continue
+        path = os.path.join(directory, name)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        for placeholder, value in replacements.items():
+            text = text.replace(placeholder, value)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+PY
+mapfile -t java_sources < <(find "$java_dir" -name '*.java' -print | sort)
 [[ ${#java_sources[@]} -gt 0 ]] || die "No Java sources under crates/zed/android/java."
 mkdir -p "$work/classes"
 javac \
