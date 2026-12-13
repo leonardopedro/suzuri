@@ -175,13 +175,24 @@ mod entry {
                         _ => profile_dir.join("bin").into_os_string(),
                     };
 
+                    // A profile holding only `bin/pkg` has no package in it yet,
+                    // so it has no trust anchors either. `openssl_probe` keeps
+                    // `SSL_CERT_FILE` only while the file exists and Android has
+                    // no fallback bundle, so pointing it at a missing file would
+                    // leave every TLS connection with no roots: keep the
+                    // bootstrap's certificate until the profile installs one.
+                    let profile_cert = profile_dir.join("etc/tls/cert.pem");
+                    let profile_cert_installed = profile_cert.is_file();
+
                     // SAFETY: called on the main thread before spawning worker
                     // threads, GPUI, or the editor runtime.
                     unsafe {
                         std::env::set_var("PATH", &profile_path);
                         std::env::set_var("XDG_DATA_DIRS", &share_dir);
                         std::env::set_var("TERMINFO_DIRS", share_dir.join("terminfo"));
-                        std::env::set_var("SSL_CERT_FILE", profile_dir.join("etc/tls/cert.pem"));
+                        if profile_cert_installed {
+                            std::env::set_var("SSL_CERT_FILE", &profile_cert);
+                        }
                     }
                     report(&format!("profile: {}\n", profile_dir.display()));
                 }
