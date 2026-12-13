@@ -16,7 +16,7 @@
      at the same time, because an authority cannot be renamed by aapt2 and two
      app ids must not share one. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.termux">
+    package="app.suzuri">
 
     <!-- targetSdkVersion=28 matches Termux so Android 10+ SELinux allows execve()
          of extracted Termux bootstrap binaries inside the app data directory. -->
@@ -52,7 +52,7 @@
 
         <provider
             android:name="app.suzuri.SuzuriDocumentsProvider"
-            android:authorities="com.termux.documents"
+            android:authorities="app.suzuri.documents"
             android:grantUriPermissions="true"
             android:exported="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">

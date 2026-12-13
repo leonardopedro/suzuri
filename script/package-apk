@@ -22,12 +22,12 @@ help_info() {
     --so PATH         The cross-compiled libsuzuri.so to package (required).
     --abi ABI         Android ABI directory: arm64-v8a, armeabi-v7a, x86, x86_64.
                       Default: read from the ELF header of --so.
-    --flavor NAME     Distribution flavor: sideload (default) keeps the manifest's
-                      com.termux app id, so the app installs into
+    --flavor NAME     Distribution flavor: sideload (default) is built as
+                      com.termux, so the app installs into
                       /data/data/com.termux/files/usr and can use Termux's own
-                      packages; fdroid uses app.suzuri, which must be installed
-                      alongside Termux and cannot run com.termux packages.
-                      The flavor also names the default output file.
+                      packages; fdroid uses the manifest's app.suzuri, which must
+                      be installed alongside Termux and cannot run com.termux
+                      packages. The flavor also names the default output file.
     --package NAME    Application id, replacing the flavor's app id.
     --emoji-font PATH Bundle a CBDT NotoColorEmoji.ttf into assets/fonts/.
     --termux-bootstrap PATH
@@ -132,6 +132,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# The Termux bootstrap's binaries carry /data/data/com.termux/files/usr in their
+# runpaths, so the sideload flavor must install under that id to run them; the
+# fdroid flavor keeps the manifest's own app id instead.
 case $flavor in
   sideload) flavor_package=com.termux ;;
   fdroid) flavor_package=app.suzuri ;;
@@ -294,19 +297,35 @@ if [[ -n "$avm_cli" ]]; then
   mkdir -p "$assets_dir/avm"
   install -m 644 "$avm_cli" "$assets_dir/avm/avm-pkg"
 fi
+# The profile's `pkg` shim is part of the app rather than of a build flag: it is
+# a shell script, and the app only exposes it once a profile exists, so every
+# build carries it.
+mkdir -p "$assets_dir/avm"
+install -m 644 crates/zed/android/profile_pkg.sh "$assets_dir/avm/pkg"
 
 # aapt2 --rename-manifest-package rewrites the package attribute only. The SAF
 # provider authority is a plain string that other apps resolve by name, so two
-# installed app ids would both declare com.termux.documents and Android would
-# keep just one of the providers. Tie the authority to the app id instead.
-manifest=crates/zed/android/AndroidManifest.xml
-if [[ "$package" != com.termux ]]; then
-  manifest="$work/AndroidManifest.xml"
-  sed "s|android:authorities=\"com\.termux\.documents\"|android:authorities=\"$package.documents\"|g" \
-    crates/zed/android/AndroidManifest.xml > "$manifest"
-  grep -q "android:authorities=\"$package.documents\"" "$manifest" \
-    || die "Could not rewrite the documents provider authority to $package.documents."
-fi
+# installed app ids would both declare the same authority and Android would
+# keep just one of the providers. Tie the authority to the app id instead: the
+# rewrite is derived from what the manifest declares, so every --package value
+# ends up with its own authority.
+manifest_source=crates/zed/android/AndroidManifest.xml
+manifest_package=$(grep -o 'package="[^"]*"' "$manifest_source" | head -n 1 | sed 's|^package="||; s|"$||')
+[[ -n "$manifest_package" ]] \
+  || die "Could not read the package attribute from $manifest_source."
+manifest_authority=$(grep -o 'android:authorities="[^"]*"' "$manifest_source" | head -n 1 \
+  | sed 's|^android:authorities="||; s|"$||')
+[[ "$manifest_authority" == "$manifest_package.documents" ]] \
+  || die "The documents provider authority in $manifest_source is '$manifest_authority', not
+'$manifest_package.documents'; the authority must stay <app id>.documents for the rewrite below."
+# `sed` would read the dots in an authority as "any character".
+authority_pattern=$(printf '%s' "$manifest_authority" | sed 's/[.[\*^$/\\]/\\&/g')
+manifest="$work/AndroidManifest.xml"
+sed "s|android:authorities=\"$authority_pattern\"|android:authorities=\"$package.documents\"|g" \
+  "$manifest_source" > "$manifest"
+grep -qF "android:authorities=\"$package.documents\"" "$manifest" \
+  || die "Could not rewrite the documents provider authority from $manifest_authority to $package.documents."
+
 
 link=(
   aapt2 link
