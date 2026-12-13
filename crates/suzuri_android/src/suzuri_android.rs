@@ -153,6 +153,37 @@ mod entry {
                     std::env::set_var("TERMUX_VERSION", "0.118.0");
                     std::env::set_var("SSL_CERT_FILE", &cert_path);
                     std::env::remove_var("LD_LIBRARY_PATH");
+                    // `avm-pkg` derives its store and profile from the prefix,
+                    // and on Android the prefix is the files directory itself.
+                    std::env::set_var("AVM_PREFIX", &files_dir);
+                }
+
+                // A profile written by `avm-pkg install` sits beside the Termux
+                // prefix and holds the packages the user asked for. It is
+                // absent until a package is installed, so Termux keeps serving
+                // the shell until then.
+                let profile_dir = files_dir.join("profile");
+                if profile_dir.is_dir() {
+                    let share_dir = profile_dir.join("share");
+                    let profile_path = match std::env::var_os("PATH") {
+                        Some(existing) if !existing.is_empty() => {
+                            let mut combined = profile_dir.join("bin").into_os_string();
+                            combined.push(":");
+                            combined.push(existing);
+                            combined
+                        }
+                        _ => profile_dir.join("bin").into_os_string(),
+                    };
+
+                    // SAFETY: called on the main thread before spawning worker
+                    // threads, GPUI, or the editor runtime.
+                    unsafe {
+                        std::env::set_var("PATH", &profile_path);
+                        std::env::set_var("XDG_DATA_DIRS", &share_dir);
+                        std::env::set_var("TERMINFO_DIRS", share_dir.join("terminfo"));
+                        std::env::set_var("SSL_CERT_FILE", profile_dir.join("etc/tls/cert.pem"));
+                    }
+                    report(&format!("profile: {}\n", profile_dir.display()));
                 }
                 report(&format!("home: {} (termux)\n", home_dir.display()));
 

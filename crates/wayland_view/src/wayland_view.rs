@@ -10,7 +10,7 @@ use gpui::{AnyWindowHandle, App, Entity, WeakEntity, Window};
 use workspace::Workspace;
 
 use crate::compositor::{CompositorEvent, WaylandCompositor, WaylandWindowId};
-use crate::wayland_item::WaylandView;
+pub use crate::wayland_item::WaylandView;
 
 type WorkspaceEntry = (AnyWindowHandle, WeakEntity<Workspace>);
 
@@ -182,6 +182,9 @@ pub fn init(cx: &mut App) {
                                 window,
                                 cx,
                             );
+                            view.update(cx, |view, cx| {
+                                view.set_owns_keyboard(true, window, cx)
+                            });
                             bind(view.clone(), window, cx);
                             view
                         }) {

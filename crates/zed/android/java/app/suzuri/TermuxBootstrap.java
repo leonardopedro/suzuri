@@ -13,6 +13,7 @@ import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -27,6 +28,7 @@ import java.util.zip.ZipInputStream;
 final class TermuxBootstrap {
     private static final String LOG_TAG = "Suzuri";
     private static final String ASSET_PATH = "termux/bootstrap.zip";
+    private static final String AVM_CLI_ASSET = "avm/avm-pkg";
     private static final String SECOND_STAGE_REL =
             "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh";
     private static final String SECOND_STAGE_LOCK_REL =
@@ -103,10 +105,34 @@ final class TermuxBootstrap {
             }
 
             configurePackageMirror(prefixDir, context.getPackageName());
+            installAvmCli(context, prefixDir);
             ensureDirectory(new File(prefixDir, "tmp"), 0700);
             return runSecondStage(homeDir, prefixDir);
         } catch (Exception error) {
             Log.e(LOG_TAG, "Termux bootstrap setup failed", error);
+            return false;
+        }
+    }
+
+    // The APK carries `avm-pkg` in its assets, so the app needs no package
+    // manager of its own to run it. A build without the asset keeps the
+    // prefix's own `pkg`, so a missing asset is not an error.
+    static boolean installAvmCli(Context context, File prefixDir) {
+        File binDir = new File(prefixDir, "bin");
+        File destination = new File(binDir, "avm-pkg");
+        try (InputStream asset = context.getAssets().open(AVM_CLI_ASSET)) {
+            ensureDirectory(binDir, 0700);
+            try (FileOutputStream output = new FileOutputStream(destination)) {
+                asset.transferTo(output);
+            }
+            Os.chmod(destination.getAbsolutePath(), 0755);
+            Log.i(LOG_TAG, "Installed avm-pkg at " + destination.getAbsolutePath());
+            return true;
+        } catch (FileNotFoundException error) {
+            Log.i(LOG_TAG, "No avm-pkg asset at " + AVM_CLI_ASSET);
+            return false;
+        } catch (IOException | ErrnoException error) {
+            Log.e(LOG_TAG, "avm-pkg install failed", error);
             return false;
         }
     }

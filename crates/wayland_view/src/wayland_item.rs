@@ -35,6 +35,8 @@ pub struct WaylandView {
     focus_handle: FocusHandle,
     pointer_entered: bool,
     closed_by_compositor: bool,
+    owns_keyboard: bool,
+    keyboard_interceptor: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -49,8 +51,9 @@ impl WaylandView {
     ) -> Entity<Self> {
         cx.new(|cx| {
             let focus_handle = cx.focus_handle();
-            let focus_subscription = cx.on_focus(&focus_handle, window, |this: &mut Self, _window, _cx| {
+            let focus_subscription = cx.on_focus(&focus_handle, window, |this: &mut Self, window, cx| {
                 this.compositor.send_keyboard_enter(this.window_id);
+                this.sync_keyboard_interceptor(window, cx);
             });
             let blur_subscription = cx.on_blur(&focus_handle, window, |this: &mut Self, _window, _cx| {
                 if this.pointer_entered {
@@ -58,6 +61,7 @@ impl WaylandView {
                     this.compositor.send_pointer_leave(this.window_id);
                 }
                 this.compositor.send_keyboard_leave(this.window_id);
+                this.keyboard_interceptor = None;
             });
             let release_subscription = cx.on_release(|this: &mut Self, cx| {
                 if let Some(image) = this.current_image.take() {
@@ -80,6 +84,8 @@ impl WaylandView {
                 focus_handle,
                 pointer_entered: false,
                 closed_by_compositor: false,
+                owns_keyboard: false,
+                keyboard_interceptor: None,
                 _subscriptions: vec![focus_subscription, blur_subscription, release_subscription],
             };
             view.refresh_frame(window, cx);
@@ -119,6 +125,45 @@ impl WaylandView {
     pub fn close_from_compositor(&mut self, cx: &mut Context<Self>) {
         self.closed_by_compositor = true;
         cx.emit(WaylandViewEvent::Close);
+    }
+
+    /// Lets the client take every key while it holds focus.
+    ///
+    /// A figure lives inside an editor, and the editor binds plain keys
+    /// (Enter, Tab, the arrows) as its own actions. GPUI runs those bindings
+    /// before an element's key listener, so a client that only listened would
+    /// never receive them. A tab keeps the default, where the surrounding
+    /// application shortcuts still work.
+    pub fn set_owns_keyboard(&mut self, owns: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.owns_keyboard == owns {
+            return;
+        }
+        self.owns_keyboard = owns;
+        self.sync_keyboard_interceptor(window, cx);
+    }
+
+    fn sync_keyboard_interceptor(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.owns_keyboard || !self.focus_handle.is_focused(window) {
+            self.keyboard_interceptor = None;
+            return;
+        }
+        if self.keyboard_interceptor.is_some() {
+            return;
+        }
+        let view = cx.entity().downgrade();
+        self.keyboard_interceptor = Some(cx.intercept_keystrokes(move |event, _window, cx| {
+            let Some((keycode, needs_shift)) = evdev_keycode(&event.keystroke) else {
+                return;
+            };
+            let modifiers = wayland_modifiers(&event.keystroke.modifiers) | u32::from(needs_shift);
+            let forwarded = view.update(cx, |view, _cx| {
+                view.compositor
+                    .send_keyboard_key(view.window_id, keycode, true, modifiers);
+            });
+            if forwarded.is_ok() {
+                cx.stop_propagation();
+            }
+        }));
     }
 
     fn local_coordinates(&self, position: Point<Pixels>) -> (f64, f64) {

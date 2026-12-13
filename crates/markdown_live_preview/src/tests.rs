@@ -8761,3 +8761,101 @@ fn test_diagram_png_is_sharper_than_inline(cx: &mut TestAppContext) {
         "an unparseable diagram should report an error rather than write a file"
     );
 }
+
+#[test]
+fn figure_fences_parse_their_declaration() {
+    let spec = parse_figure_info(r#"figure app_id="foot*" launch="foot -e top" w=640 h=360"#)
+        .expect("a complete directive");
+    assert_eq!(spec.app_id, "foot*");
+    assert_eq!(spec.launch, "foot -e top");
+    assert_eq!((spec.width, spec.height), (640.0, 360.0));
+
+    let defaults =
+        parse_figure_info(r#"figure launch=htop"#).expect("launch is the only requirement");
+    assert_eq!(defaults.app_id, "*");
+    assert_eq!((defaults.width, defaults.height), (FIGURE_DEFAULT_WIDTH, FIGURE_DEFAULT_HEIGHT));
+
+    // A resize cannot shrink a client below a usable surface.
+    let tiny = parse_figure_info("figure launch=htop w=1 h=1").expect("a directive");
+    assert_eq!((tiny.width, tiny.height), (FIGURE_MIN_SIZE, FIGURE_MIN_SIZE));
+
+    // Anything incomplete stays an ordinary code block.
+    assert!(parse_figure_info("figure launch=htop").is_some());
+    assert!(parse_figure_info("").is_none());
+    assert!(parse_figure_info("figure").is_none());
+    assert!(parse_figure_info("figure w=640 h=360").is_none());
+    assert!(parse_figure_info("figure launch=\"unterminated").is_none());
+    assert!(parse_figure_info("figure launch=htop speed=fast").is_none());
+    assert!(parse_figure_info("figure launch=htop w=wide").is_none());
+    assert!(parse_figure_info("figure launch=htop launch=other").is_none());
+
+    let pty = parse_figure_info(r#"figure kind=pty launch="top -d 1" w=640 h=360"#)
+        .expect("a PTY directive");
+    assert_eq!(pty.kind, FigureKind::Pty);
+    assert_eq!(pty.launch, "top -d 1");
+    let wayland = parse_figure_info(r#"figure kind=wayland app_id=foot launch=foot"#)
+        .expect("an explicit Wayland directive");
+    assert_eq!(wayland.kind, FigureKind::Wayland);
+    assert!(parse_figure_info("figure kind=shell launch=top").is_none());
+}
+
+#[test]
+fn a_pty_figure_runs_its_command_through_a_shell() {
+    let task = pty_figure_task("top -d 1 | head");
+    assert!(task.command.is_some());
+    assert_eq!(task.args, vec!["-c".to_string(), "top -d 1 | head".to_string()]);
+    assert_eq!(task.command_label, "top -d 1 | head");
+    assert!(!task.show_summary, "a figure owns its terminal");
+    assert_eq!(task.reveal, RevealStrategy::Never);
+}
+
+#[test]
+fn a_figure_resize_keeps_the_other_options() {
+    let line = r#"figure app_id="foot*" launch="foot -e top" w=640 h=360"#;
+    assert_eq!(
+        with_figure_size(line, 800.0, 500.0),
+        r#"figure app_id="foot*" launch="foot -e top" w=800 h=500"#
+    );
+    // A fence without a size gains one.
+    assert_eq!(
+        with_figure_size("figure launch=htop", 640.0, 360.0),
+        "figure launch=htop w=640 h=360"
+    );
+}
+
+#[gpui::test]
+async fn a_figure_fence_becomes_a_figure_block(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇText before
+
+        ```figure app_id="foot*" launch=foot w=640 h=360
+        ```
+
+        Text after
+    "#});
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let markers = extract_markers(editor, cx).expect("markdown markers");
+        let figures: Vec<_> = markers
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockRenderKind::Figure { spec } => Some(spec.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(figures.len(), 1);
+        assert_eq!(figures[0].app_id, "foot*");
+        assert_eq!(figures[0].launch, "foot");
+        assert_eq!((figures[0].width, figures[0].height), (640.0, 360.0));
+        // The block reserves the figure's own height plus its resize grip,
+        // not the fence's rows: 360 + 24 px over a 20px row.
+        let height_estimate = markers
+            .blocks
+            .iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::Figure { .. }))
+            .map(|block| block.height_estimate);
+        assert_eq!(height_estimate, Some(20));
+    });
+}

@@ -2286,6 +2286,42 @@ mod tests {
         unsafe { OwnedFd::from_raw_fd(fd) }
     }
 
+    /// Reads pending client events until an `xdg_toplevel.configure` for
+    /// `toplevel_id` arrives and returns its size. A timeout yields `None`,
+    /// which is how a suppressed (deduplicated) configure shows up.
+    fn recv_toplevel_configure(
+        stream: &UnixStream,
+        in_buffer: &mut Vec<u8>,
+        in_fds: &mut VecDeque<OwnedFd>,
+        toplevel_id: u32,
+    ) -> Option<(i32, i32)> {
+        loop {
+            while in_buffer.len() >= 8 {
+                let obj = u32::from_le_bytes(in_buffer[0..4].try_into().ok()?);
+                let word = u32::from_le_bytes(in_buffer[4..8].try_into().ok()?);
+                let size = (word >> 16) as usize;
+                let opcode = (word & 0xffff) as u16;
+                if size < 8 || in_buffer.len() < size {
+                    break;
+                }
+                let payload = in_buffer[8..size].to_vec();
+                in_buffer.drain(..size);
+                if obj == toplevel_id && opcode == 0 {
+                    let mut offset = 0;
+                    let width = read_i32(&payload, &mut offset)?;
+                    let height = read_i32(&payload, &mut offset)?;
+                    return Some((width, height));
+                }
+            }
+            let mut tmp = [0u8; 4096];
+            let read = recv_with_fds(stream.as_raw_fd(), &mut tmp, in_fds).ok()?;
+            if read == 0 {
+                return None;
+            }
+            in_buffer.extend_from_slice(&tmp[..read]);
+        }
+    }
+
     #[test]
     fn wire_codec_round_trips_strings_and_padding() {
         let mut payload = Vec::new();
@@ -2442,6 +2478,20 @@ mod tests {
                 }
             }
         }
+
+        // A block resize calls `configure`, and the client must see the new
+        // size on its toplevel. The same size twice sends nothing, so a
+        // redraw that does not resize cannot make the client re-layout.
+        compositor.configure(window_id, 321, 123);
+        assert_eq!(
+            recv_toplevel_configure(&stream, &mut in_buffer, &mut in_fds, 9),
+            Some((321, 123))
+        );
+        compositor.configure(window_id, 321, 123);
+        assert_eq!(
+            recv_toplevel_configure(&stream, &mut in_buffer, &mut in_fds, 9),
+            None
+        );
 
         let shm_bytes = vec![0x80u8; 4 * 4 * 4];
         let shm_fd = create_test_memfd(&shm_bytes);
