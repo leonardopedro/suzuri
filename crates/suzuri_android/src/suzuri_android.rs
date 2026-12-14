@@ -184,12 +184,21 @@ mod entry {
                     let profile_cert = profile_dir.join("etc/tls/cert.pem");
                     let profile_cert_installed = profile_cert.is_file();
 
+                    // The profile's packages are the ones the user chose, so a
+                    // terminal runs the profile's bash once it holds one; the
+                    // bootstrap's bash stands in until then.
+                    let profile_bash = profile_dir.join("bin/bash");
+                    let profile_bash_installed = profile_bash.is_file();
+
                     // SAFETY: called on the main thread before spawning worker
                     // threads, GPUI, or the editor runtime.
                     unsafe {
                         std::env::set_var("PATH", &profile_path);
                         std::env::set_var("XDG_DATA_DIRS", &share_dir);
                         std::env::set_var("TERMINFO_DIRS", share_dir.join("terminfo"));
+                        if profile_bash_installed {
+                            std::env::set_var("SHELL", &profile_bash);
+                        }
                         if profile_cert_installed {
                             std::env::set_var("SSL_CERT_FILE", &profile_cert);
                         }

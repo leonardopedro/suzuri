@@ -132,12 +132,10 @@ fn wait_for_android_shell_ready() {
 
 #[cfg(target_os = "android")]
 fn android_system_shell() -> Option<(String, Option<Vec<String>>)> {
-    if let Some(prefix) = std::env::var_os("PREFIX") {
-        let login = Path::new(&prefix).join("bin/login");
-        if login.is_file() {
-            return Some((login.to_string_lossy().into_owned(), None));
-        }
-    }
+    // The host names the shell it wants in `SHELL`: the bootstrap's bash, or
+    // the profile's bash once a package has installed one. `login` only exists
+    // to reach the bootstrap's shell from its own `/etc/passwd`, so it is the
+    // fallback, not the first choice.
     if let Some(shell) = std::env::var_os("SHELL") {
         let shell_path = Path::new(&shell);
         if shell_path.is_file() {
@@ -145,6 +143,12 @@ fn android_system_shell() -> Option<(String, Option<Vec<String>>)> {
                 shell_path.to_string_lossy().into_owned(),
                 Some(vec!["-l".to_string()]),
             ));
+        }
+    }
+    if let Some(prefix) = std::env::var_os("PREFIX") {
+        let login = Path::new(&prefix).join("bin/login");
+        if login.is_file() {
+            return Some((login.to_string_lossy().into_owned(), None));
         }
     }
     None
