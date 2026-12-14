@@ -1,0 +1,189 @@
+# Sprint 3 — build the Tier 0 package from the Termux mirror and publish the
+# package channel from CI.
+#
+# The channel a release APK hydrates from (`script/publish-channel`) needs one
+# signed package called `tier0-bootstrap`. This workflow produces it without a
+# hand push:
+#
+#   * `script/stage-tier0` reads the mirror the way `apt` does: `InRelease` is
+#     checked against the digest this repository pins
+#     (`crates/zed/android/termux-mirror.sha256`), `Packages.gz` against the
+#     digest inside `InRelease`, and every `.deb` against its own stanza.
+#     A mirror that moved is a red step naming the pin, not a silent update;
+#   * the unpacked tree is audited for the prefix it will install at, so a
+#     payload the device would refuse fails here;
+#   * the tree is packed into the canonical package archive, signed, and
+#     pushed to a staging repository;
+#   * `script/publish-channel` fills in the two files object storage cannot
+#     synthesise, signs the channel snapshot, verifies it, and uploads.
+#
+# Publishing is gated twice: never on a pull request, and only when the R2
+# variables and secrets are present, so a fork's PR stays green without
+# credentials.
+#
+# The signing seed is one secret (`CHANNEL_SEED`, 64 hex characters). Its
+# verifying key is what the APK bakes in as `SUZURI_CHANNEL_SIGNER`; a publish
+# under another seed changes that value, so the two must move in one commit.
+#
+# Triage starts in `PLAN_termux_avm_pkg.md` §4.3: it lists what each step
+# proves and which checks were never run.
+name: pkg termux channel
+
+on:
+  schedule:
+    - cron: "0 8 * * 1" # Mondays 08:00 UTC, after the translation job
+  workflow_dispatch:
+    inputs:
+      epoch:
+        description: "Claim policy epoch to sign at (a device refuses an older one)"
+        required: true
+        default: "1"
+  push:
+    paths:
+      - ".github/workflows/pkg-termux-avm.yml"
+      - "script/stage-tier0"
+      - "script/publish-channel"
+      - "crates/zed/android/termux-mirror.sha256"
+
+concurrency:
+  group: pkg-termux-channel-${{ github.event_name }}
+  cancel-in-progress: false
+
+env:
+  # The avm-pkg this workflow publishes with. Moving the pin is a commit, so
+  # a run names the code that made its package.
+  AUSTRALVM_REV: b03a8edb8b45234c28cc1d8fc8d0d22bc9d376ae
+  # The prefix the sideload build installs at, and the one the payload's own
+  # text names: `app.suzuri` is renamed to `com.termux` only by that flavor.
+  TERMUX_PACKAGE_PREFIX: /data/data/com.termux/files
+  CHANNEL_NAME: stable
+
+jobs:
+  stage-and-publish:
+    name: stage Tier 0 and publish the channel
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: checkout suzuri
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          path: suzuri
+
+      # The packager, the audit and the claim signer live in australVM; the
+      # workflow publishes what that code produces, so it builds that code.
+      - name: checkout australVM at the pinned revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          repository: leonardopedro/australVM
+          ref: ${{ env.AUSTRALVM_REV }}
+          path: australVM
+
+      - name: install rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      - name: cache the avm-pkg build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache@v4
+        with:
+          path: australVM/safestos/pkg/target
+          key: avm-pkg-${{ runner.os }}-${{ env.AUSTRALVM_REV }}
+          restore-keys: |
+            avm-pkg-${{ runner.os }}-
+
+      - name: build avm-pkg
+        working-directory: australVM/safestos/pkg
+        run: cargo build --release -p avm-cli
+
+      # The seed never touches the repository, and it is written where only
+      # this job can read it. A missing or malformed secret is a red step that
+      # names it, not a publish signed by nothing.
+      - name: write the channel seed
+        working-directory: suzuri
+        env:
+          CHANNEL_SEED: ${{ secrets.CHANNEL_SEED }}
+        run: |
+          set -eu
+          if [ -z "${CHANNEL_SEED:-}" ]; then
+            echo "CHANNEL_SEED is not set: the channel is signed by a 64-hex seed stored as a secret" >&2
+            exit 1
+          fi
+          case "$CHANNEL_SEED" in
+            *[!0-9a-fA-F]*)
+              echo "CHANNEL_SEED is not 64 hex characters" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${#CHANNEL_SEED}" -ne 64 ]; then
+            echo "CHANNEL_SEED is ${#CHANNEL_SEED} characters, not 64" >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$CHANNEL_SEED" >"$RUNNER_TEMP/channel.seed"
+
+      - name: stage Tier 0 from the pinned mirror
+        working-directory: suzuri
+        run: |
+          set -eu
+          ./script/stage-tier0 \
+            --out "$RUNNER_TEMP/tier0" \
+            --seed "$RUNNER_TEMP/channel.seed" \
+            --staging "$RUNNER_TEMP/staging" \
+            --tiers ../australVM/safestos/pkg/termux/tiers/aarch64.json \
+            --inrelease-note crates/zed/android/termux-mirror.sha256 \
+            --prefix "$TERMUX_PACKAGE_PREFIX" \
+            --avm-pkg ../australVM/safestos/pkg/target/release/avm-pkg \
+            | tee "$RUNNER_TEMP/stage.json"
+
+      - name: publish the channel to R2
+        if: github.event_name != 'pull_request' && vars.R2_BUCKET != ''
+        working-directory: suzuri
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          CHANNEL_PREFIX: ${{ vars.CHANNEL_PREFIX }}
+        run: |
+          set -eu
+          # A missing prefix is a named refusal, not a publish to the bucket
+          # root: a channel lives under a prefix a build names.
+          if [ -z "${CHANNEL_PREFIX:-}" ]; then
+            echo "CHANNEL_PREFIX is not set: a channel publishes under a prefix, for example suzuri/channel" >&2
+            exit 1
+          fi
+          epoch='${{ github.event.inputs.epoch }}'
+          if [ -z "$epoch" ]; then
+            epoch=1
+          fi
+          ./script/publish-channel "$RUNNER_TEMP/staging" \
+            --seed "$RUNNER_TEMP/channel.seed" \
+            --epoch "$epoch" \
+            --channel "$CHANNEL_NAME" \
+            --avm-pkg ../australVM/safestos/pkg/target/release/avm-pkg \
+            --upload "s3://$R2_BUCKET/$CHANNEL_PREFIX" \
+            | tee "$RUNNER_TEMP/publish.txt"
+          {
+            echo "## Channel published"
+            echo
+            echo "- locator: \`https-static://<host>/$CHANNEL_PREFIX\`"
+            echo "- epoch: \`$epoch\`"
+            echo "- bucket: \`s3://$R2_BUCKET/$CHANNEL_PREFIX\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: say why nothing was published
+        if: github.event_name != 'pull_request' && vars.R2_BUCKET == ''
+        run: |
+          echo "R2_BUCKET is not set, so the staged package was not published." >>"$GITHUB_STEP_SUMMARY"
+
+      - name: upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: pkg-termux-channel
+          path: |
+            ${{ runner.temp }}/stage.json
+            ${{ runner.temp }}/tier0/pack.json
+          if-no-files-found: warn
+          retention-days: 30

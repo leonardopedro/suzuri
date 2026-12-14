@@ -56,3 +56,13 @@ never enters this repository. `script/publish-channel` writes the channel, and
 `stable/claims/<epoch>.claim` names the packs and the package versions a device
 will accept. A build that names no channel hydrates nothing and keeps the
 Termux prefix described above.
+
+The current test channel is `https-static://linux.airma.de/suzuri/channel`,
+channel `stable`, epoch `1`, and it publishes `tier0-bootstrap`. That package
+is repacked from the Termux mirror's own `.deb` payloads for the `com.termux`
+application id, so it installs only in the sideload build. `script/stage-tier0`
+stages it from the mirror index pinned in
+[`termux-mirror.sha256`](termux-mirror.sha256), and
+`.github/workflows/pkg-termux-avm.yml` publishes it. The channel is signed by a
+test key: the seed is not a release key and its public key is only in test
+builds.

@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+help_info() {
+  echo "
+  Usage: ${0##*/} --out DIR --seed PATH --staging DIR [options]
+
+  Stage the Tier 0 bootstrap as one signed \`avm-pkg\` package from the Termux
+  mirror, so a channel can publish it.
+
+  The mirror is read the way \`apt\` reads it: \`InRelease\` is checked against a
+  digest this repository pins, \`Packages.gz\` is checked against the digest
+  inside \`InRelease\`, and every \`.deb\` is checked against its own stanza
+  before it is unpacked. Nothing is fetched from a URL the index does not name.
+
+  The tier's members come from the tier manifest, not from a copy here: a tier
+  that gains a package gains it in the staged tree the same commit. Every
+  dependency the index names is resolved too, so the packaged tree is closed
+  under \`Depends\`.
+
+  The tree is audited for the profile it will install under, then packed into
+  the canonical package format \`avm-pkg install\` projects into an isolated
+  slot. The audit names the install prefix, so a Termux build that names that
+  prefix is judged by what it will see; a path outside it is still refused.
+
+  Options:
+    -h, --help            Display this help and exit.
+    --out DIR             Where the workspace, the tree and the store are
+                          written. Required; it is replaced on every run.
+    --seed PATH           File holding the channel's 32-byte signing seed as
+                          64 hex characters. Required.
+    --staging DIR         The \`fs:\` repository the package is pushed to.
+                          Required; it is replaced on every run.
+    --tiers FILE          The tier manifest (default:
+                          ../australVM/safestos/pkg/termux/tiers/aarch64.json).
+    --mirror URL          The apt root (default:
+                          https://linux.airma.de/termux/termux-main).
+    --suite NAME          The distribution (default: stable).
+    --inrelease-sha256 HEX
+                          The digest \`InRelease\` must have. Required unless
+                          --inrelease-note is given; this is what pins the
+                          mirror's signed index to a reviewed byte string.
+    --inrelease-note PATH Read the pinned digest from a file this repository
+                          records (one \`<sha256>  <path>\` line).
+    --version V           The package version (default: the \`Date\` of the
+                          reviewed \`InRelease\`, as YYYY.MM.DD).
+    --prefix DIR          The prefix the package installs at (default:
+                          /data/data/com.termux/files). The audit is judged
+                          against it.
+    --avm-pkg PATH        The avm-pkg to run (default: \$SUZURI_AVM_CLI, then
+                          \`avm-pkg\` on PATH).
+    --keep                Keep the downloaded \`.deb\` files after packing.
+"
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+out=''
+seed=''
+staging=''
+tiers='../australVM/safestos/pkg/termux/tiers/aarch64.json'
+mirror='https://linux.airma.de/termux/termux-main'
+suite='stable'
+inrelease_sha256=''
+inrelease_note=''
+version=''
+prefix='/data/data/com.termux/files'
+avm_pkg=${SUZURI_AVM_CLI:-avm-pkg}
+keep=false
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -h | --help)
+      help_info
+      exit 0
+      ;;
+    --out)
+      out=${2:?--out needs a directory}
+      shift 2
+      ;;
+    --seed)
+      seed=${2:?--seed needs a path}
+      shift 2
+      ;;
+    --staging)
+      staging=${2:?--staging needs a directory}
+      shift 2
+      ;;
+    --tiers)
+      tiers=${2:?--tiers needs a path}
+      shift 2
+      ;;
+    --mirror)
+      mirror=${2:?--mirror needs a URL}
+      shift 2
+      ;;
+    --suite)
+      suite=${2:?--suite needs a name}
+      shift 2
+      ;;
+    --inrelease-sha256)
+      inrelease_sha256=${2:?--inrelease-sha256 needs a digest}
+      shift 2
+      ;;
+    --inrelease-note)
+      inrelease_note=${2:?--inrelease-note needs a path}
+      shift 2
+      ;;
+    --version)
+      version=${2:?--version needs a value}
+      shift 2
+      ;;
+    --prefix)
+      prefix=${2:?--prefix needs a directory}
+      shift 2
+      ;;
+    --avm-pkg)
+      avm_pkg=${2:?--avm-pkg needs a path}
+      shift 2
+      ;;
+    --keep)
+      keep=true
+      shift
+      ;;
+    *)
+      die "unknown argument '$1'"
+      ;;
+  esac
+done
+
+[[ -n "$out" ]] || die "--out is required: the staged tree and store live there"
+[[ -n "$seed" ]] || die "--seed is required: the package and the channel share one key"
+[[ -n "$staging" ]] || die "--staging is required: that is the repository a publish reads"
+[[ -f "$seed" ]] || die "no seed file at $seed"
+[[ -f "$tiers" ]] || die "no tier manifest at $tiers"
+command -v curl >/dev/null || die "curl is required"
+command -v dpkg-deb >/dev/null || die "dpkg-deb is required to unpack the .deb payloads"
+command -v python3 >/dev/null || die "python3 is required to read the index and the JSON reports"
+
+if [[ -z "$inrelease_sha256" ]]; then
+  [[ -n "$inrelease_note" ]] || die "pin the mirror with --inrelease-sha256 or --inrelease-note"
+  [[ -f "$inrelease_note" ]] || die "no pinned digest at $inrelease_note"
+  inrelease_sha256=$(awk 'NF == 2 && $2 ~ /InRelease$/ { print $1; exit }' "$inrelease_note")
+  [[ -n "$inrelease_sha256" ]] || die "$inrelease_note holds no InRelease digest"
+fi
+
+work=$out/work
+tree=$out/tree
+store=$out/store
+rm -rf "$out"
+mkdir -p "$work/debs" "$store"
+rm -rf "$staging"
+mkdir -p "$staging"
+
+dists=$mirror/dists/$suite
+index_url=$dists/main/binary-aarch64/Packages.gz
+
+echo "mirror   $mirror ($suite)"
+curl -fsS -o "$work/InRelease" "$dists/InRelease"
+echo "$inrelease_sha256  $work/InRelease" | sha256sum -c - >/dev/null \
+  || die "InRelease does not hash to the pinned digest: the mirror's index changed, so this stage must be re-reviewed"
+
+# The digest of the index is the one *inside* the signed InRelease, so a
+# substituted Packages.gz cannot name a .deb the mirror's key did not sign.
+expected_index_sha=$(python3 - "$work/InRelease" <<'PY'
+import sys
+want = 'main/binary-aarch64/Packages.gz'
+section = None
+for line in open(sys.argv[1], encoding='utf-8'):
+    if line.rstrip('\n').endswith(':'):
+        section = line.strip().rstrip(':')
+        continue
+    parts = line.split()
+    # InRelease carries MD5, SHA1, SHA256 and SHA512 blocks in that order, so
+    # only the SHA256 one is the digest to check.
+    if section == 'SHA256' and len(parts) >= 2 and parts[-1] == want:
+        print(parts[0])
+        break
+PY
+)
+[[ -n "$expected_index_sha" ]] || die "InRelease names no $index_url digest"
+curl -fsS -o "$work/Packages.gz" "$index_url"
+echo "$expected_index_sha  $work/Packages.gz" | sha256sum -c - >/dev/null \
+  || die "Packages.gz does not hash to the digest inside InRelease"
+
+gunzip -c "$work/Packages.gz" >"$work/Packages"
+
+if [[ -z "$version" ]]; then
+  version=$(python3 - "$work/InRelease" <<'PY'
+import sys
+for line in open(sys.argv[1], encoding='utf-8'):
+    if line.startswith('Date:'):
+        stamp = line.split(':', 1)[1].strip().split()
+        if stamp:
+            month = {'Jan': '01', 'Feb': '02', 'Mar': '03', 'Apr': '04', 'May': '05',
+                     'Jun': '06', 'Jul': '07', 'Aug': '08', 'Sep': '09', 'Oct': '10',
+                     'Nov': '11', 'Dec': '12'}
+            day, mon, year = stamp[1], stamp[2], stamp[3]
+            print(f'{year}.{month[mon]}.{day}')
+            break
+PY
+)
+fi
+[[ -n "$version" ]] || die "cannot read a version from InRelease; pass --version"
+
+echo "version  $version"
+
+python3 - "$tiers" "$work/Packages" >"$work/closure.json" <<'PY'
+import json, sys
+
+tier_path, index_path = sys.argv[1], sys.argv[2]
+tier = json.load(open(tier_path, encoding='utf-8'))
+members = next(t for t in tier['tiers'] if t['tier'] == 0)['members']
+
+packages = {}
+stanza = {}
+for line in open(index_path, encoding='utf-8'):
+    line = line.rstrip('\n')
+    if not line.strip():
+        if stanza.get('Package'):
+            packages.setdefault(stanza['Package'], []).append(stanza)
+        stanza = {}
+        continue
+    if line.startswith(' '):
+        continue
+    key, _, value = line.partition(': ')
+    stanza[key] = value
+if stanza.get('Package'):
+    packages.setdefault(stanza['Package'], []).append(stanza)
+
+chosen = {}
+missing = []
+queue = list(members)
+while queue:
+    name = queue.pop(0)
+    if name in chosen:
+        continue
+    if name not in packages:
+        missing.append(name)
+        continue
+    entry = packages[name][0]
+    chosen[name] = entry
+    for clause in entry.get('Depends', '').split(','):
+        clause = clause.strip()
+        if not clause:
+            continue
+        names = [part.split(' ')[0].split('(')[0].strip() for part in clause.split('|')]
+        names = [candidate for candidate in names if candidate]
+        pick = next((candidate for candidate in names if candidate in packages), None)
+        if pick is None:
+            missing.append(clause)
+        else:
+            queue.append(pick)
+
+if missing:
+    sys.exit('tier 0 members or dependencies missing from the mirror index: ' + ', '.join(missing))
+
+out = []
+for name in sorted(chosen):
+    entry = chosen[name]
+    out.append({
+        'package': name,
+        'version': entry.get('Version', ''),
+        'filename': entry.get('Filename', ''),
+        'sha256': entry.get('SHA256', ''),
+        'size': int(entry.get('Size', '0')),
+    })
+print(json.dumps({'packages': out}, indent=2))
+PY
+
+python3 - "$work/closure.json" >"$work/debs.sha256" <<'PY'
+import json, sys
+closure = json.load(open(sys.argv[1], encoding='utf-8'))
+for entry in closure['packages']:
+    print(entry['sha256'] + '  ' + entry['filename'].rsplit('/', 1)[1])
+PY
+
+python3 - "$work/closure.json" >"$work/urls.txt" <<'PY'
+import json, sys
+closure = json.load(open(sys.argv[1], encoding='utf-8'))
+for entry in closure['packages']:
+    print(entry['filename'])
+PY
+
+count=$(wc -l <"$work/urls.txt")
+echo "packages $count (.deb files from the mirror)"
+
+# Four at a time: the mirror is a small host, and the whole closure is a few
+# megabytes, so a wider fan-out buys nothing and looks like a burst.
+while IFS= read -r filename; do
+  echo "$filename"
+done <"$work/urls.txt" | xargs -P 4 -I{} sh -c \
+  'name=$(basename "$1"); curl -fsS -o "$2/$name" "$3/$1"' _ {} "$work/debs" "$mirror"
+
+(cd "$work/debs" && sha256sum -c ../debs.sha256 >/dev/null) \
+  || die "a .deb does not hash to the digest the index names"
+
+mkdir -p "$tree"
+for deb in "$work"/debs/*.deb; do
+  dpkg-deb -x "$deb" "$tree"
+done
+root=$tree/data/data/com.termux/files/usr
+[[ -d "$root" ]] || die "the unpacked payload has no usr/ tree; the mirror changed layout"
+echo "tree     $root"
+
+"$avm_pkg" audit "$root" --profile android-aarch64 --prefix "$prefix" \
+  || die "the tree is not something an installation at $prefix would start"
+
+report=$out/pack.json
+"$avm_pkg" --store "$store" pack "$root" \
+  --name tier0-bootstrap \
+  --version "$version" \
+  --sign "$(cat "$seed")" >"$report"
+
+identity=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["identity"])' "$report")
+"$avm_pkg" --store "$store" push "$identity" --remote "fs:$staging" --pack-key "$(cat "$seed")" >/dev/null
+
+if [[ "$keep" == false ]]; then
+  rm -rf "$work/debs"
+fi
+
+python3 - "$report" "$prefix" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1], encoding='utf-8'))
+print(json.dumps({
+    'package': 'tier0-bootstrap',
+    'identity': report['identity'],
+    'version': report['version'],
+    'store_dirname': report['store_dirname'],
+    'prefix_mode': report['prefix_mode'],
+    'prefix': sys.argv[2],
+    'files': report['files'],
+    'bytes': report['bytes'],
+}, indent=2))
+PY
