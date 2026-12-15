@@ -2454,10 +2454,6 @@
     "show_count_badge": false,
     // Whether to invoke the OS-specific alert sound when the terminal bell (BEL character) is printed.
     "bell": "off",
-    // How fenced markdown blocks and math in terminal output are drawn:
-    // "off" draws plain cells, "overlay" renders fenced blocks as markdown, and
-    // "mathed" also treats math outside fenced blocks as math.
-    "math_mode": "off",
   },
   "code_actions_on_format": {},
   // Settings related to running tasks.

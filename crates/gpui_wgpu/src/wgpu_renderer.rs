@@ -2125,26 +2125,7 @@ impl WgpuRenderer {
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
         if let Some(mode) = config.preferred_present_mode {
-            // The replacement surface can offer different present modes than the one it
-            // replaces (e.g. after falling back to the OpenGL backend, which only supports
-            // Fifo), and wgpu rejects an unsupported mode rather than substituting one.
-            let supported = self
-                .context
-                .as_ref()
-                .and_then(|context| {
-                    let context = context.borrow();
-                    let context = context.as_ref()?;
-                    Some(
-                        surface
-                            .get_capabilities(&context.adapter)
-                            .present_modes
-                            .contains(&mode),
-                    )
-                })
-                .unwrap_or(false);
-            if supported {
-                self.surface_config.present_mode = mode;
-            }
+            self.surface_config.present_mode = mode;
         }
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {

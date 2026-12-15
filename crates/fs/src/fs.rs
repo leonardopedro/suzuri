@@ -15,13 +15,13 @@ use gpui::BackgroundExecutor;
 use gpui::Global;
 use gpui::ReadGlobal as _;
 use gpui::SharedString;
-#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+#[cfg(unix)]
 use std::ffi::CString;
 use util::command::{Stdio, new_command};
 
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
-#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
 #[cfg(unix)]
@@ -251,7 +251,6 @@ struct TrashedEntry {
     pub original_parent: PathBuf,
 }
 
-#[cfg(not(target_os = "android"))]
 impl From<trash::TrashItem> for TrashedEntry {
     fn from(item: trash::TrashItem) -> Self {
         Self {
@@ -263,7 +262,6 @@ impl From<trash::TrashItem> for TrashedEntry {
 }
 
 impl TrashedEntry {
-    #[cfg(not(target_os = "android"))]
     fn into_trash_item(self) -> trash::TrashItem {
         trash::TrashItem {
             id: self.id,
@@ -291,7 +289,6 @@ pub enum TrashRestoreError {
     Unknown { description: String },
 }
 
-#[cfg(not(target_os = "android"))]
 impl From<trash::Error> for TrashRestoreError {
     fn from(err: trash::Error) -> Self {
         match err {
@@ -547,7 +544,7 @@ impl FileHandle for std::fs::File {
         Ok(path)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn current_path(&self, _: &Arc<dyn Fs>) -> Result<PathBuf> {
         let fd = self.as_fd();
         let fd_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
@@ -1048,14 +1045,6 @@ impl Fs for RealFs {
         Ok(locked.then(|| FileLock::new(file)))
     }
 
-    #[cfg(target_os = "android")]
-    async fn trash(&self, _path: &Path, _options: RemoveOptions) -> Result<TrashId> {
-        // Android has no user-visible trash; deleting outright is the only
-        // option an application is given, so refuse instead of doing that.
-        anyhow::bail!("the Android platform has no system trash")
-    }
-
-    #[cfg(not(target_os = "android"))]
     async fn trash(&self, path: &Path, _options: RemoveOptions) -> Result<TrashId> {
         // We must make the path absolute or trash will make a weird abomination
         // of the zed working directory (not usually the worktree) and whatever
@@ -1575,14 +1564,6 @@ impl Fs for RealFs {
             .map(|entry| entry.original_parent.join(&entry.name))
     }
 
-    #[cfg(target_os = "android")]
-    async fn restore(&self, _trash_id: TrashId) -> std::result::Result<PathBuf, TrashRestoreError> {
-        Err(TrashRestoreError::Unknown {
-            description: "the Android platform has no system trash".to_string(),
-        })
-    }
-
-    #[cfg(not(target_os = "android"))]
     async fn restore(&self, trash_id: TrashId) -> std::result::Result<PathBuf, TrashRestoreError> {
         let trashed_entry = self
             .trash

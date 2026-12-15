@@ -95,7 +95,6 @@ members = [
     "crates/go_to_line",
     "crates/google_ai",
     "crates/gpui",
-    "crates/gpui_android",
     "crates/gpui_apple",
     "crates/gpui_ios",
     "crates/gpui_linux",
@@ -171,7 +170,6 @@ members = [
     "crates/open_router",
     "crates/openai_subscribed",
     "crates/opencode",
-    "crates/openssl_probe",
     "crates/outline",
     "crates/outline_panel",
     "crates/path",
@@ -220,7 +218,6 @@ members = [
     "crates/sqlez_macros",
     "crates/streaming_diff",
     "crates/sum_tree",
-    "crates/suzuri_android",
     "crates/suzuri_disk_changes",
     "crates/suzuri_migration",
     "crates/suzuri_recovery",
@@ -255,7 +252,6 @@ members = [
     "crates/vim",
     "crates/vim_mode_setting",
     "crates/watch",
-    "crates/wayland_view",
     "crates/web_search",
     "crates/web_search_providers",
     "crates/which_key",
@@ -392,8 +388,6 @@ github_releases = { path = "crates/github_releases" }
 go_to_line = { path = "crates/go_to_line" }
 google_ai = { path = "crates/google_ai" }
 gpui = { path = "crates/gpui", default-features = false }
-gpui_android = { path = "crates/gpui_android" }
-zed_app = { package = "zed", path = "crates/zed" }
 gpui_apple = { path = "crates/gpui_apple" }
 gpui_ios = { path = "crates/gpui_ios" }
 gpui_linux = { path = "crates/gpui_linux", default-features = false }
@@ -549,7 +543,6 @@ util_macros = { path = "crates/util_macros" }
 vim = { path = "crates/vim" }
 vim_mode_setting = { path = "crates/vim_mode_setting" }
 watch = { path = "crates/watch" }
-wayland_view = { path = "crates/wayland_view" }
 web_search = { path = "crates/web_search" }
 web_search_providers = { path = "crates/web_search_providers" }
 which_key = { path = "crates/which_key" }
@@ -1113,9 +1106,6 @@ webrtc-sys = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev 
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
 # Includes https://github.com/rust-minidump/minidump-writer/pull/249 to fix crashes on `cmd-q` (https://github.com/zed-industries/zed/issues/57664)
 crash-context = { git = "https://github.com/rust-minidump/minidump-writer", rev = "911b04e09b79b736cc15cbe712e83e2d3f348bb9" }
-# Upstream hardcodes Termux's prefix as the Android certificate location,
-# which puts `com.termux` in every binary that links a rustls client (gate G1).
-openssl-probe = { path = "crates/openssl_probe" }
 
 # corgi runs build.rs/proc-macros in a sandbox with no write access outside the
 # action's own OUT_DIR. Upstream `scratch` bakes its build-time OUT_DIR in via

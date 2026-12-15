@@ -953,10 +953,6 @@ impl SettingsStore {
         let mut merged = (*parsed.content).clone();
         merged.merge_from_option(parsed.for_release_channel());
         merged.merge_from_option(parsed.for_os());
-        #[cfg(target_os = "android")]
-        {
-            merged.workspace.use_system_path_prompts = Some(false);
-        }
         Ok(merged)
     }
 

@@ -75,142 +75,6 @@ use crate::alacritty::{
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
 
-#[cfg(target_os = "android")]
-fn android_shell_state() -> &'static (std::sync::Mutex<bool>, std::sync::Condvar) {
-    static STATE: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> =
-        std::sync::OnceLock::new();
-    STATE.get_or_init(|| (std::sync::Mutex::new(true), std::sync::Condvar::new()))
-}
-
-#[cfg(target_os = "android")]
-pub fn set_android_shell_pending() {
-    let (lock, _) = android_shell_state();
-    match lock.lock() {
-        Ok(mut ready) => *ready = false,
-        Err(_) => log::error!("android shell readiness lock poisoned"),
-    }
-}
-
-#[cfg(target_os = "android")]
-pub fn mark_android_shell_ready() {
-    let (lock, condvar) = android_shell_state();
-    match lock.lock() {
-        Ok(mut ready) => {
-            *ready = true;
-            condvar.notify_all();
-        }
-        Err(_) => log::error!("android shell readiness lock poisoned"),
-    }
-}
-
-#[cfg(target_os = "android")]
-fn wait_for_android_shell_ready() {
-    let (lock, condvar) = android_shell_state();
-    let timeout = Duration::from_secs(120);
-    let mut guard = match lock.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            log::error!("android shell readiness lock poisoned");
-            return;
-        }
-    };
-    while !*guard {
-        let (next, result) = match condvar.wait_timeout(guard, timeout) {
-            Ok(pair) => pair,
-            Err(_) => {
-                log::error!("android shell readiness wait poisoned");
-                return;
-            }
-        };
-        guard = next;
-        if result.timed_out() && !*guard {
-            log::warn!("timed out waiting for Termux bootstrap before spawning terminal");
-            return;
-        }
-    }
-}
-
-// The project environment loader runs the shell too, so the profile
-// environment lives in `util` next to it and is re-exported here.
-#[cfg(target_os = "android")]
-pub use util::shell_env::{AndroidProfileEnvironment, android_profile_environment};
-
-#[cfg(target_os = "android")]
-fn apply_android_profile_environment(env: &mut HashMap<String, String>) {
-    let Some(files_dir) = std::env::var_os("AVM_PREFIX") else {
-        return;
-    };
-    let Some(profile) = android_profile_environment(Path::new(&files_dir)) else {
-        return;
-    };
-    let path_prefix = profile.path_prefix.to_string_lossy().into_owned();
-    // A terminal started with no project environment has no `PATH` of its own,
-    // and the profile's `bin` alone lacks the system commands, so the process
-    // `PATH` is the base.
-    let base_path = env
-        .get("PATH")
-        .cloned()
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    // A launch that already read the profile put it in `PATH`, and the shell
-    // would start with the directory named twice.
-    let path = match base_path {
-        existing if existing.split(':').any(|entry| entry == path_prefix) => existing,
-        existing if !existing.is_empty() => format!("{path_prefix}:{existing}"),
-        _ => path_prefix,
-    };
-    env.insert("PATH".to_string(), path);
-    // The packages keep the RUNPATH they were built with, `/data/data/
-    // com.termux/files/usr/lib`, but the isolated layout leaves their
-    // libraries in the slots, so the loader has to be told where they are.
-    if let Some(library_path) = profile.library_path {
-        env.insert("LD_LIBRARY_PATH".to_string(), library_path);
-    }
-    if let Some(data_dirs) = profile.data_dirs {
-        env.insert("XDG_DATA_DIRS".to_string(), data_dirs);
-    }
-    if let Some(terminfo_dirs) = profile.terminfo_dirs {
-        env.insert("TERMINFO_DIRS".to_string(), terminfo_dirs);
-    }
-    if let Some(shell) = profile.shell {
-        env.insert("SHELL".to_string(), shell.to_string_lossy().into_owned());
-    }
-    if let Some(cert_file) = profile.cert_file {
-        env.insert(
-            "SSL_CERT_FILE".to_string(),
-            cert_file.to_string_lossy().into_owned(),
-        );
-    }
-}
-
-#[cfg(target_os = "android")]
-fn android_system_shell(env: &HashMap<String, String>) -> Option<(String, Option<Vec<String>>)> {
-    // The host names the shell it wants in `SHELL`: the bootstrap's bash, or
-    // the profile's bash once a package has installed one. `login` only exists
-    // to reach the bootstrap's shell from its own `/etc/passwd`, so it is the
-    // fallback, not the first choice.
-    let shell = env
-        .get("SHELL")
-        .cloned()
-        .or_else(|| std::env::var("SHELL").ok());
-    if let Some(shell) = shell {
-        let shell_path = Path::new(&shell);
-        if shell_path.is_file() {
-            return Some((
-                shell_path.to_string_lossy().into_owned(),
-                Some(vec!["-l".to_string()]),
-            ));
-        }
-    }
-    if let Some(prefix) = std::env::var_os("PREFIX") {
-        let login = Path::new(&prefix).join("bin/login");
-        if login.is_file() {
-            return Some((login.to_string_lossy().into_owned(), None));
-        }
-    }
-    None
-}
-
 /// Process-wide flag set by headless hosts (e.g. the eval CLI) that have no
 /// controlling TTY. In such sandboxes PTY allocation and acquiring a
 /// controlling terminal fail with `ENOTTY`, so when this is set terminals run
@@ -277,7 +141,7 @@ struct SelectionAnchor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SelectionSide {
+pub(crate) enum SelectionSide {
     Left,
     Right,
 }
@@ -1251,14 +1115,6 @@ impl TerminalBuilder {
             Err(error) => return Task::ready(Err(error)),
         };
         let fut = async move {
-            #[cfg(target_os = "android")]
-            let working_directory = {
-                wait_for_android_shell_ready();
-                env.remove("LD_LIBRARY_PATH");
-                apply_android_profile_environment(&mut env);
-                working_directory.or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-            };
-
             let (task, completion_tx) = match mode.0 {
                 TerminalModeKind::Interactive => (None, None),
                 TerminalModeKind::InteractiveWithCompletion(completion_tx) => {
@@ -1309,21 +1165,13 @@ impl TerminalBuilder {
 
             let shell_params = match shell.clone() {
                 Shell::System => {
-                    #[cfg(windows)]
-                    {
+                    if cfg!(windows) {
                         Some(ShellParams::new(
                             util::shell::get_windows_system_shell(),
                             None,
                             None,
                         ))
-                    }
-                    #[cfg(target_os = "android")]
-                    {
-                        android_system_shell(&env)
-                            .map(|(program, args)| ShellParams::new(program, args, None))
-                    }
-                    #[cfg(not(any(windows, target_os = "android")))]
-                    {
+                    } else {
                         None
                     }
                 }
@@ -2864,7 +2712,7 @@ impl Terminal {
 
             // Doesn't make sense to scroll the alt screen
             if !self.last_content.mode.contains(Modes::ALT_SCREEN) {
-                let scroll_lines = match self.drag_line_delta(e.position, region) {
+                let scroll_lines = match self.drag_line_delta(e, region) {
                     Some(value) => value,
                     None => return,
                 };
@@ -2877,45 +2725,15 @@ impl Terminal {
         }
     }
 
-    pub fn update_selection_from_handle(
-        &mut self,
-        anchor: Point,
-        anchor_side: SelectionSide,
-        position: GpuiPoint<Pixels>,
-        region: Bounds<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let local_position = position - self.last_content.terminal_bounds.bounds.origin;
-        let (head_point, head_side) = grid_point_and_side(
-            local_position,
-            self.last_content.terminal_bounds,
-            self.last_content.display_offset,
-        );
-        let mut selection = Selection::new(SelectionType::Simple, anchor, anchor_side);
-        selection.update(head_point, head_side);
-        self.selection_phase = SelectionPhase::Selecting;
-        self.events
-            .push_back(InternalEvent::SetSelection(Some(selection)));
-
-        if !self.last_content.mode.contains(Modes::ALT_SCREEN)
-            && let Some(scroll_lines) = self.drag_line_delta(position, region)
-        {
-            self.events
-                .push_back(InternalEvent::Scroll(Scroll::Delta(scroll_lines)));
-        }
-
-        cx.notify();
-    }
-
-    fn drag_line_delta(&self, position: GpuiPoint<Pixels>, region: Bounds<Pixels>) -> Option<i32> {
+    fn drag_line_delta(&self, e: &MouseMoveEvent, region: Bounds<Pixels>) -> Option<i32> {
         let top = region.origin.y;
         let bottom = region.bottom_left().y;
 
-        let scroll_lines = if position.y < top {
-            let scroll_delta = (top - position.y).pow(1.1);
+        let scroll_lines = if e.position.y < top {
+            let scroll_delta = (top - e.position.y).pow(1.1);
             (scroll_delta / self.last_content.terminal_bounds.line_height).ceil() as i32
-        } else if position.y > bottom {
-            let scroll_delta = -((position.y - bottom).pow(1.1));
+        } else if e.position.y > bottom {
+            let scroll_delta = -((e.position.y - bottom).pow(1.1));
             (scroll_delta / self.last_content.terminal_bounds.line_height).floor() as i32
         } else {
             return None;
@@ -3006,36 +2824,6 @@ impl Terminal {
         }
     }
 
-    fn move_cursor_to_point(&mut self, point: Point) {
-        let delta = {
-            let term = self.term.lock();
-            alacritty::cursor_column_delta_on_logical_line(&term, point)
-        };
-        let Some(delta) = delta else {
-            return;
-        };
-        if delta == 0 {
-            return;
-        }
-
-        let sequence = match (
-            delta > 0,
-            self.last_content.mode.contains(Modes::APP_CURSOR),
-        ) {
-            (true, true) => b"\x1bOC".as_slice(),
-            (true, false) => b"\x1b[C".as_slice(),
-            (false, true) => b"\x1bOD".as_slice(),
-            (false, false) => b"\x1b[D".as_slice(),
-        };
-        let steps = delta.unsigned_abs();
-        let mut bytes = Vec::with_capacity(sequence.len().saturating_mul(steps));
-        for _ in 0..steps {
-            bytes.extend_from_slice(sequence);
-        }
-        self.write_to_pty(bytes);
-        self.events.push_back(InternalEvent::SetSelection(None));
-    }
-
     pub fn mouse_up(&mut self, e: &MouseUpEvent, mode: MouseInputMode, cx: &Context<Self>) {
         let setting = TerminalSettings::get_global(cx);
 
@@ -3099,26 +2887,6 @@ impl Terminal {
                 } else if e.modifiers.secondary(cx) {
                     self.events
                         .push_back(InternalEvent::FindHyperlink(position, true));
-                } else if e.button == MouseButton::Left
-                    && e.click_count == 1
-                    && mode == MouseInputMode::ReportToTerminal
-                    && self.mouse_down_position.is_some()
-                    && !self.last_content.mode.contains(Modes::ALT_SCREEN)
-                    && !self.last_content.mode.contains(Modes::VI)
-                    && self.last_content.display_offset == 0
-                    && !e.modifiers.shift
-                    && !e.modifiers.control
-                    && !e.modifiers.platform
-                    && !e.modifiers.function
-                    && e.position.y >= self.last_content.terminal_bounds.bounds.top()
-                    && e.position.y < self.last_content.terminal_bounds.bounds.bottom()
-                {
-                    let point = grid_point(
-                        position,
-                        self.last_content.terminal_bounds,
-                        self.last_content.display_offset,
-                    );
-                    self.move_cursor_to_point(point);
                 }
             }
         }
@@ -4345,151 +4113,6 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn test_click_on_command_line_moves_cursor_left_and_right(cx: &mut TestAppContext) {
-        let terminal = init_terminal_test(cx, b"~ $ echo hello world");
-
-        terminal.update(cx, |terminal, cx| {
-            // Cursor starts at column 20 (right after 'd'). Clicking 'h' (col 9) moves left 11.
-            let h_position = point(px(95.0), px(10.0));
-            left_mouse_down_at(terminal, h_position, cx);
-            left_mouse_up_at(terminal, h_position, cx);
-            assert_eq!(terminal.take_pty_write_log(), vec![b"\x1b[D".repeat(11)]);
-
-            // Simulate the shell updating the cursor to column 9, then click 'w' (col 15).
-            terminal.write_output(b"\x1b[11D", cx);
-            let w_position = point(px(155.0), px(10.0));
-            left_mouse_down_at(terminal, w_position, cx);
-            left_mouse_up_at(terminal, w_position, cx);
-            assert_eq!(terminal.take_pty_write_log(), vec![b"\x1b[C".repeat(6)]);
-
-            // Clicking trailing whitespace far right of 'd' (col 35) clamps to end of command (col 20).
-            let trailing_position = point(px(355.0), px(10.0));
-            left_mouse_down_at(terminal, trailing_position, cx);
-            left_mouse_up_at(terminal, trailing_position, cx);
-            assert_eq!(terminal.take_pty_write_log(), vec![b"\x1b[C".repeat(11)]);
-        });
-    }
-
-    #[gpui::test]
-    async fn test_click_on_command_line_respects_app_cursor_mode(cx: &mut TestAppContext) {
-        let terminal = init_terminal_test(cx, b"\x1b[?1h~ $ echo hello");
-
-        terminal.update(cx, |terminal, cx| {
-            terminal.last_content.mode.insert(Modes::APP_CURSOR);
-            terminal.take_pty_write_log();
-
-            // Cursor starts at col 14; click 'h' at col 9 -> 5 SS3 left arrows.
-            let h_position = point(px(95.0), px(10.0));
-            left_mouse_down_at(terminal, h_position, cx);
-            left_mouse_up_at(terminal, h_position, cx);
-            assert_eq!(terminal.take_pty_write_log(), vec![b"\x1bOD".repeat(5)]);
-
-            // Simulate shell moving left 5 to col 9, click 'o' at col 13 -> 4 SS3 right arrows.
-            terminal.write_output(b"\x1b[5D", cx);
-            let o_position = point(px(135.0), px(10.0));
-            left_mouse_down_at(terminal, o_position, cx);
-            left_mouse_up_at(terminal, o_position, cx);
-            assert_eq!(terminal.take_pty_write_log(), vec![b"\x1bOC".repeat(4)]);
-        });
-    }
-
-    #[gpui::test]
-    async fn test_click_on_other_line_alt_screen_double_click_or_drag_does_not_move_cursor(
-        cx: &mut TestAppContext,
-    ) {
-        let terminal = init_terminal_test(cx, b"previous output\r\n~ $ echo hi");
-
-        terminal.update(cx, |terminal, cx| {
-            // Click on earlier line (row 0) should not emit arrow sequences.
-            left_mouse_down_at(terminal, point(px(25.0), px(10.0)), cx);
-            left_mouse_up_at(terminal, point(px(25.0), px(10.0)), cx);
-            assert!(terminal.take_pty_write_log().is_empty());
-
-            // Double-click on cursor row (row 1) should not move cursor.
-            let double_down = MouseDownEvent {
-                button: MouseButton::Left,
-                position: point(px(45.0), px(30.0)),
-                modifiers: Modifiers::none(),
-                click_count: 2,
-                first_mouse: true,
-            };
-            let double_up = MouseUpEvent {
-                button: MouseButton::Left,
-                position: point(px(45.0), px(30.0)),
-                modifiers: Modifiers::none(),
-                click_count: 2,
-            };
-            terminal.mouse_down(&double_down, MouseInputMode::ReportToTerminal, cx);
-            terminal.mouse_up(&double_up, MouseInputMode::ReportToTerminal, cx);
-            assert!(terminal.take_pty_write_log().is_empty());
-
-            // Deliberate drag on cursor row should select text rather than move cursor.
-            left_mouse_down_at(terminal, point(px(95.0), px(30.0)), cx);
-            left_mouse_drag_to(terminal, point(px(45.0), px(30.0)), cx);
-            left_mouse_up_at(terminal, point(px(45.0), px(30.0)), cx);
-            assert!(terminal.take_pty_write_log().is_empty());
-
-            // Alternate screen active should suppress synthetic cursor movement.
-            terminal.last_content.mode.insert(Modes::ALT_SCREEN);
-            left_mouse_down_at(terminal, point(px(45.0), px(30.0)), cx);
-            left_mouse_up_at(terminal, point(px(45.0), px(30.0)), cx);
-            assert!(terminal.take_pty_write_log().is_empty());
-        });
-    }
-
-    #[gpui::test]
-    async fn test_click_on_wrapped_command_line_moves_cursor_across_wrap(cx: &mut TestAppContext) {
-        let terminal = init_terminal_test(cx, b"");
-
-        terminal.update(cx, |terminal, cx| {
-            let narrow_bounds = TerminalBounds::new(
-                px(20.0),
-                px(10.0),
-                bounds(point(px(0.0), px(0.0)), size(px(100.0), px(400.0))),
-            );
-            {
-                let mut term_lock = terminal.term.lock();
-                alacritty::resize(&mut term_lock, narrow_bounds);
-            }
-            terminal.last_content.terminal_bounds = narrow_bounds;
-            terminal.write_output(b"abcdefghijklm", cx);
-            {
-                let term_lock = terminal.term.lock();
-                terminal.last_content = make_content(&term_lock, &terminal.last_content);
-            }
-            terminal.last_content.terminal_bounds = narrow_bounds;
-            terminal.take_pty_write_log();
-
-            // Row 0 has "abcdefghij" with WRAPLINE, row 1 has "klm" with cursor at col 3 (index 13).
-            // Click 'c' on row 0 col 2 -> 11 Left arrows.
-            let c_position = point(px(25.0), px(10.0));
-            left_mouse_down_at(terminal, c_position, cx);
-            left_mouse_up_at(terminal, c_position, cx);
-            assert_eq!(terminal.take_pty_write_log(), vec![b"\x1b[D".repeat(11)]);
-        });
-    }
-
-    #[gpui::test]
-    async fn test_click_with_wide_characters_counts_logical_steps(cx: &mut TestAppContext) {
-        let terminal = init_terminal_test(cx, "~ $ echo 你好".as_bytes());
-
-        terminal.update(cx, |terminal, cx| {
-            // Line cells: 0..9 = "~ $ echo ", 9..11 = "你" + spacer, 11..13 = "好" + spacer, 13 = cursor.
-            // Clicking primary cell of '你' (col 9) -> 2 Left arrows (past '好' and '你').
-            let wide_primary = point(px(95.0), px(10.0));
-            left_mouse_down_at(terminal, wide_primary, cx);
-            left_mouse_up_at(terminal, wide_primary, cx);
-            assert_eq!(terminal.take_pty_write_log(), vec![b"\x1b[D".repeat(2)]);
-
-            // Clicking trailing spacer cell of '你' (col 10) also moves 2 Left arrows onto '你'.
-            let wide_spacer = point(px(105.0), px(10.0));
-            left_mouse_down_at(terminal, wide_spacer, cx);
-            left_mouse_up_at(terminal, wide_spacer, cx);
-            assert_eq!(terminal.take_pty_write_log(), vec![b"\x1b[D".repeat(2)]);
-        });
-    }
-
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[gpui::test]
     async fn test_local_selection_does_not_paste_primary_selection(cx: &mut TestAppContext) {
@@ -4683,62 +4306,6 @@ mod tests {
                     .iter()
                     .any(|event| matches!(event, InternalEvent::SetSelection(Some(_)))),
                 "shift+click should extend, not re-anchor, an existing selection"
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_update_selection_from_handle(cx: &mut TestAppContext) {
-        let (terminal, cx) = init_terminal_test_with_window(cx, b"alpha beta gamma\r\n");
-        cx.run_until_parked();
-
-        cx.update_window_entity(&terminal, |terminal, window, cx| {
-            let bounds = TerminalBounds::new(
-                px(20.0),
-                px(10.0),
-                bounds(point(px(0.0), px(0.0)), size(px(400.0), px(160.0))),
-            );
-            terminal.set_size(bounds);
-            terminal.sync(MouseInputMode::LocalSelection, window, cx);
-
-            let region = terminal.last_content.terminal_bounds.bounds;
-            terminal.update_selection_from_handle(
-                Point::new(0, 6),
-                SelectionSide::Left,
-                point(px(158.0), px(10.0)),
-                region,
-                cx,
-            );
-            terminal.sync(MouseInputMode::LocalSelection, window, cx);
-            assert_eq!(
-                terminal.last_content.selection_text.as_deref(),
-                Some("beta gamma")
-            );
-
-            terminal.update_selection_from_handle(
-                Point::new(0, 9),
-                SelectionSide::Right,
-                point(px(2.0), px(10.0)),
-                region,
-                cx,
-            );
-            terminal.sync(MouseInputMode::LocalSelection, window, cx);
-            assert_eq!(
-                terminal.last_content.selection_text.as_deref(),
-                Some("alpha beta")
-            );
-
-            terminal.update_selection_from_handle(
-                Point::new(0, 6),
-                SelectionSide::Left,
-                point(px(2.0), px(10.0)),
-                region,
-                cx,
-            );
-            terminal.sync(MouseInputMode::LocalSelection, window, cx);
-            assert_eq!(
-                terminal.last_content.selection_text.as_deref(),
-                Some("alpha ")
             );
         });
     }

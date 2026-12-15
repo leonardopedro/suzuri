@@ -735,48 +735,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "android-activity"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f2a1bb052857d5dd49572219344a7332b31b76405648eabac5bc68978251bcd"
-dependencies = [
- "android-properties",
- "bitflags 2.13.1",
- "cc",
- "jni 0.22.4",
- "libc",
- "log",
- "ndk",
- "ndk-context",
- "ndk-sys",
- "num_enum",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "android-properties"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
-
-[[package]]
-name = "android_log-sys"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
-
-[[package]]
-name = "android_logger"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbb4e440d04be07da1f1bf44fb4495ebd58669372fe0cffa6e48595ac5bd88a3"
-dependencies = [
- "android_log-sys",
- "env_filter",
- "log",
-]
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7701,25 +7659,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui_android"
-version = "0.1.0"
-dependencies = [
- "android-activity",
- "android_logger",
- "anyhow",
- "futures 0.3.34",
- "gpui",
- "gpui_wgpu",
- "libc",
- "log",
- "ndk",
- "ndk-sys",
- "parking_lot",
- "raw-window-handle",
- "uuid",
-]
-
-[[package]]
 name = "gpui_apple"
 version = "0.1.0"
 dependencies = [
@@ -7880,7 +7819,6 @@ dependencies = [
  "console_error_panic_hook",
  "criterion",
  "gpui",
- "gpui_android",
  "gpui_ios",
  "gpui_linux",
  "gpui_macos",
@@ -11124,9 +11062,7 @@ dependencies = [
  "semver",
  "settings",
  "suzuri_recovery",
- "task",
  "tempfile",
- "terminal_view",
  "text",
  "theme",
  "theme_settings",
@@ -11135,7 +11071,6 @@ dependencies = [
  "ui",
  "urlencoding",
  "util",
- "wayland_view",
  "workspace",
  "zed_actions",
  "zlog",
@@ -11875,7 +11810,6 @@ dependencies = [
  "log",
  "ndk-sys",
  "num_enum",
- "raw-window-handle",
  "thiserror 1.0.69",
 ]
 
@@ -12996,6 +12930,8 @@ dependencies = [
 [[package]]
 name = "openssl-probe"
 version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openssl-sys"
@@ -18434,21 +18370,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "suzuri_android"
-version = "0.1.0"
-dependencies = [
- "android-activity",
- "anyhow",
- "futures 0.3.34",
- "gpui_android",
- "jni 0.22.4",
- "log",
- "rustls-platform-verifier",
- "util",
- "zed",
-]
-
-[[package]]
 name = "suzuri_disk_changes"
 version = "0.1.0"
 dependencies = [
@@ -19161,11 +19082,9 @@ dependencies = [
  "itertools 0.14.0",
  "language",
  "log",
- "math_render",
  "menu",
  "pretty_assertions",
  "project",
- "pulldown-cmark 0.13.6",
  "regex",
  "release_channel",
  "remote",
@@ -21636,21 +21555,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wayland_view"
-version = "0.1.0"
-dependencies = [
- "async-channel 2.5.0",
- "gpui",
- "image",
- "libc",
- "log",
- "smallvec",
- "ui",
- "util",
- "workspace",
-]
-
-[[package]]
 name = "web-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23851,7 +23755,6 @@ dependencies = [
  "telemetry",
  "telemetry_events",
  "tempfile",
- "terminal",
  "terminal_view",
  "theme",
  "theme_extension",
@@ -23873,7 +23776,6 @@ dependencies = [
  "vim",
  "vim_mode_setting",
  "watch",
- "wayland_view",
  "web_search",
  "web_search_providers",
  "which_key",

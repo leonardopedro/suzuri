@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use collections::HashMap;
 use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{
-    AnyElement, App, AvailableSpace, ClickEvent, Context, DispatchPhase, Element, Entity,
-    LongPressEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent,
-    MousePressureEvent, MouseUpEvent, ParentElement, Pixels, PressureStage, ScrollDelta,
-    ScrollEvent, TouchDragEvent, TouchPhase, Window, anchored, deferred, point, px,
+    AnyElement, App, AvailableSpace, ClickEvent, Context, DispatchPhase, Element, MouseButton,
+    MouseClickEvent, MouseDownEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+    ParentElement, Pixels, PressureStage, ScrollDelta, ScrollEvent, Window, anchored, deferred,
+    point, px,
 };
 use multi_buffer::MultiBufferRow;
 use project::DisableAiSettings;
@@ -16,15 +16,12 @@ use sum_tree::Bias;
 use text::SelectionGoal;
 use util::{RangeExt, debug_panic};
 
-use super::{
-    EditorElement, EditorLayout, LineNumberLayout, PositionMap, SelectionHandleGeometry,
-    SelectionHandleSide, SplitSide,
-};
+use super::{EditorElement, EditorLayout, LineNumberLayout, PositionMap, SplitSide};
 use crate::{
     CURSORS_VISIBLE_FOR, ColumnarMode, DisplayDiffHunk, DisplayPoint, DisplayRow, Editor,
-    EditorSelectionHandleDrag, EditorSettings, EditorSnapshot, GutterHoverButton, HoveredCursor,
-    JumpData, PhantomDiffReviewIndicator, SelectPhase, Selection, SelectionDragState,
-    SelectionEffects, display_map::ToDisplayPoint, editor_settings::DoubleClickInMultibuffer,
+    EditorSettings, EditorSnapshot, GutterHoverButton, HoveredCursor, JumpData,
+    PhantomDiffReviewIndicator, SelectPhase, Selection, SelectionDragState,
+    display_map::ToDisplayPoint, editor_settings::DoubleClickInMultibuffer,
     hover_popover::hover_at, inlays::inlay_hints::HintTarget, mouse_context_menu,
     scroll::ScrollPixelOffset,
 };
@@ -361,7 +358,6 @@ impl EditorElement {
         }
 
         self.paint_scroll_wheel_listener(layout, window, cx);
-        let selection_handles = layout.selection_handles;
 
         window.on_mouse_event({
             let position_map = layout.position_map.clone();
@@ -371,44 +367,23 @@ impl EditorElement {
             move |event: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     match event.button {
-                        MouseButton::Left => {
-                            if !window.default_prevented()
-                                && let Some(handle) = selection_handles.hit_test(event.position)
-                            {
-                                let started = editor.update(cx, |editor, cx| {
-                                    Self::begin_selection_handle_drag(
-                                        editor,
-                                        handle,
-                                        event.position,
-                                        true,
-                                        window,
-                                        cx,
-                                    )
-                                });
-                                if started {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                    return;
-                                }
-                            }
-                            editor.update(cx, |editor, cx| {
-                                let pending_mouse_down = editor
-                                    .pending_mouse_down
-                                    .get_or_insert_with(Default::default)
-                                    .clone();
+                        MouseButton::Left => editor.update(cx, |editor, cx| {
+                            let pending_mouse_down = editor
+                                .pending_mouse_down
+                                .get_or_insert_with(Default::default)
+                                .clone();
 
-                                *pending_mouse_down.borrow_mut() = Some(event.clone());
+                            *pending_mouse_down.borrow_mut() = Some(event.clone());
 
-                                Self::mouse_left_down(
-                                    editor,
-                                    event,
-                                    &position_map,
-                                    line_numbers.as_ref(),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
+                            Self::mouse_left_down(
+                                editor,
+                                event,
+                                &position_map,
+                                line_numbers.as_ref(),
+                                window,
+                                cx,
+                            );
+                        }),
                         MouseButton::Right => editor.update(cx, |editor, cx| {
                             Self::mouse_right_down(editor, event, &position_map, window, cx);
                         }),
@@ -427,30 +402,6 @@ impl EditorElement {
 
             move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
-                    let handled_handle_drag = event.button == MouseButton::Left
-                        && editor.update(cx, |editor, cx| {
-                            if editor
-                                .selection_handle_drag
-                                .is_some_and(|drag| drag.from_mouse)
-                            {
-                                editor.selection_handle_drag = None;
-                                Self::end_selection_handle_drag(
-                                    editor,
-                                    true,
-                                    event.position,
-                                    &position_map,
-                                    window,
-                                    cx,
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    if handled_handle_drag {
-                        cx.stop_propagation();
-                        return;
-                    }
                     editor.update(cx, |editor, cx| {
                         Self::mouse_up(editor, event, &position_map, window, cx)
                     });
@@ -512,28 +463,6 @@ impl EditorElement {
 
             move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
-                    let handled_handle_drag = event.pressed_button == Some(MouseButton::Left)
-                        && editor.update(cx, |editor, cx| {
-                            if editor
-                                .selection_handle_drag
-                                .is_some_and(|drag| drag.from_mouse)
-                            {
-                                Self::update_selection_handle_drag(
-                                    editor,
-                                    event.position,
-                                    &position_map,
-                                    window,
-                                    cx,
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    if handled_handle_drag {
-                        cx.stop_propagation();
-                        return;
-                    }
                     editor.update(cx, |editor, cx| {
                         if editor.hover_state.focused(window, cx) {
                             return;
@@ -546,100 +475,6 @@ impl EditorElement {
 
                         Self::mouse_moved(editor, event, &position_map, split_side, window, cx)
                     });
-                }
-            }
-        });
-
-        window.on_mouse_event({
-            let position_map = layout.position_map.clone();
-            let editor = self.editor.clone();
-
-            move |event: &LongPressEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    Self::long_press(&editor, event, &position_map, window, cx);
-                }
-            }
-        });
-
-        window.on_mouse_event({
-            let position_map = layout.position_map.clone();
-            let editor = self.editor.clone();
-
-            move |event: &TouchDragEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble {
-                    return;
-                }
-                match event.phase {
-                    TouchPhase::Started => {
-                        if window.default_prevented() {
-                            return;
-                        }
-                        let Some(handle) = selection_handles.hit_test(event.start_position) else {
-                            return;
-                        };
-                        let started = editor.update(cx, |editor, cx| {
-                            Self::begin_selection_handle_drag(
-                                editor,
-                                handle,
-                                event.start_position,
-                                false,
-                                window,
-                                cx,
-                            )
-                        });
-                        if started {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        }
-                    }
-                    TouchPhase::Moved => {
-                        let is_dragging = editor
-                            .read(cx)
-                            .selection_handle_drag
-                            .is_some_and(|drag| !drag.from_mouse);
-                        if !is_dragging {
-                            return;
-                        }
-                        editor.update(cx, |editor, cx| {
-                            Self::update_selection_handle_drag(
-                                editor,
-                                event.position,
-                                &position_map,
-                                window,
-                                cx,
-                            );
-                        });
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                    TouchPhase::Ended | TouchPhase::Cancelled => {
-                        let was_dragging = editor.update(cx, |editor, _| {
-                            if editor
-                                .selection_handle_drag
-                                .is_some_and(|drag| !drag.from_mouse)
-                            {
-                                editor.selection_handle_drag = None;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        if !was_dragging {
-                            return;
-                        }
-                        editor.update(cx, |editor, cx| {
-                            Self::end_selection_handle_drag(
-                                editor,
-                                event.phase == TouchPhase::Ended,
-                                event.position,
-                                &position_map,
-                                window,
-                                cx,
-                            );
-                        });
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
                 }
             }
         });
@@ -743,7 +578,6 @@ impl EditorElement {
         if window.default_prevented() {
             return;
         }
-        editor.touch_selection_handles_visible = false;
 
         let text_hitbox = &position_map.text_hitbox;
         let gutter_hitbox = &position_map.gutter_hitbox;
@@ -1215,8 +1049,44 @@ impl EditorElement {
 
         let point_for_position = position_map.point_for_position(event.position);
         let text_hitbox = &position_map.text_hitbox;
-        let scroll_delta =
-            Self::drag_scroll_delta(editor, event.position, position_map, window, cx);
+
+        let scroll_delta = {
+            let text_bounds = text_hitbox.bounds;
+            let mut scroll_delta = gpui::Point::<f32>::default();
+            let vertical_margin = position_map.line_height.min(text_bounds.size.height / 3.0);
+            let top = text_bounds.origin.y + vertical_margin;
+            let bottom = text_bounds.bottom_left().y - vertical_margin;
+            if event.position.y < top {
+                scroll_delta.y = -scale_vertical_mouse_autoscroll_delta(top - event.position.y);
+            }
+            if event.position.y > bottom {
+                scroll_delta.y = scale_vertical_mouse_autoscroll_delta(event.position.y - bottom);
+            }
+
+            // We need horizontal width of text
+            let style = editor.style.clone().unwrap_or_default();
+            let font_id = window.text_system().resolve_font(&style.text.font());
+            let font_size = style.text.font_size.to_pixels(window.rem_size());
+            let em_width = window
+                .text_system()
+                .em_width(font_id, font_size)
+                .unwrap_or(font_size);
+
+            let scroll_margin_x = EditorSettings::get_global(cx).horizontal_scroll_margin;
+
+            let scroll_space: Pixels = scroll_margin_x * em_width;
+
+            let left = text_bounds.origin.x + scroll_space;
+            let right = text_bounds.top_right().x - scroll_space;
+
+            if event.position.x < left {
+                scroll_delta.x = -scale_horizontal_mouse_autoscroll_delta(left - event.position.x);
+            }
+            if event.position.x > right {
+                scroll_delta.x = scale_horizontal_mouse_autoscroll_delta(event.position.x - right);
+            }
+            scroll_delta
+        };
 
         if !editor.has_pending_selection() {
             let drop_anchor = position_map
@@ -1298,253 +1168,6 @@ impl EditorElement {
         }
     }
 
-    fn drag_scroll_delta(
-        editor: &Editor,
-        position: gpui::Point<Pixels>,
-        position_map: &PositionMap,
-        window: &mut Window,
-        cx: &App,
-    ) -> gpui::Point<f32> {
-        let text_bounds = position_map.text_hitbox.bounds;
-        let mut scroll_delta = gpui::Point::<f32>::default();
-        let vertical_margin = position_map.line_height.min(text_bounds.size.height / 3.0);
-        let top = text_bounds.origin.y + vertical_margin;
-        let bottom = text_bounds.bottom_left().y - vertical_margin;
-        if position.y < top {
-            scroll_delta.y = -scale_vertical_mouse_autoscroll_delta(top - position.y);
-        }
-        if position.y > bottom {
-            scroll_delta.y = scale_vertical_mouse_autoscroll_delta(position.y - bottom);
-        }
-
-        let style = editor.style.clone().unwrap_or_default();
-        let font_id = window.text_system().resolve_font(&style.text.font());
-        let font_size = style.text.font_size.to_pixels(window.rem_size());
-        let em_width = window
-            .text_system()
-            .em_width(font_id, font_size)
-            .unwrap_or(font_size);
-
-        let scroll_margin_x = EditorSettings::get_global(cx).horizontal_scroll_margin;
-        let scroll_space: Pixels = scroll_margin_x * em_width;
-
-        let left = text_bounds.origin.x + scroll_space;
-        let right = text_bounds.top_right().x - scroll_space;
-
-        if position.x < left {
-            scroll_delta.x = -scale_horizontal_mouse_autoscroll_delta(left - position.x);
-        }
-        if position.x > right {
-            scroll_delta.x = scale_horizontal_mouse_autoscroll_delta(position.x - right);
-        }
-        scroll_delta
-    }
-
-    fn begin_selection_handle_drag(
-        editor: &mut Editor,
-        handle: SelectionHandleGeometry,
-        pointer_position: gpui::Point<Pixels>,
-        from_mouse: bool,
-        window: &mut Window,
-        cx: &mut Context<Editor>,
-    ) -> bool {
-        let newest = *editor.selections.newest_anchor();
-        if newest.start == newest.end {
-            return false;
-        }
-        let fixed_anchor = match handle.side {
-            SelectionHandleSide::Start => newest.end,
-            SelectionHandleSide::End => newest.start,
-        };
-        let suppress_text_input = !editor.is_focused(window);
-        editor.dismiss_mouse_context_menu(window, cx);
-        editor.selection_drag_state = SelectionDragState::None;
-        editor.touch_selection_handles_visible = true;
-        editor.selection_handle_drag = Some(EditorSelectionHandleDrag {
-            fixed_anchor,
-            grab_offset: handle.line_center - pointer_position,
-            from_mouse,
-            suppress_text_input,
-        });
-        cx.notify();
-        true
-    }
-
-    fn update_selection_handle_drag(
-        editor: &mut Editor,
-        pointer_position: gpui::Point<Pixels>,
-        position_map: &PositionMap,
-        window: &mut Window,
-        cx: &mut Context<Editor>,
-    ) {
-        let Some(drag) = editor.selection_handle_drag else {
-            return;
-        };
-        let target_position = pointer_position + drag.grab_offset;
-        let point_for_position = position_map.point_for_position(target_position);
-        let dragged_anchor = position_map
-            .snapshot
-            .display_point_to_anchor(point_for_position.nearest_valid, Bias::Left);
-        let buffer_snapshot = position_map.snapshot.buffer_snapshot();
-        let range = if dragged_anchor
-            .cmp(&drag.fixed_anchor, buffer_snapshot)
-            .is_lt()
-        {
-            dragged_anchor..drag.fixed_anchor
-        } else {
-            drag.fixed_anchor..dragged_anchor
-        };
-        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select_anchor_ranges([range]);
-        });
-        let scroll_delta = Self::drag_scroll_delta(editor, target_position, position_map, window, cx);
-        if scroll_delta != gpui::Point::default() {
-            editor.apply_scroll_delta(scroll_delta, window, cx);
-        }
-    }
-
-    fn end_selection_handle_drag(
-        editor: &mut Editor,
-        deploy_menu: bool,
-        fallback_position: gpui::Point<Pixels>,
-        position_map: &PositionMap,
-        window: &mut Window,
-        cx: &mut Context<Editor>,
-    ) {
-        cx.notify();
-        if !deploy_menu {
-            return;
-        }
-        let snapshot = editor.display_snapshot(cx);
-        let selection = editor.selections.newest_display(&snapshot);
-        if selection.is_empty() {
-            return;
-        }
-        let menu_position = editor
-            .display_to_pixel_point(selection.end, &position_map.snapshot, window, cx)
-            .map(|point_in_editor| {
-                position_map.content_origin
-                    + point_in_editor
-                    + point(px(0.0), position_map.line_height + px(24.0))
-            })
-            .unwrap_or_else(|| {
-                fallback_position + point(px(0.0), position_map.line_height + px(24.0))
-            });
-        mouse_context_menu::deploy_context_menu(
-            editor,
-            Some(menu_position),
-            selection.start,
-            window,
-            cx,
-        );
-    }
-
-    fn long_press(
-        editor_entity: &Entity<Editor>,
-        event: &LongPressEvent,
-        position_map: &PositionMap,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        match event.phase {
-            TouchPhase::Started => {
-                if window.default_prevented() || !position_map.text_hitbox.is_hovered(window) {
-                    return;
-                }
-                let point_for_position = position_map.point_for_position(event.start_position);
-                editor_entity.update(cx, |editor, cx| {
-                    window.focus(&editor.focus_handle, cx);
-                    editor.dismiss_mouse_context_menu(window, cx);
-                    editor.selection_drag_state = SelectionDragState::None;
-                    editor.touch_selection_handles_visible = true;
-                    editor.long_press_char_selection = false;
-                    editor.select(
-                        SelectPhase::Begin {
-                            position: point_for_position.nearest_valid,
-                            add: false,
-                            click_count: 2,
-                        },
-                        window,
-                        cx,
-                    );
-                });
-                window.capture_long_press(editor_entity);
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-            TouchPhase::Moved => {
-                if !window.has_long_press_capture(editor_entity) {
-                    return;
-                }
-                let start_point = position_map.point_for_position(event.start_position);
-                let current_point = position_map.point_for_position(event.position);
-                let scroll_delta = Self::drag_scroll_delta(
-                    &editor_entity.read(cx),
-                    event.position,
-                    position_map,
-                    window,
-                    cx,
-                );
-                let moved_beyond_word_threshold =
-                    (event.position - event.start_position).magnitude() > 4.0;
-                editor_entity.update(cx, |editor, cx| {
-                    if !editor.long_press_char_selection && moved_beyond_word_threshold {
-                        editor.long_press_char_selection = true;
-                        editor.select(
-                            SelectPhase::Begin {
-                                position: start_point.nearest_valid,
-                                add: false,
-                                click_count: 1,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                    if editor.has_pending_selection() && !editor.has_autoscroll_request() {
-                        editor.select(
-                            SelectPhase::Update {
-                                position: current_point.nearest_valid,
-                                goal_column: current_point.exact_unclipped.column(),
-                                scroll_delta,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                });
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
-                if !window.has_long_press_capture(editor_entity) {
-                    return;
-                }
-                editor_entity.update(cx, |editor, cx| {
-                    if editor.has_pending_selection() {
-                        editor.select(SelectPhase::End, window, cx);
-                    }
-                    editor.long_press_char_selection = false;
-                    if event.phase == TouchPhase::Ended {
-                        let selection = editor
-                            .selections
-                            .newest_display(&editor.display_snapshot(cx));
-                        let menu_position = event.position
-                            + point(px(0.0), position_map.line_height + px(24.0));
-                        mouse_context_menu::deploy_context_menu(
-                            editor,
-                            Some(menu_position),
-                            selection.start,
-                            window,
-                            cx,
-                        );
-                    }
-                });
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-        }
-    }
-
     fn update_visible_cursor(
         editor: &mut Editor,
         point: DisplayPoint,
@@ -1613,7 +1236,7 @@ mod tests {
         SelectionEffects, editor_tests::init_test, scroll::Autoscroll,
         test::editor_test_context::EditorTestContext,
     };
-    use gpui::{AppContext as _, Modifiers, TestAppContext};
+    use gpui::{Modifiers, TestAppContext};
 
     #[gpui::test]
     async fn test_mouse_drag_preserves_pending_sticky_header_autoscroll(cx: &mut TestAppContext) {
@@ -1694,118 +1317,5 @@ mod tests {
             );
             assert!(editor.has_autoscroll_request());
         });
-    }
-
-    #[gpui::test]
-    async fn test_selection_handle_touch_drag(cx: &mut TestAppContext) {
-        init_test(cx, |_| {});
-        let mut cx = EditorTestContext::new(cx).await;
-
-        cx.set_state(indoc::indoc! {"
-            alpha ˇbeta gamma delta
-            second line
-        "});
-        cx.run_until_parked();
-
-        let beta_center = cx.update_editor(|editor, window, cx| {
-            let position_map = editor.last_position_map.as_ref().unwrap().clone();
-            let snapshot = position_map.snapshot.clone();
-            let char_width = position_map.em_advance;
-            let point_in_editor = editor
-                .display_to_pixel_point(DisplayPoint::new(DisplayRow(0), 7), &snapshot, window, cx)
-                .unwrap();
-            position_map.content_origin
-                + point_in_editor
-                + point(char_width * 0.5, position_map.line_height * 0.5)
-        });
-
-        let dispatch_touch =
-            |cx: &mut EditorTestContext, id: u64, phase: TouchPhase, position: gpui::Point<Pixels>| {
-                let window_handle = cx.window;
-                cx.cx.update_window(window_handle, |_, window, cx| {
-                    window.dispatch_event(
-                        gpui::PlatformInput::Touch(gpui::TouchEvent {
-                            id: gpui::TouchId(id),
-                            phase,
-                            position,
-                            predicted_position: None,
-                            force: None,
-                        }),
-                        cx,
-                    );
-                })
-                .unwrap();
-            };
-
-        dispatch_touch(&mut cx, 1, TouchPhase::Started, beta_center);
-        cx.executor().advance_clock(Duration::from_millis(550));
-        cx.run_until_parked();
-        dispatch_touch(&mut cx, 1, TouchPhase::Ended, beta_center);
-        cx.run_until_parked();
-
-        let (selected_after_long_press, start_handle, end_handle, char_width) =
-            cx.update_editor(|editor, _window, cx| {
-                let range = editor
-                    .selections
-                    .newest_display(&editor.display_snapshot(cx));
-                let handles = editor.last_selection_handles;
-                let char_width = editor.last_position_map.as_ref().unwrap().em_advance;
-                (range, handles.start, handles.end, char_width)
-            });
-        assert_eq!(selected_after_long_press.start, DisplayPoint::new(DisplayRow(0), 6));
-        assert_eq!(selected_after_long_press.end, DisplayPoint::new(DisplayRow(0), 10));
-        let start_handle = start_handle.expect("expected start selection handle");
-        let end_handle = end_handle.expect("expected end selection handle");
-
-        let end_drag_start = end_handle.bulb_center;
-        let end_drag_target = end_drag_start + point(char_width * 6.0, Pixels::ZERO);
-        dispatch_touch(&mut cx, 2, TouchPhase::Started, end_drag_start);
-        dispatch_touch(&mut cx, 2, TouchPhase::Moved, end_drag_target);
-        dispatch_touch(&mut cx, 2, TouchPhase::Ended, end_drag_target);
-        cx.run_until_parked();
-
-        let (selected_after_end_drag, updated_start_handle) =
-            cx.update_editor(|editor, _window, cx| {
-                let range = editor
-                    .selections
-                    .newest_display(&editor.display_snapshot(cx));
-                (range, editor.last_selection_handles.start)
-            });
-        assert_eq!(selected_after_end_drag.start, DisplayPoint::new(DisplayRow(0), 6));
-        assert_eq!(selected_after_end_drag.end, DisplayPoint::new(DisplayRow(0), 16));
-
-        let start_handle = updated_start_handle.unwrap_or(start_handle);
-        let start_drag_start = start_handle.bulb_center;
-        let start_drag_target = start_drag_start - point(char_width * 6.0, Pixels::ZERO);
-        dispatch_touch(&mut cx, 3, TouchPhase::Started, start_drag_start);
-        dispatch_touch(&mut cx, 3, TouchPhase::Moved, start_drag_target);
-        dispatch_touch(&mut cx, 3, TouchPhase::Ended, start_drag_target);
-        cx.run_until_parked();
-
-        let (selected_after_start_drag, updated_end_handle) =
-            cx.update_editor(|editor, _window, cx| {
-                let range = editor
-                    .selections
-                    .newest_display(&editor.display_snapshot(cx));
-                (range, editor.last_selection_handles.end)
-            });
-        assert_eq!(selected_after_start_drag.start, DisplayPoint::new(DisplayRow(0), 0));
-        assert_eq!(selected_after_start_drag.end, DisplayPoint::new(DisplayRow(0), 16));
-
-        let end_handle = updated_end_handle.expect("expected end handle after start drag");
-        let cross_start = end_handle.bulb_center;
-        let cross_target = cross_start - point(char_width * 13.0, Pixels::ZERO);
-        dispatch_touch(&mut cx, 4, TouchPhase::Started, cross_start);
-        dispatch_touch(&mut cx, 4, TouchPhase::Moved, cross_target);
-        dispatch_touch(&mut cx, 4, TouchPhase::Ended, cross_target);
-        cx.run_until_parked();
-
-        let selected_after_cross = cx.update_editor(|editor, _window, cx| {
-            editor
-                .selections
-                .newest_display(&editor.display_snapshot(cx))
-        });
-        assert_eq!(selected_after_cross.start, DisplayPoint::new(DisplayRow(0), 0));
-        assert_eq!(selected_after_cross.end, DisplayPoint::new(DisplayRow(0), 3));
     }
 }

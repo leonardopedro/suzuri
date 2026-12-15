@@ -109,8 +109,7 @@ pub use editor_settings::{
 };
 pub use element::{
     CursorLayout, EditorElement, HighlightedRange, HighlightedRangeLine, PointForPosition,
-    SelectionHandleGeometry, SelectionHandleSide, SelectionHandles, file_status_label_color,
-    render_breadcrumb_text,
+    file_status_label_color, render_breadcrumb_text,
 };
 pub use git::blame::{BlameRenderer, GitBlame, MAX_RELATIVE_TIMESTAMP};
 pub use git::{
@@ -964,14 +963,6 @@ enum SelectionDragState {
     },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct EditorSelectionHandleDrag {
-    pub(crate) fixed_anchor: Anchor,
-    pub(crate) grab_offset: gpui::Point<Pixels>,
-    pub(crate) from_mouse: bool,
-    pub(crate) suppress_text_input: bool,
-}
-
 enum ColumnarSelectionState {
     FromMouse {
         selection_tail: Anchor,
@@ -1268,10 +1259,6 @@ pub struct Editor {
     number_deleted_lines: bool,
 
     selection_drag_state: SelectionDragState,
-    pub(crate) selection_handle_drag: Option<EditorSelectionHandleDrag>,
-    pub(crate) last_selection_handles: SelectionHandles,
-    pub(crate) touch_selection_handles_visible: bool,
-    pub(crate) long_press_char_selection: bool,
     colors: Option<LspColorData>,
     code_lens: Option<CodeLensState>,
     post_scroll_update: Task<()>,
@@ -2660,10 +2647,6 @@ impl Editor {
             change_list: ChangeList::new(),
             mode,
             selection_drag_state: SelectionDragState::None,
-            selection_handle_drag: None,
-            last_selection_handles: SelectionHandles::default(),
-            touch_selection_handles_visible: false,
-            long_press_char_selection: false,
             folding_newlines: Task::ready(()),
             lookup_key: None,
             select_next_options: None,
@@ -3829,19 +3812,6 @@ impl Editor {
 
     pub fn has_mouse_context_menu(&self) -> bool {
         self.mouse_context_menu.is_some()
-    }
-
-    pub(crate) fn dismiss_mouse_context_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.mouse_context_menu.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn shows_selection_handles(&self, window: &Window) -> bool {
-        (cfg!(target_os = "android") || self.touch_selection_handles_visible)
-            && (self.is_focused(window)
-                || self.has_mouse_context_menu()
-                || self.selection_handle_drag.is_some())
     }
 
     fn refresh_document_highlights(&mut self, cx: &mut Context<Self>) -> Option<()> {

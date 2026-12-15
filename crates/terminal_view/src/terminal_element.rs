@@ -1,17 +1,13 @@
 use collections::HashMap;
-use editor::{
-    CursorLayout, EditorSettings, HighlightedRange, HighlightedRangeLine, SelectionHandleGeometry,
-    SelectionHandleSide, SelectionHandles,
-};
+use editor::{CursorLayout, EditorSettings, HighlightedRange, HighlightedRangeLine};
 use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element,
     ElementId, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
     HighlightStyle, Hitbox, Hsla, InputHandler, InteractiveElement, Interactivity, IntoElement,
-    LayoutId, Length, LongPressEvent, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point as GpuiPoint,
-    StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, TextStyle, TouchDragEvent,
-    TouchPhase, UTF16Selection, UnderlineStyle, WeakEntity, WhiteSpace, Window, div, fill, point,
-    px, relative, size,
+    LayoutId, Length, ModifiersChangedEvent, MouseButton, MouseMoveEvent, Pixels,
+    Point as GpuiPoint, StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, TextStyle,
+    UTF16Selection, UnderlineStyle, WeakEntity, WhiteSpace, Window, div, fill, point, px, relative,
+    size,
 };
 use itertools::Itertools;
 use language::CursorShape as EditorCursorShape;
@@ -19,9 +15,9 @@ use settings::Settings;
 use std::time::Instant;
 use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
-    Range, SelectionSide, Terminal, TerminalBounds,
+    Range, Terminal, TerminalBounds,
     is_app_chosen_exact_color as terminal_is_app_chosen_exact_color, is_default_background_color,
-    terminal_settings::{MathMode, TerminalSettings},
+    terminal_settings::TerminalSettings,
 };
 use theme::{ActiveTheme, Theme};
 use theme_settings::ThemeSettings;
@@ -33,10 +29,7 @@ use workspace::Workspace;
 use std::mem;
 use std::{fmt::Debug, rc::Rc};
 
-use crate::{
-    BlockContext, BlockProperties, ContentMode, MathCompletionState, TerminalMode, TerminalView,
-    terminal_markdown,
-};
+use crate::{BlockContext, BlockProperties, ContentMode, TerminalMode, TerminalView};
 
 /// The information generated during layout that is necessary for painting.
 pub struct LayoutState {
@@ -52,53 +45,8 @@ pub struct LayoutState {
     display_offset: usize,
     hyperlink_tooltip: Option<AnyElement>,
     block_below_cursor_element: Option<AnyElement>,
-    /// Rendered fenced markdown blocks and formulas, painted over their rows.
-    markdown_overlays: Vec<RowOverlay>,
-    /// Screen rows a selection runs across, which show their source instead of
-    /// the overlay that would cover them.
-    selection_lines: Option<(i32, i32)>,
-    /// The commands offered for the formula being typed at the prompt.
-    math_completion_popup: Option<AnyElement>,
-    /// Where each screen row sits, including rows a formula made taller.
-    row_tops: terminal_markdown::RowTops,
     base_text_style: TextStyle,
     content_mode: ContentMode,
-}
-
-/// A rendered overlay and the screen rows it hides.
-struct RowOverlay {
-    bounds: Bounds<Pixels>,
-    lines: (i32, i32),
-    element: AnyElement,
-}
-
-impl LayoutState {
-    /// The origin one line of text expects, moved to where the row actually is
-    /// once the taller rows around it pushed it up.
-    fn text_row_origin(&self, origin: GpuiPoint<Pixels>, line: i32) -> GpuiPoint<Pixels> {
-        origin
-            + point(
-                px(0.),
-                self.row_tops.text_offset(line)
-                    - px(line as f32 * f32::from(self.dimensions.line_height)),
-            )
-    }
-
-    /// The origin a full row box expects, moved to where the row actually is.
-    /// The caller pairs this with a `dimensions` whose line height is the row's
-    /// own, so backgrounds cover the grown row instead of leaving a gap.
-    fn box_row_origin(
-        &self,
-        origin: GpuiPoint<Pixels>,
-        line: i32,
-        row_height: Pixels,
-    ) -> GpuiPoint<Pixels> {
-        origin
-            + point(
-                px(0.),
-                self.row_tops.top_offset(line) - px(line as f32 * f32::from(row_height)),
-            )
-    }
 }
 
 /// Helper struct for converting terminal cursor points to displayed cursor points.
@@ -288,10 +236,6 @@ pub struct LayoutRect {
 }
 
 impl LayoutRect {
-    fn line(&self) -> i32 {
-        self.point.line
-    }
-
     fn new(point: LayoutPoint, num_of_cells: usize, color: Hsla) -> LayoutRect {
         LayoutRect {
             point,
@@ -700,13 +644,12 @@ impl TerminalElement {
     fn cursor_position(
         cursor_point: DisplayCursor,
         size: TerminalBounds,
-        rows: &terminal_markdown::RowTops,
     ) -> Option<GpuiPoint<Pixels>> {
         if cursor_point.line() < size.num_lines() as i32 {
             // When on pixel boundaries round the origin down
             Some(point(
                 (cursor_point.col() as f32 * size.cell_width()).floor(),
-                rows.text_offset(cursor_point.line()).floor(),
+                (cursor_point.line() as f32 * size.line_height()).floor(),
             ))
         } else {
             None
@@ -1029,21 +972,15 @@ impl TerminalElement {
             let terminal_view = terminal_view.clone();
 
             move |e, window, cx| {
-                if window.default_prevented() {
-                    return;
-                }
                 window.focus(&focus, cx);
 
-                terminal_view.update(cx, |terminal_view, _| {
-                    terminal_view.touch_selection_handles_visible = false;
-                });
-                let mut adjusted_event = e.clone();
-                adjusted_event.position = TerminalElement::adjust_for_scroll_top(
-                    adjusted_event.position,
-                    &terminal_view,
-                    cx,
-                );
+                let view = terminal_view.read(cx);
+                let scroll_top = view.scroll_top;
                 terminal.update(cx, |terminal, cx| {
+                    let mut adjusted_event = e.clone();
+                    if scroll_top > Pixels::ZERO {
+                        adjusted_event.position.y += scroll_top;
+                    }
                     terminal.mouse_down(&adjusted_event, mouse_input_mode, cx);
                     cx.notify();
                 })
@@ -1054,7 +991,6 @@ impl TerminalElement {
             let terminal = self.terminal.clone();
             let hitbox = hitbox.clone();
             let focus = focus.clone();
-            let terminal_view = terminal_view.clone();
             move |e: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -1063,14 +999,13 @@ impl TerminalElement {
                 if e.pressed_button.is_some() && !cx.has_active_drag() && focus.is_focused(window) {
                     let hovered = hitbox.is_hovered(window);
 
+                    let scroll_top = terminal_view.read(cx).scroll_top;
                     terminal.update(cx, |terminal, cx| {
                         if terminal.selection_started() || hovered {
                             let mut adjusted_event = e.clone();
-                            adjusted_event.position = TerminalElement::adjust_for_scroll_top(
-                                adjusted_event.position,
-                                &terminal_view,
-                                cx,
-                            );
+                            if scroll_top > Pixels::ZERO {
+                                adjusted_event.position.y += scroll_top;
+                            }
                             terminal.mouse_drag(
                                 &adjusted_event,
                                 hitbox.bounds,
@@ -1083,14 +1018,8 @@ impl TerminalElement {
                 }
 
                 if hitbox.is_hovered(window) {
-                    let mut adjusted_event = e.clone();
-                    adjusted_event.position = TerminalElement::adjust_for_scroll_top(
-                        adjusted_event.position,
-                        &terminal_view,
-                        cx,
-                    );
                     terminal.update(cx, |terminal, cx| {
-                        terminal.mouse_move(&adjusted_event, mouse_input_mode, cx);
+                        terminal.mouse_move(e, mouse_input_mode, cx);
                     })
                 }
             }
@@ -1100,7 +1029,6 @@ impl TerminalElement {
             self.interactivity.on_mouse_up(button, {
                 let terminal = terminal.clone();
                 let focus = focus.clone();
-                let terminal_view = terminal_view.clone();
                 move |event, window, cx| {
                     if !focus.is_focused(window) {
                         return;
@@ -1115,14 +1043,8 @@ impl TerminalElement {
                     {
                         return;
                     }
-                    let mut adjusted_event = event.clone();
-                    adjusted_event.position = TerminalElement::adjust_for_scroll_top(
-                        adjusted_event.position,
-                        &terminal_view,
-                        cx,
-                    );
                     terminal.update(cx, |terminal, cx| {
-                        terminal.mouse_up(&adjusted_event, mouse_input_mode, cx);
+                        terminal.mouse_up(event, mouse_input_mode, cx);
                         cx.notify();
                     });
                 }
@@ -1132,7 +1054,6 @@ impl TerminalElement {
             self.interactivity.on_mouse_down(button, {
                 let terminal = terminal.clone();
                 let focus = focus.clone();
-                let terminal_view = terminal_view.clone();
                 move |event, window, cx| {
                     if mouse_input_mode == MouseInputMode::LocalSelection
                         || (button == MouseButton::Right
@@ -1145,168 +1066,13 @@ impl TerminalElement {
                         return;
                     }
                     window.focus(&focus, cx);
-                    let mut adjusted_event = event.clone();
-                    adjusted_event.position = TerminalElement::adjust_for_scroll_top(
-                        adjusted_event.position,
-                        &terminal_view,
-                        cx,
-                    );
                     terminal.update(cx, |terminal, cx| {
-                        terminal.mouse_down(&adjusted_event, mouse_input_mode, cx);
+                        terminal.mouse_down(event, mouse_input_mode, cx);
                         cx.notify();
                     });
                 }
             });
         }
-
-        window.on_mouse_event({
-            let hitbox = hitbox.clone();
-            move |event: &LongPressEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble {
-                    return;
-                }
-                match event.phase {
-                    TouchPhase::Started => {
-                        if window.default_prevented() || !hitbox.is_hovered(window) {
-                            return;
-                        }
-                        window.focus(&focus, cx);
-                        terminal_view.update(cx, |terminal_view, cx| {
-                            terminal_view.dismiss_context_menu(cx);
-                            terminal_view.touch_selection_handles_visible = true;
-                            terminal_view.long_press_char_selection = false;
-                        });
-                        let position = TerminalElement::adjust_for_scroll_top(
-                            event.start_position,
-                            &terminal_view,
-                            cx,
-                        );
-                        if !terminal.read(cx).mouse_mode(false, mouse_input_mode) {
-                            let synthetic_down = MouseDownEvent {
-                                button: MouseButton::Left,
-                                position,
-                                modifiers: Modifiers::none(),
-                                click_count: 2,
-                                first_mouse: false,
-                            };
-                            terminal.update(cx, |terminal, cx| {
-                                terminal.mouse_down(&synthetic_down, mouse_input_mode, cx);
-                                cx.notify();
-                            });
-                        }
-                        window.capture_long_press(&terminal_view);
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                    TouchPhase::Moved => {
-                        if !window.has_long_press_capture(&terminal_view) {
-                            return;
-                        }
-                        let start_position = TerminalElement::adjust_for_scroll_top(
-                            event.start_position,
-                            &terminal_view,
-                            cx,
-                        );
-                        let position = TerminalElement::adjust_for_scroll_top(
-                            event.position,
-                            &terminal_view,
-                            cx,
-                        );
-                        let switch_to_char_selection = !terminal_view
-                            .read(cx)
-                            .long_press_char_selection
-                            && (event.position - event.start_position).magnitude() > 4.0;
-                        if switch_to_char_selection {
-                            terminal_view.update(cx, |terminal_view, _| {
-                                terminal_view.long_press_char_selection = true;
-                            });
-                            if !terminal.read(cx).mouse_mode(false, mouse_input_mode) {
-                                let synthetic_down = MouseDownEvent {
-                                    button: MouseButton::Left,
-                                    position: start_position,
-                                    modifiers: Modifiers::none(),
-                                    click_count: 1,
-                                    first_mouse: false,
-                                };
-                                terminal.update(cx, |terminal, cx| {
-                                    terminal.mouse_down(&synthetic_down, mouse_input_mode, cx);
-                                });
-                            }
-                        }
-                        let synthetic_move = MouseMoveEvent {
-                            position,
-                            pressed_button: Some(MouseButton::Left),
-                            modifiers: Modifiers::none(),
-                        };
-                        terminal.update(cx, |terminal, cx| {
-                            terminal.mouse_drag(
-                                &synthetic_move,
-                                hitbox.bounds,
-                                mouse_input_mode,
-                                cx,
-                            );
-                            cx.notify();
-                        });
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                    TouchPhase::Ended | TouchPhase::Cancelled => {
-                        if !window.has_long_press_capture(&terminal_view) {
-                            return;
-                        }
-                        terminal_view.update(cx, |terminal_view, _| {
-                            terminal_view.long_press_char_selection = false;
-                        });
-                        let adjusted_position = TerminalElement::adjust_for_scroll_top(
-                            event.position,
-                            &terminal_view,
-                            cx,
-                        );
-                        let synthetic_up = MouseUpEvent {
-                            button: MouseButton::Left,
-                            position: adjusted_position,
-                            modifiers: Modifiers::none(),
-                            click_count: 2,
-                        };
-                        let mouse_mode_active = terminal.update(cx, |terminal, cx| {
-                            let active = terminal.mouse_mode(false, mouse_input_mode);
-                            terminal.mouse_up(&synthetic_up, mouse_input_mode, cx);
-                            cx.notify();
-                            active
-                        });
-                        if event.phase == TouchPhase::Ended && !mouse_mode_active {
-                            let (has_selection, menu_placement) =
-                                terminal.read_with(cx, |terminal, cx| {
-                                    let has_selection = terminal
-                                        .last_content
-                                        .selection_text
-                                        .as_ref()
-                                        .map_or(true, |text| !text.is_empty());
-                                    let placement = Self::selection_context_menu_placement(
-                                        terminal,
-                                        terminal_view.read(cx),
-                                        event.position,
-                                        window,
-                                    );
-                                    (has_selection, placement)
-                                });
-                            terminal_view.update(cx, |terminal_view, cx| {
-                                terminal_view.deploy_context_menu_with_anchor(
-                                    menu_placement.0,
-                                    menu_placement.1,
-                                    has_selection,
-                                    window,
-                                    cx,
-                                );
-                                cx.notify();
-                            });
-                        }
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                }
-            }
-        });
 
         if content_mode.is_scrollable() {
             self.interactivity.on_scroll({
@@ -1325,382 +1091,6 @@ impl TerminalElement {
                 }
             });
         }
-    }
-
-    /// Maps a pointer position from the rows as painted back onto the uniform
-    /// grid the terminal core reads it with.
-    fn adjust_for_scroll_top(
-        mut position: GpuiPoint<Pixels>,
-        terminal_view: &Entity<TerminalView>,
-        cx: &App,
-    ) -> GpuiPoint<Pixels> {
-        let terminal_view = terminal_view.read(cx);
-        if terminal_view.scroll_top > Pixels::ZERO {
-            position.y += terminal_view.scroll_top;
-        }
-        position.y = terminal_view.math_row_tops.uniform_y(position.y);
-        position
-    }
-
-    fn compute_selection_handles(
-        &self,
-        layout: &LayoutState,
-        origin: GpuiPoint<Pixels>,
-        mouse_input_mode: MouseInputMode,
-        window: &Window,
-        cx: &App,
-    ) -> SelectionHandles {
-        let terminal_view = self.terminal_view.read(cx);
-        if !terminal_view.shows_selection_handles(window) {
-            return SelectionHandles::default();
-        }
-        let terminal = self.terminal.read(cx);
-        if terminal.mouse_mode(false, mouse_input_mode) {
-            return SelectionHandles::default();
-        }
-        let Some(selection) = terminal.last_content.selection else {
-            return SelectionHandles::default();
-        };
-
-        let viewport_size = window.viewport_size();
-        let display_offset = i32::try_from(layout.display_offset).unwrap_or(i32::MAX);
-        let num_lines = layout.dimensions.num_lines() as i32;
-        let rows = &layout.row_tops;
-        let line_height = rows.line_height();
-        let cell_width = layout.dimensions.cell_width;
-
-        let start_line = selection.start.line.saturating_add(display_offset);
-        let start = (start_line >= 0 && start_line < num_lines).then(|| {
-            SelectionHandleGeometry::new(
-                SelectionHandleSide::Start,
-                origin.x + selection.start.column as f32 * cell_width,
-                origin.y + rows.text_offset(start_line),
-                line_height,
-                viewport_size,
-            )
-        });
-
-        let end_line = selection.end.line.saturating_add(display_offset);
-        let end = (end_line >= 0 && end_line < num_lines).then(|| {
-            SelectionHandleGeometry::new(
-                SelectionHandleSide::End,
-                origin.x + (selection.end.column + 1) as f32 * cell_width,
-                origin.y + rows.text_offset(end_line),
-                line_height,
-                viewport_size,
-            )
-        });
-
-        SelectionHandles { start, end }
-    }
-
-    fn begin_selection_handle_drag(
-        terminal: &Entity<Terminal>,
-        terminal_view: &Entity<TerminalView>,
-        handle: SelectionHandleGeometry,
-        pointer_position: GpuiPoint<Pixels>,
-        from_mouse: bool,
-        window: &Window,
-        cx: &mut App,
-    ) -> bool {
-        let Some(selection) = terminal.read(cx).last_content.selection else {
-            return false;
-        };
-        let (fixed_anchor, fixed_side) = match handle.side {
-            SelectionHandleSide::Start => (selection.end, SelectionSide::Right),
-            SelectionHandleSide::End => (selection.start, SelectionSide::Left),
-        };
-        let suppress_text_input = !terminal_view.read(cx).focus_handle.is_focused(window);
-        terminal_view.update(cx, |terminal_view, cx| {
-            terminal_view.dismiss_context_menu(cx);
-            terminal_view.touch_selection_handles_visible = true;
-            terminal_view.selection_handle_drag = Some(crate::TerminalSelectionHandleDrag {
-                fixed_anchor,
-                fixed_side,
-                grab_offset: handle.line_center - pointer_position,
-                from_mouse,
-                suppress_text_input,
-            });
-            cx.notify();
-        });
-        true
-    }
-
-    fn selection_context_menu_placement(
-        terminal: &Terminal,
-        terminal_view: &TerminalView,
-        fallback_position: GpuiPoint<Pixels>,
-        window: &Window,
-    ) -> (GpuiPoint<Pixels>, gpui::Anchor) {
-        let content = &terminal.last_content;
-        let rows = &terminal_view.math_row_tops;
-        let line_height = rows.line_height();
-        let (line_top, line_bottom) = if let Some(selection) = content.selection {
-            let origin_y = content.terminal_bounds.bounds.origin.y - terminal_view.scroll_top;
-            let display_offset = i32::try_from(content.display_offset).unwrap_or(i32::MAX);
-            let start_line = selection.start.line.saturating_add(display_offset);
-            let end_line = selection.end.line.saturating_add(display_offset);
-            (
-                origin_y + rows.top_offset(start_line),
-                origin_y + rows.top_offset(end_line) + rows.height(end_line),
-            )
-        } else {
-            (
-                fallback_position.y - line_height * 0.5,
-                fallback_position.y + line_height * 0.5,
-            )
-        };
-
-        if line_bottom + px(280.0) > window.viewport_size().height {
-            (
-                point(fallback_position.x, (line_top - px(8.0)).max(px(8.0))),
-                gpui::Anchor::BottomLeft,
-            )
-        } else {
-            (
-                point(fallback_position.x, line_bottom + px(24.0)),
-                gpui::Anchor::TopLeft,
-            )
-        }
-    }
-
-    fn update_selection_handle_drag(
-        terminal: &Entity<Terminal>,
-        terminal_view: &Entity<TerminalView>,
-        hitbox: &Hitbox,
-        pointer_position: GpuiPoint<Pixels>,
-        cx: &mut App,
-    ) {
-        let Some(drag) = terminal_view.read(cx).selection_handle_drag else {
-            return;
-        };
-        let target_position = Self::adjust_for_scroll_top(
-            pointer_position + drag.grab_offset,
-            terminal_view,
-            cx,
-        );
-        terminal.update(cx, |terminal, cx| {
-            terminal.update_selection_from_handle(
-                drag.fixed_anchor,
-                drag.fixed_side,
-                target_position,
-                hitbox.bounds,
-                cx,
-            );
-        });
-    }
-
-    fn end_selection_handle_drag(
-        terminal: &Entity<Terminal>,
-        terminal_view: &Entity<TerminalView>,
-        deploy_menu: bool,
-        pointer_position: GpuiPoint<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if !deploy_menu {
-            terminal_view.update(cx, |_, cx| cx.notify());
-            return;
-        }
-        let (has_selection, menu_placement) = terminal.read_with(cx, |terminal, cx| {
-            (
-                terminal.last_content.selection.is_some(),
-                Self::selection_context_menu_placement(
-                    terminal,
-                    terminal_view.read(cx),
-                    pointer_position,
-                    window,
-                ),
-            )
-        });
-        if !has_selection {
-            terminal_view.update(cx, |_, cx| cx.notify());
-            return;
-        }
-        terminal_view.update(cx, |terminal_view, cx| {
-            terminal_view.deploy_context_menu_with_anchor(
-                menu_placement.0,
-                menu_placement.1,
-                true,
-                window,
-                cx,
-            );
-            cx.notify();
-        });
-    }
-
-    fn register_selection_handle_listeners(
-        &self,
-        hitbox: &Hitbox,
-        selection_handles: SelectionHandles,
-        window: &mut Window,
-    ) {
-        let terminal = self.terminal.clone();
-        let terminal_view = self.terminal_view.clone();
-
-        window.on_mouse_event({
-            let terminal = terminal.clone();
-            let terminal_view = terminal_view.clone();
-            move |event: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble
-                    || event.button != MouseButton::Left
-                    || window.default_prevented()
-                {
-                    return;
-                }
-                let Some(handle) = selection_handles.hit_test(event.position) else {
-                    return;
-                };
-                if Self::begin_selection_handle_drag(
-                    &terminal,
-                    &terminal_view,
-                    handle,
-                    event.position,
-                    true,
-                    window,
-                    cx,
-                ) {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
-            }
-        });
-
-        window.on_mouse_event({
-            let terminal = terminal.clone();
-            let terminal_view = terminal_view.clone();
-            let hitbox = hitbox.clone();
-            move |event: &MouseMoveEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left)
-                {
-                    return;
-                }
-                let is_dragging = terminal_view
-                    .read(cx)
-                    .selection_handle_drag
-                    .is_some_and(|drag| drag.from_mouse);
-                if !is_dragging {
-                    return;
-                }
-                Self::update_selection_handle_drag(
-                    &terminal,
-                    &terminal_view,
-                    &hitbox,
-                    event.position,
-                    cx,
-                );
-                cx.stop_propagation();
-            }
-        });
-
-        window.on_mouse_event({
-            let terminal = terminal.clone();
-            let terminal_view = terminal_view.clone();
-            move |event: &MouseUpEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                    return;
-                }
-                let was_dragging = terminal_view.update(cx, |terminal_view, _| {
-                    if terminal_view
-                        .selection_handle_drag
-                        .is_some_and(|drag| drag.from_mouse)
-                    {
-                        terminal_view.selection_handle_drag = None;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if !was_dragging {
-                    return;
-                }
-                Self::end_selection_handle_drag(
-                    &terminal,
-                    &terminal_view,
-                    true,
-                    event.position,
-                    window,
-                    cx,
-                );
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-        });
-
-        window.on_mouse_event({
-            let hitbox = hitbox.clone();
-            move |event: &TouchDragEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble {
-                    return;
-                }
-                match event.phase {
-                    TouchPhase::Started => {
-                        if window.default_prevented() {
-                            return;
-                        }
-                        let Some(handle) = selection_handles.hit_test(event.start_position) else {
-                            return;
-                        };
-                        if Self::begin_selection_handle_drag(
-                            &terminal,
-                            &terminal_view,
-                            handle,
-                            event.start_position,
-                            false,
-                            window,
-                            cx,
-                        ) {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        }
-                    }
-                    TouchPhase::Moved => {
-                        let is_dragging = terminal_view
-                            .read(cx)
-                            .selection_handle_drag
-                            .is_some_and(|drag| !drag.from_mouse);
-                        if !is_dragging {
-                            return;
-                        }
-                        Self::update_selection_handle_drag(
-                            &terminal,
-                            &terminal_view,
-                            &hitbox,
-                            event.position,
-                            cx,
-                        );
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                    TouchPhase::Ended | TouchPhase::Cancelled => {
-                        let was_dragging = terminal_view.update(cx, |terminal_view, _| {
-                            if terminal_view
-                                .selection_handle_drag
-                                .is_some_and(|drag| !drag.from_mouse)
-                            {
-                                terminal_view.selection_handle_drag = None;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        if !was_dragging {
-                            return;
-                        }
-                        Self::end_selection_handle_drag(
-                            &terminal,
-                            &terminal_view,
-                            event.phase == TouchPhase::Ended,
-                            event.position,
-                            window,
-                            cx,
-                        );
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                }
-            }
-        });
     }
 
     fn rem_size(&self, cx: &mut App) -> Option<Pixels> {
@@ -2004,21 +1394,6 @@ impl Element for TerminalElement {
                     ..
                 } = &self.terminal.read(cx).last_content;
                 let display_offset = *display_offset;
-                // Copied out so the borrow of the terminal ends here: laying a
-                // fenced block out for its height needs the app mutably.
-                let (cursor_char, cursor_cell) = (*cursor_char, *cursor);
-                // A click leaves an empty selection, which must not uncover the
-                // overlay under the pointer.
-                let selection = *selection;
-                let selection_lines = selection
-                    .filter(|selection| selection.start != selection.end)
-                    .map(|selection| {
-                        let offset = i32::try_from(display_offset).unwrap_or(i32::MAX);
-                        (
-                            selection.start.line.saturating_add(offset),
-                            selection.end.line.saturating_add(offset),
-                        )
-                    });
 
                 // searches, highlights to a single range representations
                 let mut relative_highlighted_ranges = Vec::new();
@@ -2101,113 +1476,9 @@ impl Element for TerminalElement {
                     )
                 };
 
-                // A formula can make its row taller, which moves everything
-                // after it, so the row geometry is settled before the cursor,
-                // the block and the overlays are placed.
-                let math_mode = TerminalSettings::get_global(cx).math_mode;
-                let mut rows = terminal_markdown::RowTops::new(
-                    dimensions.bounds.origin.y,
-                    px(line_height_px),
-                    Vec::new(),
-                );
-                let mut row_math = Vec::new();
-                let mut block_contents: Vec<(terminal_markdown::FencedBlock, AnyElement)> =
-                    Vec::new();
-                let mut block_style = None;
-                let mut baseline = px(0.0);
-                if math_mode != MathMode::Off {
-                    let terminal = self.terminal.read(cx);
-                    // A block under the live cursor is left as text, otherwise the
-                    // user would be editing rows they cannot see.
-                    let cursor_line = (terminal.last_content.display_offset == 0)
-                        .then_some(terminal.last_content.cursor.point.line);
-                    let mut blocks =
-                        terminal_markdown::visible_blocks(&terminal.last_content, cursor_line);
-                    row_math = match math_mode {
-                        MathMode::Off => Vec::new(),
-                        // `overlay` replaces inline formulas where they sit; a
-                        // display formula takes over a whole line, which is
-                        // what `mathed` adds.
-                        MathMode::Overlay => terminal_markdown::visible_inline_math(
-                            &terminal.last_content,
-                            cursor_line,
-                        ),
-                        MathMode::Mathed => {
-                            terminal_markdown::visible_row_math(&terminal.last_content, cursor_line)
-                        }
-                    };
-                    let font_size = text_style.font_size.to_pixels(window.rem_size());
-                    let colors = cx.theme().colors();
-                    let style = terminal_markdown::BlockStyle {
-                        font_family: text_style.font_family.clone(),
-                        mono_family: text_style.font_family.clone(),
-                        font_size: f32::from(font_size),
-                        text: text_style.color,
-                        muted: colors.text_muted,
-                        accent: colors.text_accent,
-                        error: cx.theme().status().error,
-                        code_background: colors.element_background,
-                        background: background_color,
-                    };
-                    let text_system = cx.text_system();
-                    let font_id = text_system.resolve_font(&text_style.font());
-                    let ascent = text_system.ascent(font_id, font_size);
-                    // `TextSystem::descent` is signed on some platforms; the
-                    // baseline wants its magnitude.
-                    let descent = text_system.descent(font_id, font_size).abs();
-                    baseline = (px(line_height_px) - ascent - descent) / 2.0 + ascent;
-                    let screen_lines = terminal.last_content.screen_lines;
-                    let mut growth = terminal_markdown::row_growth(
-                        &row_math,
-                        px(line_height_px),
-                        f32::from(font_size),
-                        dimensions.cell_width,
-                        screen_lines,
-                        cx,
-                    );
-                    // A block is drawn over one row per source line, but its
-                    // markdown wraps and its formulas are taller than a line,
-                    // so the only way to know how much room it needs is to lay
-                    // it out. The extra height goes on the block's last row,
-                    // which grows the block's box without moving the rows
-                    // after it.
-                    for block in blocks.drain(..) {
-                        // An element can only be laid out once, so the height
-                        // is measured on a copy that is then thrown away and
-                        // the block is built again for the painter.
-                        let mut measured = terminal_markdown::block_content(&block, &style, cx);
-                        let content_size = measured.layout_as_root(
-                            size(
-                                AvailableSpace::Definite(dimensions.width()),
-                                AvailableSpace::MaxContent,
-                            ),
-                            window,
-                            cx,
-                        );
-                        let spanned_rows = block.last_line - block.first_line + 1;
-                        let extra = terminal_markdown::block_growth(
-                            content_size.height,
-                            spanned_rows,
-                            px(line_height_px),
-                        );
-                        if extra > 0.0
-                            && let Some(slot) = growth.get_mut(block.last_line)
-                        {
-                            *slot += extra;
-                        }
-                        let content = terminal_markdown::block_content(&block, &style, cx);
-                        block_contents.push((block, content));
-                    }
-                    rows = terminal_markdown::RowTops::new(
-                        dimensions.bounds.origin.y,
-                        px(line_height_px),
-                        growth,
-                    );
-                    block_style = Some(style);
-                }
                 // Layout cursor. Rectangle is used for IME, so we should lay it out even
                 // if we don't end up showing it.
-                let cursor_point = DisplayCursor::from(cursor_cell.point, display_offset);
+                let cursor_point = DisplayCursor::from(cursor.point, display_offset);
                 let cursor_text = {
                     let str_trxt = cursor_char.to_string();
                     let len = str_trxt.len();
@@ -2233,20 +1504,18 @@ impl Element for TerminalElement {
                     cursor_text.width.max(dimensions.cell_width())
                 };
 
-                let ime_cursor_bounds =
-                    TerminalElement::cursor_position(cursor_point, dimensions, &rows).map(
-                        |cursor_position| Bounds {
-                            origin: cursor_position,
-                            size: size(cursor_width.ceil(), rows.line_height()),
-                        },
-                    );
+                let ime_cursor_bounds = TerminalElement::cursor_position(cursor_point, dimensions)
+                    .map(|cursor_position| Bounds {
+                        origin: cursor_position,
+                        size: size(cursor_width.ceil(), dimensions.line_height),
+                    });
 
-                let cursor = if let CursorShape::Hidden = cursor_cell.shape {
+                let cursor = if let CursorShape::Hidden = cursor.shape {
                     None
                 } else {
                     let focused = self.focused;
                     ime_cursor_bounds.map(move |bounds| {
-                        let (shape, text) = match cursor_cell.shape {
+                        let (shape, text) = match cursor.shape {
                             CursorShape::Block if !focused => (EditorCursorShape::Hollow, None),
                             CursorShape::Block => (EditorCursorShape::Block, Some(cursor_text)),
                             CursorShape::Underline if !focused => (EditorCursorShape::Hollow, None),
@@ -2286,10 +1555,9 @@ impl Element for TerminalElement {
                                 block.height as f32 * dimensions.line_height(),
                             ),
                         );
-                        let origin = GpuiPoint::new(
-                            bounds.origin.x,
-                            dimensions.bounds.origin.y + rows.top_offset(target_line),
-                        ) - point(px(0.), scroll_top);
+                        let origin = GpuiPoint::new(bounds.origin.x, dimensions.bounds.origin.y)
+                            + point(px(0.), target_line as f32 * dimensions.line_height())
+                            - point(px(0.), scroll_top);
                         window.with_rem_size(rem_size, |window| {
                             element.prepaint_as_root(origin, available_space, window, cx);
                         });
@@ -2301,159 +1569,10 @@ impl Element for TerminalElement {
                     None
                 };
 
-                let mut markdown_overlays = Vec::new();
-                let mut math_completion_popup = None;
-                if let Some(style) = &block_style {
-                    markdown_overlays.extend(block_contents.into_iter().map(|(block, content)| {
-                        let top = rows.top_offset(block.first_line as i32);
-                        let bottom = rows.top_offset(block.last_line as i32)
-                            + rows.height(block.last_line as i32);
-                        let block_bounds = Bounds::new(
-                            point(dimensions.bounds.origin.x, dimensions.bounds.origin.y + top)
-                                - point(px(0.), scroll_top),
-                            size(dimensions.width(), bottom - top),
-                        );
-                        let mut element = div()
-                            .size_full()
-                            .overflow_hidden()
-                            .bg(style.background)
-                            .child(content)
-                            .into_any_element();
-                        element.prepaint_as_root(
-                            block_bounds.origin,
-                            block_bounds.size.into(),
-                            window,
-                            cx,
-                        );
-                        RowOverlay {
-                            bounds: block_bounds,
-                            lines: (block.first_line as i32, block.last_line as i32),
-                            element,
-                        }
-                    }));
-
-                    for math in row_math {
-                        let line_height = rows.height(math.line as i32);
-                        let math_bounds = Bounds::new(
-                            point(
-                                dimensions.bounds.origin.x
-                                    + dimensions.cell_width * math.start_column as f32,
-                                dimensions.bounds.origin.y + rows.top_offset(math.line as i32),
-                            ) - point(px(0.), scroll_top),
-                            size(
-                                dimensions.cell_width
-                                    * (math.end_column - math.start_column) as f32,
-                                line_height,
-                            ),
-                        );
-                        // The baseline sits in the row's text box, which is
-                        // centered in the row a tall formula grew.
-                        let baseline = rows.text_offset(math.line as i32)
-                            - rows.top_offset(math.line as i32)
-                            + baseline;
-                        let mut element = terminal_markdown::row_math_overlay(
-                            &math,
-                            style,
-                            math_bounds.size.width,
-                            line_height,
-                            baseline,
-                            cx,
-                        );
-                        element.prepaint_as_root(
-                            math_bounds.origin,
-                            math_bounds.size.into(),
-                            window,
-                            cx,
-                        );
-                        markdown_overlays.push(RowOverlay {
-                            bounds: math_bounds,
-                            lines: (math.line as i32, math.line as i32),
-                            element,
-                        });
-                    }
-
-                    // A command is offered while it is being typed at the
-                    // prompt, which only happens on the cursor's row, and only
-                    // in `mathed`: `overlay` keeps the shell to itself.
-                    let completion = if matches!(math_mode, MathMode::Mathed)
-                        && self.focused
-                        && display_offset == 0
-                    {
-                        let screen_rows =
-                            terminal_markdown::screen_rows(&self.terminal.read(cx).last_content);
-                        terminal_markdown::math_completion(
-                            &screen_rows,
-                            (cursor_cell.point.line, cursor_cell.point.column),
-                        )
-                    } else {
-                        None
-                    };
-                    let selected = match &completion {
-                        Some(completion) => self
-                            .terminal_view
-                            .read(cx)
-                            .math_completion
-                            .as_ref()
-                            .filter(|state| &state.completion == completion)
-                            .map_or(0, |state| {
-                                state.selected.min(completion.candidates.len() - 1)
-                            }),
-                        None => 0,
-                    };
-
-                    math_completion_popup = completion.as_ref().map(|completion| {
-                        let mut popup =
-                            terminal_markdown::completion_popup(completion, selected, style);
-                        let popup_size = popup.layout_as_root(
-                            size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
-                            window,
-                            cx,
-                        );
-                        let cell_width = dimensions.cell_width;
-                        let cursor_line = cursor_cell.point.line;
-                        let row_top = dimensions.bounds.origin.y + rows.top_offset(cursor_line);
-                        let row_height = rows.height(cursor_line);
-                        let mut origin = GpuiPoint::new(
-                            dimensions.bounds.origin.x
-                                + cell_width * cursor_cell.point.column as f32,
-                            row_top + row_height,
-                        ) - GpuiPoint::new(px(0.), scroll_top);
-                        // Tail of the terminal: a list under the prompt row
-                        // would hang off the bottom, so it opens upwards.
-                        let bottom = bounds.origin.y + bounds.size.height;
-                        if origin.y + popup_size.height > bottom {
-                            origin.y = row_top - popup_size.height - scroll_top.max(px(0.));
-                        }
-                        origin.x = origin
-                            .x
-                            .min(bounds.origin.x + bounds.size.width - popup_size.width);
-                        popup.prepaint_as_root(origin, popup_size.into(), window, cx);
-                        popup
-                    });
-
-                    self.terminal_view.update(cx, |terminal_view, _| {
-                        let next = completion.map(|completion| MathCompletionState {
-                            completion,
-                            selected,
-                        });
-                        if terminal_view.math_completion != next {
-                            terminal_view.math_completion = next;
-                        }
-                    });
-                };
-
-                // The core maps pointer positions with a uniform row grid, so
-                // it needs to know where the grown rows put everything.
-                self.terminal_view.update(cx, |terminal_view, _| {
-                    terminal_view.math_row_tops = rows.clone();
-                });
-
                 LayoutState {
                     hitbox,
                     batched_text_runs,
                     block_element_rects,
-                    markdown_overlays,
-                    selection_lines,
                     cursor,
                     ime_cursor_bounds,
                     background_color,
@@ -2463,8 +1582,6 @@ impl Element for TerminalElement {
                     display_offset,
                     hyperlink_tooltip,
                     block_below_cursor_element,
-                    math_completion_popup,
-                    row_tops: rows,
                     base_text_style: text_style,
                     content_mode,
                 }
@@ -2483,8 +1600,6 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) {
         let paint_start = Instant::now();
-        let mut painted_selection_handles = SelectionHandles::default();
-        let mut handle_background_color = Hsla::default();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let terminal_view = self.terminal_view.read(cx);
             let scroll_top = terminal_view.scroll_top;
@@ -2496,12 +1611,6 @@ impl Element for TerminalElement {
                 Pixels::from((f32::from(value) * scale_factor).floor() / scale_factor)
             };
             let origin = point(snap_px(origin.x), snap_px(origin.y));
-            painted_selection_handles =
-                self.compute_selection_handles(layout, origin, mouse_input_mode, window, cx);
-            self.terminal_view.update(cx, |terminal_view, _| {
-                terminal_view.last_selection_handles = painted_selection_handles;
-            });
-            handle_background_color = layout.background_color;
 
             let marked_text_cloned: Option<String> = {
                 let ime_state = &self.terminal_view.read(cx).ime_state;
@@ -2529,11 +1638,9 @@ impl Element for TerminalElement {
                 window.set_cursor_style(gpui::CursorStyle::IBeam, &layout.hitbox);
             }
 
-            let mut markdown_overlays = mem::take(&mut layout.markdown_overlays);
             let original_cursor = layout.cursor.take();
             let hyperlink_tooltip = layout.hyperlink_tooltip.take();
             let block_below_cursor_element = layout.block_below_cursor_element.take();
-            let math_completion_popup = layout.math_completion_popup.take();
             self.interactivity.paint(
                 global_id,
                 inspector_id,
@@ -2542,14 +1649,7 @@ impl Element for TerminalElement {
                 window,
                 cx,
                 |_, window, cx| {
-                    let suppress_text_input = self
-                        .terminal_view
-                        .read(cx)
-                        .selection_handle_drag
-                        .is_some_and(|drag| drag.suppress_text_input);
-                    if !suppress_text_input {
-                        window.handle_input(&self.focus, terminal_input_handler, cx);
-                    }
+                    window.handle_input(&self.focus, terminal_input_handler, cx);
 
                     window.on_key_event({
                         let this = self.terminal.clone();
@@ -2570,15 +1670,7 @@ impl Element for TerminalElement {
                     });
 
                     for rect in &layout.rects {
-                        let line = rect.line();
-                        let row_height = layout.row_tops.height(line);
-                        let mut row_dimensions = layout.dimensions;
-                        row_dimensions.line_height = row_height;
-                        rect.paint(
-                            layout.box_row_origin(origin, line, row_height),
-                            &row_dimensions,
-                            window,
-                        );
+                        rect.paint(origin, &layout.dimensions, window);
                     }
 
                     for (relative_highlighted_range, color) in &layout.relative_highlighted_ranges {
@@ -2605,33 +1697,10 @@ impl Element for TerminalElement {
                     // Paint batched text runs instead of individual cells
                     let text_paint_start = Instant::now();
                     for batch in &layout.batched_text_runs {
-                        batch.paint(
-                            layout.text_row_origin(origin, batch.start_point.line()),
-                            &layout.dimensions,
-                            window,
-                            cx,
-                        );
+                        batch.paint(origin, &layout.dimensions, window, cx);
                     }
                     for block_element_rect in &layout.block_element_rects {
-                        block_element_rect.paint(
-                            layout.text_row_origin(origin, block_element_rect.line()),
-                            &layout.dimensions,
-                            window,
-                        );
-                    }
-                    for overlay in &mut markdown_overlays {
-                        // A selection over these rows shows the source they hold,
-                        // the way the caret row does, so the highlight and text
-                        // stay visible instead of sitting under the overlay.
-                        if terminal_markdown::selection_reveals(
-                            layout.selection_lines,
-                            overlay.lines.0,
-                            overlay.lines.1,
-                        ) {
-                            continue;
-                        }
-                        window.paint_quad(fill(overlay.bounds, layout.background_color));
-                        overlay.element.paint(window, cx);
+                        block_element_rect.paint(origin, &layout.dimensions, window);
                     }
                     let text_paint_time = text_paint_start.elapsed();
 
@@ -2690,10 +1759,6 @@ impl Element for TerminalElement {
                         element.paint(window, cx);
                     }
 
-                    if let Some(mut element) = math_completion_popup {
-                        element.paint(window, cx);
-                    }
-
                     if let Some(mut element) = hyperlink_tooltip {
                         element.paint(window, cx);
                     }
@@ -2708,19 +1773,7 @@ impl Element for TerminalElement {
                     );
                 },
             );
-
-            self.register_selection_handle_listeners(
-                &layout.hitbox,
-                painted_selection_handles,
-                window,
-            );
         });
-
-        if !painted_selection_handles.is_empty() {
-            let color = cx.theme().players().local().cursor;
-            let border_color = handle_background_color.opacity(0.75);
-            painted_selection_handles.paint(color, border_color, window);
-        }
     }
 }
 
@@ -2899,7 +1952,7 @@ fn to_highlighted_range_lines(
     let clamped_end_line = unclamped_end_line.min(layout.dimensions.num_lines() as i32) as usize;
 
     // Convert the start of the range to pixels
-    let start_y = origin.y + layout.row_tops.top_offset(clamped_start_line as i32);
+    let start_y = origin.y + clamped_start_line as f32 * layout.dimensions.line_height;
 
     // Step 3. Expand ranges that cross lines into a collection of single-line ranges.
     //  (also convert to pixels)
@@ -2917,7 +1970,7 @@ fn to_highlighted_range_lines(
 
         highlighted_range_lines.push(HighlightedRangeLine {
             // SUZURI: Terminal highlights use the editor's per-row highlight geometry.
-            line_height: layout.row_tops.height(line as i32),
+            line_height: layout.dimensions.line_height,
             start_x: origin.x + line_start as f32 * layout.dimensions.cell_width,
             end_x: origin.x + line_end as f32 * layout.dimensions.cell_width,
         });
