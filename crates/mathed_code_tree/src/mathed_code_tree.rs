@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 
 const STORE_ROOT_MARKER: &str = "@STORE_ROOT@";
 const SELF_MARKER: &str = "@SELF@";
@@ -132,9 +134,10 @@ pub fn expand(source: &str, context: &ExpandContext) -> Result<CodeTrees, Expand
         });
     }
 
+    let layout = MarkerLayout::scan(source)?;
     let mut parser = Parser::default();
     let mut scope = Vec::new();
-    let items = parser.parse_items(source, None, &mut scope)?;
+    let items = parser.parse_items(source, 0, &layout, None, &mut scope)?;
     reject_cycles(&parser.definitions, &parser.references)?;
 
     let mut memo: Vec<[Option<String>; 3]> = vec![[None, None, None]; parser.definitions.len()];
@@ -182,6 +185,373 @@ enum Item<'a> {
     SelfPath,
     Exec(Vec<Item<'a>>),
     Kernel(Vec<Item<'a>>),
+    MarkdownOnly(Vec<Item<'a>>),
+}
+
+#[derive(Clone, Copy)]
+enum SegmentKind {
+    Definition,
+    Variable,
+    Base,
+    Execution,
+    Kernel,
+    Formal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Argument {
+    Marker(String),
+    Literal(String),
+}
+
+#[derive(Debug, Clone)]
+struct MarkerToken {
+    id: String,
+    range: Range<usize>,
+}
+
+impl MarkerLayout {
+    fn scan(text: &str) -> Result<Self, ExpandError> {
+        let bytes = text.as_bytes();
+        let mut markers = Vec::new();
+        let mut statements = Vec::new();
+        let mut at = 0usize;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'\\' => {
+                    if let Some(statement) = parse_statement(text, at) {
+                        at = statement.range.end;
+                        statements.push(statement);
+                    } else if starts_recognized_statement(text, at) {
+                        return Err(ExpandError::Malformed { at });
+                    } else {
+                        at += 1;
+                        if let Some(&byte) = bytes.get(at) {
+                            at += utf8_len(byte);
+                        }
+                    }
+                }
+                b'#' => {
+                    if let Some(marker) = parse_marker(text, at) {
+                        at = marker.range.end;
+                        markers.push(marker);
+                    } else {
+                        at += 1;
+                    }
+                }
+                byte => at += utf8_len(byte),
+            }
+        }
+
+        let mut marker_tokens = BTreeMap::new();
+        let mut first_marker_by_id = BTreeMap::new();
+        for marker in &markers {
+            marker_tokens.insert(marker.range.start, marker.range.end);
+            first_marker_by_id
+                .entry(marker.id.clone())
+                .or_insert(marker);
+        }
+
+        let mut statement_tokens = BTreeMap::new();
+        let mut segments = BTreeMap::new();
+        for statement in &statements {
+            statement_tokens.insert(statement.range.start, statement.range.end);
+            let Some(kind) = segment_kind(&statement.name) else {
+                continue;
+            };
+            let [Argument::Marker(start_id), Argument::Marker(end_id), rest @ ..] =
+                statement.args.as_slice()
+            else {
+                return Err(ExpandError::Malformed {
+                    at: statement.range.start,
+                });
+            };
+            let (Some(start_marker), Some(end_marker)) = (
+                first_marker_by_id.get(start_id),
+                first_marker_by_id.get(end_id),
+            ) else {
+                return Err(ExpandError::Malformed {
+                    at: statement.range.start,
+                });
+            };
+            if start_marker.range.end > end_marker.range.start {
+                return Err(ExpandError::Malformed {
+                    at: statement.range.start,
+                });
+            }
+            let body = start_marker.range.end..end_marker.range.start;
+            let Some(body_text) = text.get(body.clone()) else {
+                return Err(ExpandError::Malformed {
+                    at: statement.range.start,
+                });
+            };
+            let name = match kind {
+                SegmentKind::Definition | SegmentKind::Variable | SegmentKind::Base => {
+                    let Some(name) = extract_name(rest, body_text) else {
+                        return Err(ExpandError::InvalidName {
+                            at: statement.range.start,
+                        });
+                    };
+                    if !is_valid_name(&name) {
+                        return Err(ExpandError::InvalidName {
+                            at: statement.range.start,
+                        });
+                    }
+                    Some(name)
+                }
+                SegmentKind::Execution | SegmentKind::Kernel | SegmentKind::Formal => None,
+            };
+            segments.insert(
+                start_marker.range.start,
+                Segment {
+                    kind,
+                    name,
+                    body,
+                    marker_end: end_marker.range.start,
+                },
+            );
+        }
+
+        Ok(Self {
+            marker_tokens,
+            statement_tokens,
+            segments,
+        })
+    }
+}
+
+fn segment_kind(name: &str) -> Option<SegmentKind> {
+    match name {
+        "def" | "define" | "definition" | "template" | "tpl" => Some(SegmentKind::Definition),
+        "var" | "variable" => Some(SegmentKind::Variable),
+        "base" => Some(SegmentKind::Base),
+        "exec" => Some(SegmentKind::Execution),
+        "kernel" => Some(SegmentKind::Kernel),
+        "formal" | "cnl" => Some(SegmentKind::Formal),
+        _ => None,
+    }
+}
+
+fn starts_recognized_statement(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&b'\\') = bytes.get(at) else {
+        return false;
+    };
+    let mut cursor = at + 1;
+    let start = cursor;
+    while let Some(&byte) = bytes.get(cursor) {
+        if cursor == start {
+            if !byte.is_ascii_alphabetic() {
+                return false;
+            }
+        } else if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+            break;
+        }
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'(') {
+        return false;
+    }
+    text.get(start..cursor)
+        .and_then(segment_kind)
+        .is_some()
+}
+
+fn parse_marker(text: &str, at: usize) -> Option<MarkerToken> {
+    let bytes = text.as_bytes();
+    if bytes.get(at) != Some(&b'#') {
+        return None;
+    }
+    let mut end = at + 1;
+    let first = *bytes.get(end)?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    while let Some(&byte) = bytes.get(end) {
+        if !byte.is_ascii_alphanumeric() {
+            break;
+        }
+        end += 1;
+    }
+    Some(MarkerToken {
+        id: text.get(at + 1..end)?.to_string(),
+        range: at..end,
+    })
+}
+
+fn parse_statement(text: &str, at: usize) -> Option<StatementToken> {
+    let bytes = text.as_bytes();
+    if bytes.get(at) != Some(&b'\\') {
+        return None;
+    }
+    let mut name_end = at + 1;
+    let first = *bytes.get(name_end)?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    while let Some(&byte) = bytes.get(name_end) {
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+            break;
+        }
+        name_end += 1;
+    }
+    if bytes.get(name_end) != Some(&b'(') {
+        return None;
+    }
+    let name = text.get(at + 1..name_end)?.to_string();
+    let args_start = name_end + 1;
+    let mut depth = 1usize;
+    let mut cursor = args_start;
+    let mut arg_bounds = Vec::new();
+    let mut arg_from = args_start;
+    let mut quote: Option<u8> = None;
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if let Some(active_quote) = quote {
+            if byte == b'\\' {
+                cursor += 1;
+                if let Some(&escaped) = bytes.get(cursor) {
+                    cursor += utf8_len(escaped);
+                }
+                continue;
+            }
+            if byte == active_quote {
+                quote = None;
+            }
+            cursor += utf8_len(byte);
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    arg_bounds.push(arg_from..cursor);
+                    break;
+                }
+            }
+            b',' if depth == 1 => {
+                arg_bounds.push(arg_from..cursor);
+                arg_from = cursor + 1;
+            }
+            _ => {}
+        }
+        cursor += utf8_len(byte);
+    }
+    if depth != 0 {
+        return None;
+    }
+    let args = arg_bounds
+        .into_iter()
+        .filter_map(|raw| parse_argument(text, raw))
+        .collect();
+    Some(StatementToken {
+        name,
+        args,
+        range: at..cursor + 1,
+    })
+}
+
+fn parse_argument(text: &str, raw: Range<usize>) -> Option<Argument> {
+    let slice = text.get(raw)?;
+    let trimmed = slice.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('#')
+        && !rest.is_empty()
+        && rest.chars().all(|character| character.is_ascii_alphanumeric())
+    {
+        return Some(Argument::Marker(rest.to_string()));
+    }
+    Some(Argument::Literal(trimmed.to_string()))
+}
+
+fn extract_name(extras: &[Argument], body: &str) -> Option<String> {
+    for argument in extras {
+        if let Argument::Literal(literal) = argument {
+            if let Some(value) = literal.trim().strip_prefix("name:") {
+                return Some(unquote(value.trim()));
+            }
+        }
+    }
+    for argument in extras {
+        if let Argument::Literal(literal) = argument {
+            let trimmed = literal.trim();
+            if !trimmed.contains(':') {
+                return Some(unquote(trimmed));
+            }
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn unquote(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 {
+        return value.to_string();
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    if !((first == b'"' && last == b'"') || (first == b'\'' && last == b'\'')) {
+        return value.to_string();
+    }
+    let Some(inner) = value.get(1..value.len() - 1) else {
+        return value.to_string();
+    };
+    let mut output = String::with_capacity(inner.len());
+    let mut characters = inner.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            match characters.next() {
+                Some('n') => output.push('\n'),
+                Some('r') => output.push('\r'),
+                Some('t') => output.push('\t'),
+                Some(other) => output.push(other),
+                None => output.push('\\'),
+            }
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn utf8_len(first_byte: u8) -> usize {
+    match first_byte {
+        byte if byte < 0x80 => 1,
+        byte if byte >= 0xF0 => 4,
+        byte if byte >= 0xE0 => 3,
+        _ => 2,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StatementToken {
+    name: String,
+    args: Vec<Argument>,
+    range: Range<usize>,
+}
+
+#[derive(Clone)]
+struct Segment {
+    kind: SegmentKind,
+    name: Option<String>,
+    body: Range<usize>,
+    marker_end: usize,
+}
+
+#[derive(Default)]
+struct MarkerLayout {
+    marker_tokens: BTreeMap<usize, usize>,
+    statement_tokens: BTreeMap<usize, usize>,
+    segments: BTreeMap<usize, Segment>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +576,8 @@ impl<'a> Parser<'a> {
     fn parse_items(
         &mut self,
         text: &'a str,
+        base: usize,
+        layout: &MarkerLayout,
         owner: Option<usize>,
         scope: &mut Vec<(String, usize)>,
     ) -> Result<Vec<Item<'a>>, ExpandError> {
@@ -217,11 +589,35 @@ impl<'a> Parser<'a> {
             let Some(character) = rest.chars().next() else {
                 break;
             };
-            let step = if let Some(after) = rest.strip_prefix("\\def{") {
-                Step::Skip(self.parse_definition(text, position, rest, "\\def{", after, scope)?)
+            let absolute = base + position;
+            let step = if let Some(segment) = layout.segments.get(&absolute).cloned() {
+                let (next, item) = self.parse_marker_segment(
+                    text, base, layout, position, segment, owner, scope,
+                )?;
+                match item {
+                    Some(item) => Step::Item(next, item),
+                    None => Step::Skip(next),
+                }
+            } else if let Some(&end_absolute) = layout.marker_tokens.get(&absolute) {
+                Step::Skip(relative_end(end_absolute, base, position)?)
+            } else if let Some(&end_absolute) = layout.statement_tokens.get(&absolute) {
+                Step::Skip(relative_end(end_absolute, base, position)?)
+            } else if let Some(after) = rest.strip_prefix("\\def{") {
+                Step::Skip(self.parse_definition(
+                    text,
+                    base,
+                    layout,
+                    position,
+                    rest,
+                    "\\def{",
+                    after,
+                    scope,
+                )?)
             } else if let Some(after) = rest.strip_prefix("\\template{") {
                 Step::Skip(self.parse_definition(
                     text,
+                    base,
+                    layout,
                     position,
                     rest,
                     "\\template{",
@@ -229,16 +625,21 @@ impl<'a> Parser<'a> {
                     scope,
                 )?)
             } else if let Some(after) = rest.strip_prefix("\\var{") {
-                let (next, id) = self.parse_variable(position, "\\var{", after, scope, owner)?;
+                let (next, id) =
+                    self.parse_variable(base + position, position, "\\var{", after, scope, owner)?;
                 Step::Item(next, Item::Var(id))
             } else if let Some(after) = rest.strip_prefix("\\base{") {
-                let (next, item) = parse_base(position, "\\base{", after)?;
+                let (next, item) = parse_base(base + position, position, "\\base{", after)?;
                 Step::Item(next, item)
             } else if rest.starts_with("\\exec{") {
-                let (next, body) = self.parse_block(text, position, "\\exec{", scope, owner)?;
+                let (next, body) = self.parse_block(
+                    text, base, layout, position, "\\exec{", scope, owner,
+                )?;
                 Step::Item(next, Item::Exec(body))
             } else if rest.starts_with("\\kernel{") {
-                let (next, body) = self.parse_block(text, position, "\\kernel{", scope, owner)?;
+                let (next, body) = self.parse_block(
+                    text, base, layout, position, "\\kernel{", scope, owner,
+                )?;
                 Step::Item(next, Item::Kernel(body))
             } else if rest.starts_with(STORE_ROOT_MARKER) {
                 Step::Item(position + STORE_ROOT_MARKER.len(), Item::StoreRoot)
@@ -268,9 +669,114 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    fn parse_marker_segment(
+        &mut self,
+        text: &'a str,
+        base: usize,
+        layout: &MarkerLayout,
+        position: usize,
+        segment: Segment,
+        owner: Option<usize>,
+        scope: &mut Vec<(String, usize)>,
+    ) -> Result<(usize, Option<Item<'a>>), ExpandError> {
+        let absolute = base + position;
+        let next = relative_end(segment.marker_end, base, position)?;
+        let body_start = segment
+            .body
+            .start
+            .checked_sub(base)
+            .ok_or(ExpandError::Malformed { at: absolute })?;
+        let body_end = segment
+            .body
+            .end
+            .checked_sub(base)
+            .ok_or(ExpandError::Malformed { at: absolute })?;
+        let body_text = text
+            .get(body_start..body_end)
+            .ok_or(ExpandError::Malformed { at: absolute })?;
+        let body_base = segment.body.start;
+
+        match segment.kind {
+            SegmentKind::Definition => {
+                let Some(name) = segment.name else {
+                    return Err(ExpandError::InvalidName { at: absolute });
+                };
+                let id = self.definitions.len();
+                self.definitions.push(Definition {
+                    name: name.clone(),
+                    body: Vec::new(),
+                });
+                self.references.push(Vec::new());
+                scope.push((name, id));
+                let mut body_scope = scope.clone();
+                let body =
+                    self.parse_items(body_text, body_base, layout, Some(id), &mut body_scope)?;
+                if let Some(definition) = self.definitions.get_mut(id) {
+                    definition.body = body;
+                }
+                Ok((next, None))
+            }
+            SegmentKind::Variable => {
+                let Some(name) = segment.name else {
+                    return Err(ExpandError::InvalidName { at: absolute });
+                };
+                let Some((_, id)) = scope.iter().rev().find(|(bound, _)| bound == &name) else {
+                    return Err(ExpandError::UnboundVariable {
+                        name,
+                        at: absolute,
+                    });
+                };
+                let id = *id;
+                if let Some(owner) = owner {
+                    if let Some(references) = self.references.get_mut(owner) {
+                        references.push(id);
+                    }
+                }
+                Ok((next, Some(Item::Var(id))))
+            }
+            SegmentKind::Base => {
+                let Some(name) = segment.name else {
+                    return Err(ExpandError::InvalidName { at: absolute });
+                };
+                let item = match name.as_str() {
+                    "STORE_ROOT" => Item::StoreRoot,
+                    "SELF" => Item::SelfPath,
+                    _ => {
+                        return Err(ExpandError::UnboundBase {
+                            name,
+                            at: absolute,
+                        });
+                    }
+                };
+                Ok((next, Some(item)))
+            }
+            SegmentKind::Execution | SegmentKind::Kernel | SegmentKind::Formal => {
+                let (body_text, body_base) = match segment.kind {
+                    SegmentKind::Execution | SegmentKind::Kernel => {
+                        let trimmed_start = body_text.len() - body_text.trim_start().len();
+                        (body_text.trim(), body_base + trimmed_start)
+                    }
+                    _ => (body_text, body_base),
+                };
+                let mut body_scope = scope.clone();
+                let body =
+                    self.parse_items(body_text, body_base, layout, owner, &mut body_scope)?;
+                let item = match segment.kind {
+                    SegmentKind::Execution => Item::Exec(body),
+                    SegmentKind::Kernel => Item::Kernel(body),
+                    SegmentKind::Formal => Item::MarkdownOnly(body),
+                    _ => return Err(ExpandError::Malformed { at: absolute }),
+                };
+                Ok((next, Some(item)))
+            }
+        }
+    }
+
     fn parse_definition(
         &mut self,
         text: &'a str,
+        base: usize,
+        layout: &MarkerLayout,
         position: usize,
         rest: &str,
         prefix: &str,
@@ -278,20 +784,20 @@ impl<'a> Parser<'a> {
         scope: &mut Vec<(String, usize)>,
     ) -> Result<usize, ExpandError> {
         let Some(close_name) = after.find('}') else {
-            return Err(ExpandError::UnterminatedDirective { at: position });
+            return Err(ExpandError::UnterminatedDirective { at: base + position });
         };
         let Some(name) = after.get(..close_name) else {
-            return Err(ExpandError::Malformed { at: position });
+            return Err(ExpandError::Malformed { at: base + position });
         };
         if !is_valid_name(name) {
-            return Err(ExpandError::InvalidName { at: position });
+            return Err(ExpandError::InvalidName { at: base + position });
         }
         let after_name_offset = prefix.len() + close_name + 1;
         let Some(after_name) = rest.get(after_name_offset..) else {
-            return Err(ExpandError::UnterminatedDirective { at: position });
+            return Err(ExpandError::UnterminatedDirective { at: base + position });
         };
         if !after_name.starts_with('{') {
-            return Err(ExpandError::UnterminatedDirective { at: position });
+            return Err(ExpandError::UnterminatedDirective { at: base + position });
         }
         let body_open = position + after_name_offset;
         let body_close = find_closing_brace(text, body_open)?;
@@ -308,7 +814,13 @@ impl<'a> Parser<'a> {
         scope.push((name.to_string(), id));
 
         let mut body_scope = scope.clone();
-        let body = self.parse_items(body_text, Some(id), &mut body_scope)?;
+        let body = self.parse_items(
+            body_text,
+            base + body_open + 1,
+            layout,
+            Some(id),
+            &mut body_scope,
+        )?;
         if let Some(definition) = self.definitions.get_mut(id) {
             definition.body = body;
         }
@@ -317,6 +829,7 @@ impl<'a> Parser<'a> {
 
     fn parse_variable(
         &mut self,
+        absolute: usize,
         position: usize,
         prefix: &str,
         after: &str,
@@ -324,18 +837,18 @@ impl<'a> Parser<'a> {
         owner: Option<usize>,
     ) -> Result<(usize, usize), ExpandError> {
         let Some(close_name) = after.find('}') else {
-            return Err(ExpandError::UnterminatedDirective { at: position });
+            return Err(ExpandError::UnterminatedDirective { at: absolute });
         };
         let Some(name) = after.get(..close_name) else {
-            return Err(ExpandError::Malformed { at: position });
+            return Err(ExpandError::Malformed { at: absolute });
         };
         if !is_valid_name(name) {
-            return Err(ExpandError::InvalidName { at: position });
+            return Err(ExpandError::InvalidName { at: absolute });
         }
         let Some((_, id)) = scope.iter().rev().find(|(bound, _)| bound == name) else {
             return Err(ExpandError::UnboundVariable {
                 name: name.to_string(),
-                at: position,
+                at: absolute,
             });
         };
         let id = *id;
@@ -350,6 +863,8 @@ impl<'a> Parser<'a> {
     fn parse_block(
         &mut self,
         text: &'a str,
+        base: usize,
+        layout: &MarkerLayout,
         position: usize,
         prefix: &str,
         scope: &[(String, usize)],
@@ -358,27 +873,44 @@ impl<'a> Parser<'a> {
         let body_open = position + prefix.len() - 1;
         let body_close = find_closing_brace(text, body_open)?;
         let Some(body_text) = text.get(body_open + 1..body_close) else {
-            return Err(ExpandError::Malformed { at: body_open });
+            return Err(ExpandError::Malformed { at: base + body_open });
         };
         let mut body_scope = scope.to_vec();
-        let body = self.parse_items(body_text, owner, &mut body_scope)?;
+        let body = self.parse_items(
+            body_text,
+            base + body_open + 1,
+            layout,
+            owner,
+            &mut body_scope,
+        )?;
         Ok((body_close + 1, body))
     }
 }
 
+fn relative_end(end_absolute: usize, base: usize, position: usize) -> Result<usize, ExpandError> {
+    let next = end_absolute
+        .checked_sub(base)
+        .ok_or(ExpandError::Malformed { at: base + position })?;
+    if next <= position {
+        return Err(ExpandError::Malformed { at: base + position });
+    }
+    Ok(next)
+}
+
 fn parse_base(
+    absolute: usize,
     position: usize,
     prefix: &str,
     after: &str,
 ) -> Result<(usize, Item<'static>), ExpandError> {
     let Some(close_name) = after.find('}') else {
-        return Err(ExpandError::UnterminatedDirective { at: position });
+        return Err(ExpandError::UnterminatedDirective { at: absolute });
     };
     let Some(name) = after.get(..close_name) else {
-        return Err(ExpandError::Malformed { at: position });
+        return Err(ExpandError::Malformed { at: absolute });
     };
     if !is_valid_name(name) {
-        return Err(ExpandError::InvalidName { at: position });
+        return Err(ExpandError::InvalidName { at: absolute });
     }
     let item = match name {
         "STORE_ROOT" => Item::StoreRoot,
@@ -386,7 +918,7 @@ fn parse_base(
         _ => {
             return Err(ExpandError::UnboundBase {
                 name: name.to_string(),
-                at: position,
+                at: absolute,
             });
         }
     };
@@ -533,6 +1065,11 @@ fn render_items(
             )),
             Item::StoreRoot => output.push_str(&plugin.escape(&context.store_root)),
             Item::SelfPath => output.push_str(&plugin.escape(&context.self_path)),
+            Item::MarkdownOnly(body) => {
+                if matches!(plugin, Plugin::Markdown) {
+                    output.push_str(&render_items(definitions, context, memo, body, plugin));
+                }
+            }
             Item::Exec(_) | Item::Kernel(_) => {}
         }
     }
@@ -738,6 +1275,87 @@ mod tests {
             expand(r"\unknown{command} stays text", &ExpandContext::default()),
             Ok(CodeTrees {
                 markdown: r"\unknown{command} stays text".to_string(),
+                bash: Vec::new(),
+                jupyter: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn expands_marker_segments_and_hides_anchors() {
+        let source = concat!(
+            "#a Suzuri #b \\def(#a,#b, name: \"title\")\n",
+            "#c #d \\var(#c,#d, name: \"title\")\n",
+            "#e echo hi #f \\exec(#e,#f, name: \"cmd\")\n",
+            "#g print(1) #h \\kernel(#g,#h, lang: \"python\", name: \"py\")\n",
+            "#i Caption #j \\formal(#i,#j, \"Caption\")\n",
+            "anchor #ad stays zero width",
+        );
+        let trees = expand(source, &ExpandContext::default());
+        let Ok(trees) = trees else {
+            panic!("expected expansion, got {trees:?}");
+        };
+        assert_eq!(trees.bash, vec!["echo hi".to_string()]);
+        assert_eq!(trees.jupyter, vec!["print(1)".to_string()]);
+        assert!(trees.markdown.contains("Suzuri"));
+        assert!(trees.markdown.contains("Caption"));
+        assert!(trees.markdown.contains("anchor  stays zero width"));
+        assert!(!trees.markdown.contains("#a"));
+        assert!(!trees.markdown.contains("#ad"));
+        assert!(!trees.markdown.contains("echo hi"));
+        assert!(!trees.markdown.contains("print(1)"));
+        assert!(!trees.markdown.contains("\\def("));
+    }
+
+    #[test]
+    fn marker_segments_shadow_reject_cycles_and_fail_closed() {
+        let shadowed = concat!(
+            "#a outer #b \\def(#a,#b, name: \"x\") ",
+            "#c inner #d \\def(#c,#d, name: \"x\") ",
+            "#e #f \\var(#e,#f, name: \"x\")",
+        );
+        let trees = expand(shadowed, &ExpandContext::default());
+        let Ok(trees) = trees else {
+            panic!("expected expansion, got {trees:?}");
+        };
+        assert_eq!(trees.markdown.trim(), "inner");
+
+        let cyclic = "#a #x #y \\var(#x,#y, name: \"loop\") #b \\def(#a,#b, name: \"loop\")";
+        assert_eq!(
+            expand(cyclic, &ExpandContext::default()),
+            Err(ExpandError::CyclicDefinition {
+                name: "loop".to_string()
+            })
+        );
+        assert!(matches!(
+            expand(
+                "#a #b \\var(#a,#b, name: \"missing\")",
+                &ExpandContext::default()
+            ),
+            Err(ExpandError::UnboundVariable { .. })
+        ));
+        assert!(matches!(
+            expand(
+                "#a x #b \\base(#a,#b, \"unknown\")",
+                &ExpandContext::default()
+            ),
+            Err(ExpandError::UnboundBase { .. })
+        ));
+        assert!(matches!(
+            expand("#a x #b \\def(#a,#missing, name: \"x\")", &ExpandContext::default()),
+            Err(ExpandError::Malformed { .. })
+        ));
+        assert!(matches!(
+            expand(
+                "#a x #b \\def(#a,#b, name: \"bad name\")",
+                &ExpandContext::default()
+            ),
+            Err(ExpandError::InvalidName { .. })
+        ));
+        assert_eq!(
+            expand(r"\#1 literal #1", &ExpandContext::default()),
+            Ok(CodeTrees {
+                markdown: r"\#1 literal ".to_string(),
                 bash: Vec::new(),
                 jupyter: Vec::new(),
             })
