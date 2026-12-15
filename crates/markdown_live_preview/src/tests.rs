@@ -8859,3 +8859,92 @@ async fn a_figure_fence_becomes_a_figure_block(cx: &mut TestAppContext) {
         assert_eq!(height_estimate, Some(20));
     });
 }
+
+#[test]
+fn formal_output_lines_describe_verdicts() {
+    let hash = "a".repeat(64);
+    let verified = mathed_code_tree::FormalVerdict::Verified {
+        readback: "See(mary, bob)".to_string(),
+        unf_hash: hash.clone(),
+    };
+    assert_eq!(
+        formal_output_lines(&verified),
+        (
+            "✓ Formal check verified: See(mary, bob)".to_string(),
+            format!("unf {hash}")
+        )
+    );
+    let ambiguous = mathed_code_tree::FormalVerdict::NotConfluent {
+        readback: "See(mary, bob)".to_string(),
+    };
+    assert_eq!(
+        formal_output_lines(&ambiguous),
+        (
+            "! Formal check: no unique normal form".to_string(),
+            "See(mary, bob)".to_string()
+        )
+    );
+    let failed = mathed_code_tree::FormalVerdict::Failed("lexicon miss".to_string());
+    assert_eq!(
+        formal_output_lines(&failed),
+        (
+            "✗ Formal check failed".to_string(),
+            "lexicon miss".to_string()
+        )
+    );
+}
+
+#[gpui::test]
+async fn a_ready_formal_verdict_becomes_a_derived_block(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇ#a Mary sees Bob #b
+        \formal(#a,#b, "Mary sees Bob")
+    "#});
+    cx.executor().run_until_parked();
+
+    let verdict = mathed_code_tree::FormalVerdict::Verified {
+        readback: "See(mary, bob)".to_string(),
+        unf_hash: "600fbe115bf9d2788c7aaffbd64ff762762c48bb017d53338496b945ffa0d4e3"
+            .to_string(),
+    };
+    cx.update_editor(|editor, _, cx| {
+        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+            addon.formal_verdicts.insert(
+                "Mary sees Bob".to_string(),
+                FormalVerdictState::Ready(verdict),
+            );
+        }
+        recompute(editor, cx);
+    });
+    cx.executor().run_until_parked();
+
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let text = snapshot.text();
+        assert!(text.contains("\\formal("), "derived output must not rewrite source");
+        let addon = editor
+            .addon::<LivePreviewAddon>()
+            .expect("live preview addon");
+        let markers = addon.markers.as_ref().expect("markers");
+        let outputs = markers
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.kind, BlockRenderKind::FormalOutput { .. }))
+            .count();
+        assert_eq!(outputs, 1);
+        let applied = addon
+            .applied_blocks
+            .iter()
+            .filter(|block| matches!(block.kind, BlockRenderKind::FormalOutput { .. }))
+            .count();
+        assert_eq!(applied, 1);
+        assert!(
+            addon
+                .applied_blocks
+                .iter()
+                .any(|block| matches!(block.kind, BlockRenderKind::FormalOutput { .. })
+                    && block.below)
+        );
+    });
+}

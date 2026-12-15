@@ -11110,6 +11110,7 @@ dependencies = [
  "lsp",
  "markdown",
  "math_render",
+ "mathed_code_tree",
  "mermaid_render",
  "multi_buffer",
  "node_runtime",

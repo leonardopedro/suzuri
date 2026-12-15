@@ -453,6 +453,7 @@ markdown_live_preview = { path = "crates/markdown_live_preview" }
 markdown_writing = { path = "crates/markdown_writing" }
 markdown_preview = { path = "crates/markdown_preview" }
 math_render = { path = "crates/math_render" }
+mathed_code_tree = { path = "crates/mathed_code_tree" }
 menu = { path = "crates/menu" }
 mermaid_render = { path = "crates/mermaid_render" }
 migrator = { path = "crates/migrator" }

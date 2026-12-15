@@ -717,6 +717,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         figure_resize: None,
         concealed_math: Vec::new(),
         math_line_styles: BTreeMap::new(),
+        formal_verdicts: HashMap::default(),
         reveal_requires_focus: false,
         focused: false,
         focus_awaits_mouse_up: false,
@@ -731,6 +732,12 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
             .update(cx, |editor, cx| recompute(editor, cx))
             .ok();
     });
+}
+
+#[derive(Clone)]
+enum FormalVerdictState {
+    Pending,
+    Ready(mathed_code_tree::FormalVerdict),
 }
 
 #[derive(Clone)]
@@ -811,6 +818,9 @@ struct LivePreviewAddon {
     concealed_math: Vec<(Range<Anchor>, MathKey)>,
     /// Line styles `apply_math_line_styles` last applied, by key.
     math_line_styles: BTreeMap<usize, Vec<Range<Anchor>>>,
+    /// `\formal` statements whose kernel check is pending or complete,
+    /// keyed by the CNL sentence so editing the caption does not rerun it.
+    formal_verdicts: HashMap<String, FormalVerdictState>,
     /// Set by [`reveal_source_only_while_focused`]: the selection reveals
     /// source only while `focused`, so the editor reads as a rendered
     /// document until it is clicked into.
@@ -1380,6 +1390,11 @@ enum BlockRenderKind {
         /// The LaTeX between the delimiters.
         source: String,
     },
+    /// A derived result for a `\formal` statement. The source document keeps
+    /// the declaration; this widget draws the kernel verdict below it.
+    FormalOutput {
+        verdict: mathed_code_tree::FormalVerdict,
+    },
 }
 
 /// Obsidian's callout types, collapsed onto the handful of visual treatments
@@ -1705,6 +1720,7 @@ fn recompute(editor: &mut Editor, cx: &mut Context<Editor>) {
     let markers = if enabled && !editor.read_only(cx) {
         extract_markers(editor, cx).map(|mut markers| {
             attach_citation_rendering(&mut markers, editor, cx);
+            attach_formal_outputs(&mut markers, editor, cx);
             Arc::new(markers)
         })
     } else {
@@ -2080,6 +2096,100 @@ struct DesiredBlock<'a> {
     embed: Option<EmbedState>,
 }
 
+/// Adds one derived output block per `\formal` statement whose kernel
+/// verdict is known. The source text is left untouched; the block is anchored
+/// at the caption start and placed below that row.
+fn attach_formal_outputs(markers: &mut MarkerSet, editor: &mut Editor, cx: &mut Context<Editor>) {
+    let text = {
+        let multibuffer = editor.buffer().read(cx);
+        let Some(buffer) = multibuffer.as_singleton() else {
+            return;
+        };
+        buffer.read(cx).snapshot().text()
+    };
+    if !text.contains("\\formal") {
+        return;
+    }
+    let Ok(trees) = mathed_code_tree::expand(&text, &mathed_code_tree::ExpandContext::default())
+    else {
+        return;
+    };
+    if trees.formals.is_empty() {
+        return;
+    }
+    let binary = mathed_code_tree::FormalVerifier::new()
+        .binary()
+        .map(Path::to_path_buf);
+    if let Some(binary) = binary {
+        let mut pending_requests = Vec::new();
+        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+            for formal in &trees.formals {
+                let sentence = formal.spec.cnl.clone();
+                if addon.formal_verdicts.contains_key(&sentence) {
+                    continue;
+                }
+                addon
+                    .formal_verdicts
+                    .insert(sentence.clone(), FormalVerdictState::Pending);
+                pending_requests.push(sentence);
+            }
+        }
+        for sentence in pending_requests {
+            let binary = binary.clone();
+            let request = sentence.clone();
+            cx.spawn(async move |editor, cx| {
+                let verdict = cx
+                    .background_spawn(async move {
+                        mathed_code_tree::FormalVerifier::with_binary(Some(binary))
+                            .verify(&sentence)
+                    })
+                    .await;
+                let Some(verdict) = verdict else {
+                    return;
+                };
+                editor
+                    .update(cx, |editor, cx| {
+                        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                            addon
+                                .formal_verdicts
+                                .insert(request, FormalVerdictState::Ready(verdict));
+                        }
+                        recompute(editor, cx);
+                    })
+                    .log_err();
+            })
+            .detach();
+        }
+    }
+
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let verdicts: Vec<(usize, mathed_code_tree::FormalVerdict)> = {
+        let Some(addon) = editor.addon::<LivePreviewAddon>() else {
+            return;
+        };
+        trees
+            .formals
+            .iter()
+            .filter_map(|formal| match addon.formal_verdicts.get(&formal.spec.cnl) {
+                Some(FormalVerdictState::Ready(verdict)) => {
+                    Some((formal.caption_start, verdict.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    for (offset, verdict) in verdicts {
+        let offset = MultiBufferOffset(offset.min(snapshot.len().0));
+        let range = snapshot.anchor_before(offset)..snapshot.anchor_after(offset);
+        markers.blocks.push(BlockMarker {
+            range,
+            height_estimate: 1,
+            kind: BlockRenderKind::FormalOutput { verdict },
+            indent_columns: 0,
+        });
+    }
+}
+
 fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
         return;
@@ -2305,7 +2415,9 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             });
             if matches!(
                 marker.kind,
-                BlockRenderKind::Math { .. } | BlockRenderKind::Figure { .. }
+                BlockRenderKind::Math { .. }
+                    | BlockRenderKind::Figure { .. }
+                    | BlockRenderKind::FormalOutput { .. }
             ) {
                 // Editing display math keeps the rendering on screen: the
                 // widget moves below the revealed source and live-updates
@@ -2319,7 +2431,11 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         }
         let start_offset = marker.range.start.to_offset(&snapshot);
         let end_offset = marker.range.end.to_offset(&snapshot);
-        let mut source: String = snapshot.text_for_range(start_offset..end_offset).collect();
+        let mut source: String = if matches!(marker.kind, BlockRenderKind::FormalOutput { .. }) {
+            String::from("\\formal")
+        } else {
+            snapshot.text_for_range(start_offset..end_offset).collect()
+        };
         if source.trim().is_empty() {
             continue;
         }
@@ -2710,6 +2826,9 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 spec.clone(),
                 marker.indent_columns,
             ),
+            BlockRenderKind::FormalOutput { verdict } => {
+                render_formal_output(verdict.clone(), marker.indent_columns)
+            }
         };
         let placement = if below {
             BlockPlacement::Below(marker.range.end)
@@ -8531,6 +8650,65 @@ fn resize_figure_to(
         addon.last_resize_at = Some(std::time::Instant::now());
     }
     editor.edit([(start..line_end, updated.as_str())], cx);
+}
+
+fn formal_output_lines(
+    verdict: &mathed_code_tree::FormalVerdict,
+) -> (String, String) {
+    match verdict {
+        mathed_code_tree::FormalVerdict::Verified {
+            readback,
+            unf_hash,
+        } => (
+            format!("✓ Formal check verified: {readback}"),
+            format!("unf {unf_hash}"),
+        ),
+        mathed_code_tree::FormalVerdict::NotConfluent { readback } => (
+            "! Formal check: no unique normal form".to_string(),
+            readback.clone(),
+        ),
+        mathed_code_tree::FormalVerdict::Failed(reason) => (
+            "✗ Formal check failed".to_string(),
+            reason.clone(),
+        ),
+    }
+}
+
+fn render_formal_output(
+    verdict: mathed_code_tree::FormalVerdict,
+    indent_columns: u32,
+) -> RenderBlock {
+    Arc::new(move |block_cx| {
+        let colors = block_cx.app.theme().colors().clone();
+        let status = block_cx.app.theme().status();
+        let gutter_width =
+            block_cx.margins.gutter.full_width() + block_cx.em_width * indent_columns as f32;
+        let accent = match &verdict {
+            mathed_code_tree::FormalVerdict::Verified { .. } => status.success,
+            mathed_code_tree::FormalVerdict::NotConfluent { .. } => status.warning,
+            mathed_code_tree::FormalVerdict::Failed(_) => status.error,
+        };
+        let (heading, detail) = formal_output_lines(&verdict);
+        v_flex()
+            .pl(gutter_width)
+            .w(block_cx.max_width)
+            .pb_2()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .border_color(accent)
+                    .rounded_md()
+                    .child(Label::new(heading).color(Color::Custom(accent)))
+                    .child(
+                        Label::new(detail)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Custom(colors.text_muted)),
+                    ),
+            )
+            .into_any_element()
+    })
 }
 
 fn render_math_block(
