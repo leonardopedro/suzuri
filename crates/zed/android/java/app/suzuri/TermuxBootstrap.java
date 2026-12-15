@@ -140,6 +140,7 @@ final class TermuxBootstrap {
             installAvmCli(context, prefixDir);
             hydrateProfile(filesDir, prefixDir);
             installPkgShim(context, filesDir);
+            linkProfileInterpreters(filesDir, prefixDir);
             ensureDirectory(new File(prefixDir, "tmp"), 0700);
             return runSecondStage(homeDir, prefixDir);
         } catch (Exception error) {
@@ -411,6 +412,53 @@ final class TermuxBootstrap {
         } catch (IOException | ErrnoException error) {
             Log.e(LOG_TAG, "pkg shim install failed", error);
             return false;
+        }
+    }
+
+    // The bridge tree's scripts keep the upstream `#!/data/data/com.termux/files/usr/bin/{bash,sh}`
+    // line, which names the prefix's `bin`, while the shell the profile hydrates
+    // lives in `profile/bin`. A relative link there lets those scripts start
+    // without rewriting their first line; a prefix that already has the
+    // interpreter keeps its own.
+    private static void linkProfileInterpreters(File filesDir, File prefixDir) {
+        File binDir = new File(prefixDir, "bin");
+        for (String interpreter : new String[] {"bash", "sh"}) {
+            String target = interpreter;
+            // A profile from `tier0-bootstrap` carries `bash` but no `sh`, and
+            // bash runs as a POSIX shell when the caller's name ends in `sh`.
+            if (interpreter.equals("sh") && !new File(filesDir, "profile/bin/sh").isFile()) {
+                target = "bash";
+            }
+            if (!new File(filesDir, "profile/bin/" + target).isFile()) {
+                continue;
+            }
+            File link = new File(binDir, interpreter);
+            String relativeTarget = "../../profile/bin/" + target;
+            if (pathExistsRaw(link)) {
+                try {
+                    String currentTarget = Os.readlink(link.getAbsolutePath());
+                    if (relativeTarget.equals(currentTarget)) {
+                        continue;
+                    }
+                    // A link this method wrote for an older target is replaced;
+                    // anything else, including Termux's own interpreter links,
+                    // is left alone.
+                    if (!currentTarget.startsWith("../profile/bin/")
+                            && !currentTarget.startsWith("../../profile/bin/")) {
+                        continue;
+                    }
+                    Os.remove(link.getAbsolutePath());
+                } catch (ErrnoException error) {
+                    continue;
+                }
+            }
+            try {
+                ensureDirectory(binDir, 0700);
+                Os.symlink(relativeTarget, link.getAbsolutePath());
+                Log.i(LOG_TAG, "Linked " + link.getAbsolutePath() + " to the profile's " + target);
+            } catch (IOException | ErrnoException error) {
+                Log.e(LOG_TAG, "Linking " + link.getAbsolutePath() + " failed", error);
+            }
         }
     }
 

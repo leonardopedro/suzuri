@@ -72,13 +72,15 @@ pub fn get_system_shell() -> String {
     if cfg!(windows) {
         get_windows_system_shell()
     } else {
-        std::env::var("SHELL").unwrap_or("/bin/sh".to_string())
+        std::env::var("SHELL").unwrap_or_else(|_| get_default_system_shell())
     }
 }
 
 pub fn get_default_system_shell() -> String {
     if cfg!(windows) {
         get_windows_system_shell()
+    } else if cfg!(target_os = "android") {
+        "/system/bin/sh".to_string()
     } else {
         "/bin/sh".to_string()
     }
@@ -93,7 +95,7 @@ pub fn get_default_system_shell_preferring_bash() -> String {
 
     #[cfg(not(windows))]
     {
-        "/bin/sh".to_string()
+        get_default_system_shell()
     }
 }
 

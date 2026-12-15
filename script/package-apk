@@ -445,6 +445,8 @@ PY
 
 zipalign -f 4 "$work/deterministic.apk" "$work/aligned.apk"
 
+# v1 adds META-INF entries that apksigcopier cannot reproduce with build-tools 35+,
+# and apksigner would otherwise replace the zipalign padding; minSdk 26 needs v2/v3 only.
 keystore=${SUZURI_RELEASE_KEYSTORE:-}
 if [[ -n "$keystore" ]]; then
   [[ -r "$keystore" ]] || die "Unreadable SUZURI_RELEASE_KEYSTORE: $keystore"
@@ -458,6 +460,8 @@ if [[ -n "$keystore" ]]; then
       --ks-key-alias "$SUZURI_RELEASE_KEY_ALIAS" \
       --ks-pass env:SUZURI_RELEASE_KS_PASS \
       --key-pass env:SUZURI_RELEASE_KEY_PASS \
+      --v1-signing-enabled false \
+      --alignment-preserved \
       --out "$output" \
       "$work/aligned.apk"
 else
@@ -475,6 +479,8 @@ else
     --ks-key-alias androiddebugkey \
     --ks-pass pass:android \
     --key-pass pass:android \
+    --v1-signing-enabled false \
+    --alignment-preserved \
     --out "$output" \
     "$work/aligned.apk"
 fi

@@ -1091,6 +1091,83 @@ fn find_logical_line_start(grid: &Grid<AlacCell>, current: i32, topmost: i32) ->
     line_start
 }
 
+pub(super) fn cursor_column_delta_on_logical_line(
+    term: &AlacrittyTerm,
+    target: Point,
+) -> Option<isize> {
+    let grid = term.grid();
+    let columns = grid.columns();
+    if columns == 0 {
+        return None;
+    }
+
+    let cursor = &grid.cursor;
+    let cursor_line = cursor.point.line.0;
+    let cursor_column = cursor.point.column.0.min(columns - 1);
+
+    let line_start = find_logical_line_start(grid, cursor_line, grid.topmost_line().0);
+    let bottommost = grid.bottommost_line().0;
+    let mut line_end = cursor_line;
+    while line_end < bottommost
+        && grid[Line(line_end)][Column(columns - 1)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    {
+        line_end += 1;
+    }
+
+    if target.line < line_start || target.line > line_end {
+        return None;
+    }
+
+    let target_column = target.column.min(columns - 1);
+    let mut logical_index = 0usize;
+    let mut cursor_index = None;
+    let mut target_index = None;
+    let mut last_content_end = 0usize;
+
+    for row_index in line_start..=line_end {
+        for column_index in 0..columns {
+            let cell = &grid[Line(row_index)][Column(column_index)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                let previous_index = logical_index.saturating_sub(1);
+                if row_index == cursor_line && column_index == cursor_column {
+                    cursor_index = Some(previous_index);
+                }
+                if row_index == target.line && column_index == target_column {
+                    target_index = Some(previous_index);
+                }
+                continue;
+            }
+
+            if row_index == cursor_line && column_index == cursor_column {
+                cursor_index = Some(if cursor.input_needs_wrap {
+                    logical_index + 1
+                } else {
+                    logical_index
+                });
+            }
+            if row_index == target.line && column_index == target_column {
+                target_index = Some(logical_index);
+            }
+            if cell.c != ' ' && cell.c != '\0' {
+                last_content_end = logical_index + 1;
+            }
+            logical_index += 1;
+        }
+    }
+
+    let cursor_index = cursor_index?;
+    let target_index = target_index?;
+    let clamped_target = target_index.min(last_content_end.max(cursor_index));
+    isize::try_from(clamped_target)
+        .ok()?
+        .checked_sub(isize::try_from(cursor_index).ok()?)
+}
+
 fn row_to_string(row: &Row<AlacCell>) -> String {
     row[..Column(row.len())]
         .iter()

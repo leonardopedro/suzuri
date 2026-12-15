@@ -28,10 +28,11 @@ use editor::{
     },
 };
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, ElementId, Empty, Entity, Focusable as _, Font,
-    FontWeight, HighlightStyle, Hsla, ImageSource, IntoElement, MouseButton, MouseDownEvent,
-    Resource, RetainAllImageCache, SharedString, SharedUri, StrikethroughStyle, Subscription,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, Window, actions, rems, svg,
+    App, AppContext as _, Bounds, ClipboardItem, Context, DispatchPhase, ElementId, Empty, Entity,
+    Focusable as _, Font, FontWeight, HighlightStyle, Hsla, ImageSource, IntoElement, MouseButton,
+    MouseDownEvent, Pixels, Resource, RetainAllImageCache, SharedString, SharedUri,
+    StrikethroughStyle, Subscription, TextStyleRefinement, TouchDragEvent, TouchPhase,
+    UnderlineStyle, WeakEntity, Window, actions, canvas, point, px, rems, size, svg,
 };
 use language::LanguageName;
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
@@ -41,9 +42,12 @@ use multi_buffer::{
 };
 use project::{PathChange, Project, ProjectPath};
 use settings::{IntoGpui as _, RegisterSetting, Settings, SettingsStore};
+use task::{RevealStrategy, SpawnInTerminal, TaskId};
+use terminal_view::TerminalView;
 use text::Point;
 use ui::{Checkbox, ContextMenu, ContextMenuEntry, ToggleState, prelude::*};
 use util::ResultExt as _;
+use wayland_view::{FigureSlot, WaylandView, register_figure_slot};
 
 actions!(
     markdown,
@@ -708,6 +712,9 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         last_resize_at: None,
         image_move: None,
         callout_collapse: Vec::new(),
+        figure_states: HashMap::default(),
+        figure_errors: HashMap::default(),
+        figure_resize: None,
         concealed_math: Vec::new(),
         math_line_styles: BTreeMap::new(),
         reveal_requires_focus: false,
@@ -724,6 +731,20 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
             .update(cx, |editor, cx| recompute(editor, cx))
             .ok();
     });
+}
+
+#[derive(Clone)]
+enum FigureState {
+    /// The command was started and its slot registered; the client has not
+    /// mapped a toplevel yet, or the PTY's terminal is still being created.
+    Pending,
+    Bound(FigureContent),
+}
+
+#[derive(Clone)]
+enum FigureContent {
+    Wayland(Entity<WaylandView>),
+    Terminal(Entity<TerminalView>),
 }
 
 struct LivePreviewAddon {
@@ -775,6 +796,16 @@ struct LivePreviewAddon {
     /// overriding the `+`/`-` their syntax asks for. Anchored, so the state
     /// follows the callout as text above it changes.
     callout_collapse: Vec<(Range<Anchor>, bool)>,
+    /// Figures whose client is starting or bound, keyed by the fence's first
+    /// anchor so the view survives the block being reinserted (a resize, or
+    /// source revealed under the selection) while the fence stays in place.
+    figure_states: HashMap<Anchor, FigureState>,
+    /// Why a figure's last launch failed, shown in its card until the next
+    /// attempt.
+    figure_errors: HashMap<Anchor, SharedString>,
+    /// Set when a resize grip is pressed, so the drag can be measured from
+    /// where the finger landed rather than from the grip's moving edges.
+    figure_resize: Option<FigureResizeStart>,
     /// Inline formulas concealed behind their rendered image this pass,
     /// whose rows `apply_math_line_styles` grows to fit.
     concealed_math: Vec<(Range<Anchor>, MathKey)>,
@@ -1093,10 +1124,207 @@ struct ReferencesNote {
     url: SharedString,
 }
 
+/// A ```` ```figure ```` directive: a Wayland client or a PTY embedded in the
+/// document as a block-level figure.
+///
+/// The fence carries the whole declaration, so the document's text stays the
+/// authority for what runs and how large the figure is:
+///
+/// ```text
+/// figure app_id="foot*" launch="foot" w=640 h=360
+/// figure kind=pty launch="top" w=640 h=360
+/// ```
+#[derive(Clone, PartialEq)]
+struct FigureSpec {
+    /// What the figure embeds. `kind=pty` runs the command in a terminal;
+    /// every other fence embeds a Wayland client.
+    kind: FigureKind,
+    /// Glob over the client's `app_id`. The first client that matches a
+    /// registered slot is drawn here instead of opening a workspace tab.
+    /// Unused by a PTY figure, which has no client to claim.
+    app_id: String,
+    /// Shell command that starts the client or the PTY process.
+    launch: String,
+    /// Requested figure size in logical pixels. The block passes it to the
+    /// view, whose bounds drive `WaylandCompositor::configure`.
+    width: f32,
+    height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FigureKind {
+    /// A Wayland client claimed by its `app_id`.
+    Wayland,
+    /// A shell command running in an embedded PTY.
+    Pty,
+}
+
+const FIGURE_DEFAULT_WIDTH: f32 = 480.0;
+const FIGURE_DEFAULT_HEIGHT: f32 = 360.0;
+/// Below this a client has no usable surface, so a resize stops here.
+const FIGURE_MIN_SIZE: f32 = 96.0;
+/// Roughly one text row. A block's height is counted in rows, and the marker
+/// pass has no line height of its own; the editor measures the laid-out
+/// widget afterwards, so this only has to land in the right order.
+const FIGURE_ROW_HEIGHT: f32 = 20.0;
+/// The resize grip under a bound figure. It sits in the document flow because
+/// an absolutely positioned child of a block is not painted.
+const FIGURE_GRIP_HEIGHT: f32 = 24.0;
+
+/// The rows a figure of `height` pixels occupies, grip included.
+fn figure_rows(height: f32) -> u32 {
+    ((height + FIGURE_GRIP_HEIGHT) / FIGURE_ROW_HEIGHT)
+        .ceil()
+        .max(1.0) as u32
+}
+
+/// Reads a fenced block's info string as a figure directive.
+///
+/// Returns `None` for every fence that is not a complete declaration, so a
+/// typo leaves an ordinary code block on screen instead of a card that could
+/// never start its client.
+fn parse_figure_info(info: &str) -> Option<FigureSpec> {
+    let mut rest = info.trim_start();
+    let name_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    if &rest[..name_end] != "figure" {
+        return None;
+    }
+    rest = &rest[name_end..];
+
+    let mut spec = FigureSpec {
+        kind: FigureKind::Wayland,
+        app_id: "*".to_string(),
+        launch: String::new(),
+        width: FIGURE_DEFAULT_WIDTH,
+        height: FIGURE_DEFAULT_HEIGHT,
+    };
+    let mut saw_app_id = false;
+    let mut saw_launch = false;
+    for (key, range) in figure_options(rest) {
+        let raw = &rest[range];
+        // A quoted value must be closed: an unterminated quote is a typo, not
+        // a command.
+        let value = match raw.strip_prefix('"') {
+            Some(quoted) => quoted.strip_suffix('"')?.to_string(),
+            None => raw.to_string(),
+        };
+        match key.as_str() {
+            "kind" => {
+                spec.kind = match value.as_str() {
+                    "wayland" => FigureKind::Wayland,
+                    "pty" => FigureKind::Pty,
+                    _ => return None,
+                };
+            }
+            "app_id" if !saw_app_id => {
+                saw_app_id = true;
+                spec.app_id = value;
+            }
+            "launch" if !saw_launch => {
+                saw_launch = true;
+                spec.launch = value;
+            }
+            "w" => spec.width = parse_figure_size(&value)?,
+            "h" => spec.height = parse_figure_size(&value)?,
+            _ => return None,
+        }
+    }
+
+    if spec.launch.trim().is_empty() {
+        return None;
+    }
+    spec.width = spec.width.max(FIGURE_MIN_SIZE);
+    spec.height = spec.height.max(FIGURE_MIN_SIZE);
+    Some(spec)
+}
+
+/// The `key=value` options of a figure fence, with each value's byte range.
+///
+/// Bytes inside a quoted value do not separate options, so a launch command
+/// can carry spaces.
+fn figure_options(info: &str) -> Vec<(String, Range<usize>)> {
+    let mut options = Vec::new();
+    let mut key_start = 0;
+    let mut equals_at: Option<usize> = None;
+    let mut in_quote = false;
+    for (index, byte) in info.bytes().enumerate() {
+        match byte {
+            b'"' => in_quote = !in_quote,
+            b'=' if !in_quote && equals_at.is_none() => equals_at = Some(index),
+            b' ' | b'\t' if !in_quote => {
+                if let Some(equals) = equals_at.take() {
+                    options.push((info[key_start..equals].to_string(), equals + 1..index));
+                }
+                key_start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(equals) = equals_at {
+        options.push((info[key_start..equals].to_string(), equals + 1..info.len()));
+    }
+    options
+}
+
+/// The info string of a fenced block's opening line, whatever fence the
+/// markdown uses (` ``` ` or `~~~`, three or more characters).
+fn fence_info(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let fence = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let body = line.trim_start_matches(fence);
+    (line.len() - body.len() >= 3).then(|| body.trim_start())
+}
+
+fn parse_figure_size(value: &str) -> Option<f32> {
+    let size = value.trim_end_matches("px").parse::<f32>().ok()?;
+    (size.is_finite() && size > 0.0).then_some(size)
+}
+
+/// Rewrites only the `w`/`h` options of a figure fence. Every other option is
+/// kept as written, so a resize cannot alter what the figure runs.
+fn with_figure_size(info: &str, width: f32, height: f32) -> String {
+    let line = info.trim_end();
+    let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
+    let mut has_width = false;
+    let mut has_height = false;
+    for (key, range) in figure_options(line) {
+        match key.as_str() {
+            "w" => {
+                has_width = true;
+                replacements.push((range, format!("{width:.0}")));
+            }
+            "h" => {
+                has_height = true;
+                replacements.push((range, format!("{height:.0}")));
+            }
+            _ => {}
+        }
+    }
+
+    let mut updated = line.to_string();
+    // Replace from the end so the ranges before each one stay valid.
+    for (range, value) in replacements.into_iter().rev() {
+        updated.replace_range(range, &value);
+    }
+    if !has_width {
+        updated.push_str(&format!(" w={width:.0}"));
+    }
+    if !has_height {
+        updated.push_str(&format!(" h={height:.0}"));
+    }
+    updated
+}
+
 #[derive(Clone, PartialEq)]
 enum BlockRenderKind {
     /// Rendered through `MarkdownElement`.
     Markdown,
+    /// A Wayland client embedded as a block-level figure. Block placement is
+    /// what keeps it off the text baseline: a figure always occupies whole
+    /// rows, never a position inside a line.
+    Figure {
+        spec: FigureSpec,
+    },
     /// An ATX heading. It stays rendered when selected, showing its raw
     /// source inside the styled block so keyboard navigation does not collapse
     /// the heading back to an ordinary editor line.
@@ -2048,9 +2276,13 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     // --- Block widgets ---
 
     let mut desired_blocks: HashMap<(usize, usize), DesiredBlock<'_>> = HashMap::default();
+    let mut figure_keys: HashSet<Anchor> = HashSet::default();
     for marker in &markers.blocks {
         if matches!(marker.kind, BlockRenderKind::Heading { .. }) {
             continue;
+        }
+        if matches!(marker.kind, BlockRenderKind::Figure { .. }) {
+            figure_keys.insert(marker.range.start);
         }
         let start = marker.range.start.to_point(&snapshot);
         let end = marker.range.end.to_point(&snapshot);
@@ -2071,10 +2303,15 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 let revealed_end = revealed.end.to_point(&snapshot).row;
                 revealed_start <= end.row && start.row <= revealed_end
             });
-            if matches!(marker.kind, BlockRenderKind::Math { .. }) {
+            if matches!(
+                marker.kind,
+                BlockRenderKind::Math { .. } | BlockRenderKind::Figure { .. }
+            ) {
                 // Editing display math keeps the rendering on screen: the
                 // widget moves below the revealed source and live-updates
-                // as the formula is typed, following Obsidian.
+                // as the formula is typed, following Obsidian. A figure does
+                // the same, because tearing the widget down would close its
+                // client; the figure redraws below the fence instead.
                 below = true;
             } else if !keeps_widget_when_selected || explicitly_revealed {
                 continue;
@@ -2374,7 +2611,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 render_frontmatter_block(weak_editor.clone(), marker.range.clone(), source.clone())
             }
             BlockRenderKind::Embed { target, section } => {
-                let state = embed.clone().unwrap_or(EmbedState::Missing);
+                let state = embed.unwrap_or(EmbedState::Missing);
                 let body = match &state {
                     EmbedState::Ready { body, .. } => Some(cx.new(|cx| {
                         Markdown::new_with_options(
@@ -2467,6 +2704,12 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     marker.indent_columns,
                 )
             }
+            BlockRenderKind::Figure { spec } => render_figure_block(
+                weak_editor.clone(),
+                marker.range.clone(),
+                spec.clone(),
+                marker.indent_columns,
+            ),
         };
         let placement = if below {
             BlockPlacement::Below(marker.range.end)
@@ -2520,6 +2763,11 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
         addon.applied_blocks = new_applied_blocks;
         addon.markdown_blocks = markdown_blocks;
+        // A figure whose fence is gone must drop its view, which tells the
+        // client to close; keeping the state would leave a hidden client
+        // running with nowhere to draw.
+        addon.figure_states.retain(|key, _| figure_keys.contains(key));
+        addon.figure_errors.retain(|key, _| figure_keys.contains(key));
     }
 }
 
@@ -2658,6 +2906,8 @@ fn clear_decorations(
     editor.set_concealments(TypeId::of::<LivePreviewFoldTag>(), Vec::new(), cx);
     if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
         addon.concealed_math.clear();
+        addon.figure_states.clear();
+        addon.figure_errors.clear();
     }
     apply_math_line_styles(editor, cx);
     if !applied_blocks.is_empty() {
@@ -7736,6 +7986,553 @@ fn render_callout_block(
 /// not parse — it shows the source text instead: the buffer content must
 /// never disappear. In below mode the source lines are already visible above
 /// the widget, so those states render nothing.
+/// Drag payload for a figure's corner handle.
+struct FigureResizeDrag {
+    key: Anchor,
+}
+
+/// Where a resize drag began: the fence, the pointer, and the figure's size at
+/// that moment. The gesture is measured as a delta from here, because the
+/// grip's own bounds move as the figure grows.
+#[derive(Clone)]
+struct FigureResizeStart {
+    key: Anchor,
+    pointer: gpui::Point<gpui::Pixels>,
+    width: f32,
+    height: f32,
+}
+
+/// A figure block: a card that starts its client, then the embedded
+/// `WaylandView` once a matching client claims the slot.
+///
+/// The fence's `w`/`h` are the only source of the figure's size. The view
+/// reports its laid-out bounds to the compositor, so a resize reaches the
+/// client as a `configure` once the new size is written back into the fence.
+fn render_figure_block(
+    editor: WeakEntity<Editor>,
+    range: Range<Anchor>,
+    spec: FigureSpec,
+    indent_columns: u32,
+) -> RenderBlock {
+    Arc::new(move |block_cx| {
+        let colors = block_cx.app.theme().colors().clone();
+        let gutter_width =
+            block_cx.margins.gutter.full_width() + block_cx.em_width * indent_columns as f32;
+        let key = range.start;
+        let block_id = block_cx.block_id;
+        let (state, error) = editor
+            .upgrade()
+            .and_then(|entity| {
+                let editor_ref = entity.read(block_cx.app);
+                let addon = editor_ref.addon::<LivePreviewAddon>()?;
+                Some((
+                    addon.figure_states.get(&key).cloned(),
+                    addon.figure_errors.get(&key).cloned(),
+                ))
+            })
+            .unwrap_or((None, None));
+
+        let width = gpui::px(spec.width).max(gpui::px(FIGURE_MIN_SIZE));
+        let height = gpui::px(spec.height).max(gpui::px(FIGURE_MIN_SIZE));
+
+        let content: gpui::AnyElement = match &state {
+            Some(FigureState::Bound(FigureContent::Wayland(view))) => div()
+                .w(width)
+                .h(height)
+                .child(view.clone())
+                .into_any_element(),
+            Some(FigureState::Bound(FigureContent::Terminal(view))) => div()
+                .w(width)
+                .h(height)
+                .child(view.clone())
+                .into_any_element(),
+            _ => {
+                let launch_editor = editor.clone();
+                let launch_spec = spec.clone();
+                let title = match (&state, spec.kind) {
+                    (Some(FigureState::Pending), FigureKind::Pty) => "Starting the terminal…",
+                    (Some(FigureState::Pending), FigureKind::Wayland) => "Waiting for the client…",
+                    _ => "Figure",
+                };
+                v_flex()
+                    .w(width)
+                    .h(height)
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_3()
+                    .border_1()
+                    .border_color(colors.border)
+                    .rounded_md()
+                    .child(
+                        Icon::new(IconName::Image)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(title).size(LabelSize::Small))
+                    .child(
+                        Label::new(spec.launch.clone())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .when_some(error, |this, error| {
+                        this.child(
+                            Label::new(error)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Error),
+                        )
+                    })
+                    .when(state.is_none(), |this| {
+                        this.child(Button::new(block_id, "Launch").on_click(
+                            move |_, window, cx| {
+                                let spec = launch_spec.clone();
+                                launch_editor
+                                    .update(cx, |editor, cx| {
+                                        launch_figure(editor, key, &spec, window, cx)
+                                    })
+                                    .log_err();
+                            },
+                        ))
+                    })
+                    .into_any_element()
+            }
+        };
+
+        let press_editor = editor.clone();
+        let move_editor = editor.clone();
+        let move_range = range.clone();
+        let press_width = spec.width;
+        let press_height = spec.height;
+        // A finger never produces the mouse moves that `on_drag` needs: Android
+        // reports it as touch events, which GPUI recognizes as a touch drag of
+        // its own. The grip therefore needs its own bounds to claim that drag,
+        // and a zero-sized canvas is the only place a block gets them.
+        let touch_editor = editor.clone();
+        let touch_range = range.clone();
+        let touch_spec = spec.clone();
+        let touch_width = width;
+        let touch_height = height;
+        div()
+            .pl(gutter_width)
+            .w(block_cx.max_width)
+            .child({
+                canvas(
+                    move |_, _, _| {},
+                    move |bounds, _, window, _cx| {
+                        window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            match event.phase {
+                                TouchPhase::Started => {
+                                    if window.default_prevented() {
+                                        return;
+                                    }
+                                    let grip = Bounds {
+                                        origin: bounds.origin
+                                            + point(Pixels::ZERO, touch_height),
+                                        size: size(touch_width, px(FIGURE_GRIP_HEIGHT)),
+                                    };
+                                    if !grip.contains(&event.start_position) {
+                                        return;
+                                    }
+                                    // Claim the drag, so the editor does not read
+                                    // it as a text selection.
+                                    window.prevent_default();
+                                    let start = FigureResizeStart {
+                                        key,
+                                        pointer: event.start_position,
+                                        width: touch_spec.width,
+                                        height: touch_spec.height,
+                                    };
+                                    touch_editor
+                                        .update(cx, |editor, _| {
+                                            if let Some(addon) =
+                                                editor.addon_mut::<LivePreviewAddon>()
+                                            {
+                                                addon.figure_resize = Some(start);
+                                            }
+                                        })
+                                        .log_err();
+                                }
+                                TouchPhase::Moved => {
+                                    let start = touch_editor
+                                        .read_with(cx, |editor, _| {
+                                            editor.addon::<LivePreviewAddon>().and_then(
+                                                |addon| addon.figure_resize.clone(),
+                                            )
+                                        })
+                                        .ok()
+                                        .flatten();
+                                    let Some(start) = start else {
+                                        return;
+                                    };
+                                    if start.key != key {
+                                        return;
+                                    }
+                                    let width = (start.width
+                                        + f32::from(event.position.x - start.pointer.x))
+                                    .max(FIGURE_MIN_SIZE);
+                                    let height = (start.height
+                                        + f32::from(event.position.y - start.pointer.y))
+                                    .max(FIGURE_MIN_SIZE);
+                                    let width = (width / 4.).round() * 4.;
+                                    let height = (height / 4.).round() * 4.;
+                                    let range = touch_range.clone();
+                                    touch_editor
+                                        .update(cx, |editor, cx| {
+                                            resize_figure_to(editor, &range, width, height, cx)
+                                        })
+                                        .log_err();
+                                }
+                                _ => {
+                                    touch_editor
+                                        .update(cx, |editor, _| {
+                                            if let Some(addon) =
+                                                editor.addon_mut::<LivePreviewAddon>()
+                                            {
+                                                addon.figure_resize = None;
+                                            }
+                                        })
+                                        .log_err();
+                                }
+                            }
+                        });
+                    },
+                )
+                .w(Pixels::ZERO)
+                .h(Pixels::ZERO)
+            })
+            .child(
+                v_flex()
+                    .w(width)
+                    .child(
+                        div()
+                            .id(block_id)
+                            .w(width)
+                            .h(height)
+                            .overflow_hidden()
+                            .rounded_md()
+                            // The editor would otherwise take this press as the
+                            // start of a text selection and drop the figure's own
+                            // click handling.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(content),
+                    )
+                    .when(matches!(state, Some(FigureState::Bound(_))), |this| {
+                        this.child(
+                            h_flex()
+                                .w(width)
+                                .h(gpui::px(FIGURE_GRIP_HEIGHT))
+                                .justify_end()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id((block_id.into(), "resize"))
+                                        .h_full()
+                                        .w_20()
+                                        .h_flex()
+                                        .justify_center()
+                                        .items_center()
+                                        .rounded_md()
+                                        .cursor_nwse_resize()
+                                        .hover(|style| style.bg(colors.element_hover))
+                                        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                            cx.stop_propagation();
+                                            let start = FigureResizeStart {
+                                                key,
+                                                pointer: event.position,
+                                                width: press_width,
+                                                height: press_height,
+                                            };
+                                            press_editor
+                                                .update(cx, |editor, _| {
+                                                    if let Some(addon) =
+                                                        editor.addon_mut::<LivePreviewAddon>()
+                                                    {
+                                                        addon.figure_resize = Some(start);
+                                                    }
+                                                })
+                                                .log_err();
+                                        })
+                                        .on_drag(FigureResizeDrag { key }, |_, _, _, cx| {
+                                            cx.new(|_| EmptyDragPreview)
+                                        })
+                                        .on_drag_move::<FigureResizeDrag>(move |event, _, cx| {
+                                            if event.drag(cx).key != key {
+                                                return;
+                                            }
+                                            let start = move_editor
+                                                .read_with(cx, |editor, _| {
+                                                    editor
+                                                        .addon::<LivePreviewAddon>()
+                                                        .and_then(|addon| {
+                                                            addon.figure_resize.clone()
+                                                        })
+                                                })
+                                                .ok()
+                                                .flatten();
+                                            let Some(start) = start else {
+                                                return;
+                                            };
+                                            if start.key != key {
+                                                return;
+                                            }
+                                            let width = (start.width
+                                                + f32::from(
+                                                    event.event.position.x - start.pointer.x,
+                                                ))
+                                            .max(FIGURE_MIN_SIZE);
+                                            let height = (start.height
+                                                + f32::from(
+                                                    event.event.position.y - start.pointer.y,
+                                                ))
+                                            .max(FIGURE_MIN_SIZE);
+                                            // Snap to 4px so a drag writes the fence a few dozen
+                                            // times rather than once per pixel.
+                                            let width = (width / 4.).round() * 4.;
+                                            let height = (height / 4.).round() * 4.;
+                                            let range = move_range.clone();
+                                            move_editor
+                                                .update(cx, |editor, cx| {
+                                                    resize_figure_to(
+                                                        editor, &range, width, height, cx,
+                                                    )
+                                                })
+                                                .log_err();
+                                        })
+                                        .child(
+                                            Label::new("⇲ size")
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        ),
+                                ),
+                        )
+                    })
+            )
+            .into_any_element()
+    })
+}
+
+/// Starts a figure's content: a Wayland client claimed by a slot, or a PTY
+/// terminal created here.
+fn launch_figure(
+    editor: &mut Editor,
+    key: Anchor,
+    spec: &FigureSpec,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let already_started = editor
+        .addon::<LivePreviewAddon>()
+        .is_some_and(|addon| addon.figure_states.contains_key(&key));
+    if already_started {
+        return;
+    }
+
+    match spec.kind {
+        FigureKind::Wayland => launch_wayland_figure(editor, key, spec, cx),
+        FigureKind::Pty => launch_pty_figure(editor, key, spec, window, cx),
+    }
+}
+
+/// Starts a Wayland client and registers the slot that will claim it.
+fn launch_wayland_figure(
+    editor: &mut Editor,
+    key: Anchor,
+    spec: &FigureSpec,
+    cx: &mut Context<Editor>,
+) {
+    // Spawn before registering: the compositor reports the new toplevel on
+    // the foreground thread, so a slot registered right after `spawn` cannot
+    // miss it, and a command that fails to start leaves no slot behind.
+    if let Err(error) = spawn_figure_client(&spec.launch, cx) {
+        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+            addon.figure_errors.insert(
+                key,
+                SharedString::from(format!("Cannot start `{}`: {error}", spec.launch)),
+            );
+        }
+        cx.notify();
+        return;
+    }
+
+    let this = cx.entity().downgrade();
+    register_figure_slot(
+        FigureSlot {
+            app_id: spec.app_id.clone(),
+            bind: Box::new(move |view, _window, cx| {
+                this.update(cx, |editor, cx| {
+                    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                        addon.figure_errors.remove(&key);
+                        addon
+                            .figure_states
+                            .insert(key, FigureState::Bound(FigureContent::Wayland(view)));
+                    }
+                    cx.notify();
+                })
+                .log_err();
+            }),
+        },
+        cx,
+    );
+    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+        addon.figure_errors.remove(&key);
+        addon.figure_states.insert(key, FigureState::Pending);
+    }
+    cx.notify();
+}
+
+/// Builds the task that runs a PTY figure's command. The command goes through
+/// a shell so the fence can carry arguments, pipes and the like.
+fn pty_figure_task(command: &str) -> SpawnInTerminal {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
+    SpawnInTerminal {
+        id: TaskId("figure".to_string()),
+        label: "Figure".to_string(),
+        full_label: command.to_string(),
+        command: Some(shell),
+        args: vec!["-c".to_string(), command.to_string()],
+        command_label: command.to_string(),
+        // The figure owns the terminal; it must not open a task tab.
+        reveal: RevealStrategy::Never,
+        show_summary: false,
+        show_command: false,
+        show_rerun: false,
+        ..Default::default()
+    }
+}
+
+/// Creates a terminal running the fence's command and embeds its view, so the
+/// document carries a live PTY the same way it carries a Wayland client.
+fn launch_pty_figure(
+    editor: &mut Editor,
+    key: Anchor,
+    spec: &FigureSpec,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let (Some(workspace), Some(project)) = (editor.workspace(), editor.project().cloned()) else {
+        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+            addon.figure_errors.insert(
+                key,
+                SharedString::from(format!(
+                    "Cannot start `{}`: no open project",
+                    spec.launch
+                )),
+            );
+        }
+        cx.notify();
+        return;
+    };
+
+    let terminal_task = project.update(cx, |project, cx| {
+        project.create_terminal_task(pty_figure_task(&spec.launch), cx)
+    });
+    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+        addon.figure_errors.remove(&key);
+        addon.figure_states.insert(key, FigureState::Pending);
+    }
+    cx.notify();
+
+    let workspace = workspace.downgrade();
+    cx.spawn_in(window, async move |editor, cx| {
+        let terminal = match terminal_task.await {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                editor.update_in(cx, |editor, _window, cx| {
+                    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                        addon.figure_errors.insert(
+                            key,
+                            SharedString::from(format!("Cannot start the terminal: {error}")),
+                        );
+                        addon.figure_states.remove(&key);
+                    }
+                    cx.notify();
+                })?;
+                return anyhow::Ok(());
+            }
+        };
+        editor.update_in(cx, |editor, window, cx| {
+            let Some(project) = editor.project().cloned() else {
+                return;
+            };
+            let view = cx.new(|cx| {
+                TerminalView::new(
+                    terminal,
+                    workspace,
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                )
+            });
+            if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                addon
+                    .figure_states
+                    .insert(key, FigureState::Bound(FigureContent::Terminal(view)));
+            }
+            cx.notify();
+        })?;
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+/// Runs a figure's command with the app's environment, which carries the
+/// Wayland socket and the active profile's `PATH` on the device.
+fn spawn_figure_client(command: &str, cx: &App) -> std::io::Result<()> {
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "sh".into());
+    let mut launch = util::command::Command::new(shell);
+    launch.arg("-c").arg(command);
+    let mut child = launch.spawn()?;
+    let command = command.to_string();
+    // The client runs for as long as its window is open; reap it in the
+    // background so a finished client cannot become a zombie.
+    cx.background_spawn(async move {
+        match child.status().await {
+            Ok(status) if !status.success() => {
+                log::debug!("figure client `{command}` exited with {status}")
+            }
+            Ok(_) => {}
+            Err(error) => log::debug!("figure client `{command}`: cannot wait: {error}"),
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+/// Writes a new `w`/`h` into the figure's fence. The edit round-trips through
+/// the normal reparse, so the widget redraws at the new size and its view
+/// configures the client.
+fn resize_figure_to(
+    editor: &mut Editor,
+    range: &Range<Anchor>,
+    width: f32,
+    height: f32,
+    cx: &mut Context<Editor>,
+) {
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let start = range.start.to_offset(&snapshot);
+    let end = range.end.to_offset(&snapshot);
+    if start >= end {
+        return;
+    }
+    let text: String = snapshot.text_for_range(start..end).collect();
+    let Some(info_line) = text.split('\n').next() else {
+        return;
+    };
+    let updated = with_figure_size(info_line, width, height);
+    if updated == info_line {
+        return;
+    }
+    let line_end = MultiBufferOffset(start.0 + info_line.len());
+    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+        addon.last_resize_at = Some(std::time::Instant::now());
+    }
+    editor.edit([(start..line_end, updated.as_str())], cx);
+}
+
 fn render_math_block(
     editor: WeakEntity<Editor>,
     range: Range<Anchor>,
@@ -9430,12 +10227,26 @@ impl Extraction<'_> {
                 }
                 "fenced_code_block" => {
                     let (start_row, end_row) = self.node_rows(node);
-                    self.push_block_rows(
-                        start_row,
-                        end_row,
-                        end_row - start_row + 2,
-                        BlockRenderKind::Markdown,
-                    );
+                    let figure = self
+                        .text
+                        .get(node.byte_range())
+                        .and_then(|text| text.lines().next())
+                        .and_then(fence_info)
+                        .and_then(parse_figure_info);
+                    // A figure reserves the rows its own height needs. A
+                    // block that kept the fence's two rows clips the client
+                    // to them and stops taking pointer input past the clip,
+                    // so the figure could not be clicked once it was taller
+                    // than the code block it replaced.
+                    let height_estimate = match &figure {
+                        Some(spec) => figure_rows(spec.height),
+                        None => end_row - start_row + 2,
+                    };
+                    let kind = match figure {
+                        Some(spec) => BlockRenderKind::Figure { spec },
+                        None => BlockRenderKind::Markdown,
+                    };
+                    self.push_block_rows(start_row, end_row, height_estimate, kind);
                 }
                 "minus_metadata" | "plus_metadata" => {
                     let (start_row, end_row) = self.node_rows(node);
@@ -9761,12 +10572,12 @@ impl Extraction<'_> {
                         continue;
                     }
                     let inner = range.start + 1..range.end - 1;
-                    match self.text.get(inner.clone()).map(str::trim) {
+                    match self.text.get(inner).map(str::trim) {
                         // `<https://..>` opens like any other link; the
                         // angle brackets are its only syntax.
                         Some(url) if node.kind() == "uri_autolink" && !url.is_empty() => {
                             self.inline.push(InlineMarker {
-                                range: self.anchor_range(range.clone()),
+                                range: self.anchor_range(range),
                                 kind: InlineKind::Link {
                                     destination: LinkDestination::Markdown(SharedString::from(
                                         url.to_string(),
@@ -9777,7 +10588,7 @@ impl Extraction<'_> {
                         }
                         _ => {
                             self.hide(range.start..range.start + 1, range.clone());
-                            self.hide(range.end - 1..range.end, range.clone());
+                            self.hide(range.end - 1..range.end, range);
                         }
                     }
                 }
@@ -10016,7 +10827,7 @@ impl Extraction<'_> {
 
                 let reveal = start..end;
                 self.hide(start..start + 1, reveal.clone());
-                self.hide(end - 1..end, reveal.clone());
+                self.hide(end - 1..end, reveal);
                 self.citation_groups.push(self.anchor_range(start..end));
                 for key in keys {
                     let range = self.anchor_range(start + 1 + key.start..start + 1 + key.end);

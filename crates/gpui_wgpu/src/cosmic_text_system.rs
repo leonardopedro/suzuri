@@ -144,6 +144,14 @@ impl CosmicTextSystem {
         }))
     }
 
+    /// Changes the family that `.SystemUIFont` resolves to.
+    ///
+    /// Platforms that discover fonts at runtime only learn a usable family name
+    /// after loading them, which is too late for the constructor argument.
+    pub fn set_system_font_fallback(&self, family: &str) {
+        self.0.write().system_font_fallback = family.to_string();
+    }
+
     pub fn new_without_system_fonts(system_font_fallback: &str) -> Self {
         let font_system = FontSystem::new_with_locale_and_db(
             "en-US".to_string(),

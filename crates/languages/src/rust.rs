@@ -71,6 +71,14 @@ impl RustLspAdapter {
     const ARCH_SERVER_NAME: &str = "pc-windows-msvc";
 }
 
+// rust-analyzer does not publish Android builds, so downloading the language
+// server on Android fails cleanly instead of installing a glibc binary.
+#[cfg(target_os = "android")]
+impl RustLspAdapter {
+    const GITHUB_ASSET_KIND: AssetKind = AssetKind::Gz;
+    const ARCH_SERVER_NAME: &str = "unknown-linux-android";
+}
+
 const SERVER_NAME: LanguageServerName = LanguageServerName::new_static("rust-analyzer");
 
 impl RustLspAdapter {

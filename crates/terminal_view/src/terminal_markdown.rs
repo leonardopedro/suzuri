@@ -546,6 +546,11 @@ struct MathCache {
 
 impl gpui::Global for MathCache {}
 
+#[cfg(test)]
+pub(crate) fn math_cache_initialized(cx: &App) -> bool {
+    cx.try_global::<MathCache>().is_some()
+}
+
 /// KaTeX's own stylesheet sizes inline math at 1.21em; at 1:1 the math fonts
 /// read as shrunken next to the terminal's monospace text.
 const MATH_FONT_SCALE: f32 = 1.21;
