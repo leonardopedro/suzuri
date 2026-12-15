@@ -221,7 +221,10 @@ pub fn main_entry() {
 }
 
 #[cfg(target_os = "android")]
-pub use terminal::{mark_android_shell_ready, set_android_shell_pending};
+pub use terminal::{
+    AndroidProfileEnvironment, android_profile_environment, mark_android_shell_ready,
+    set_android_shell_pending,
+};
 
 /// Starts the editor from the Android activity thread.
 ///

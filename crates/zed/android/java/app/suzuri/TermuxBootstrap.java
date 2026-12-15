@@ -104,8 +104,13 @@ final class TermuxBootstrap {
                 || new File(prefixDir, "bin/bash").exists();
     }
 
+    // A build that bundles no bootstrap has nothing to extract, but it can
+    // still hydrate a profile from its package channel, and that profile is
+    // what the shell runs. So the channel counts as a source of Termux too.
     static boolean isAvailable(Context context) {
-        return isPrefixPopulated(resolveFilesDir(context)) || hasBootstrapAsset(context);
+        return isPrefixPopulated(resolveFilesDir(context))
+                || hasBootstrapAsset(context)
+                || hasChannel();
     }
 
     static synchronized boolean ensureInstalled(Context context) {
@@ -118,14 +123,20 @@ final class TermuxBootstrap {
             ensureDirectory(homeDir, 0700);
 
             if (!isPrefixPopulated(filesDir)) {
-                if (!hasBootstrapAsset(context)) {
+                if (hasBootstrapAsset(context)) {
+                    extractBootstrap(context, prefixDir, stagingDir);
+                } else if (!hasChannel()) {
                     Log.w(LOG_TAG, "Termux bootstrap asset missing at " + ASSET_PATH);
                     return false;
                 }
-                extractBootstrap(context, prefixDir, stagingDir);
             }
 
-            configurePackageMirror(prefixDir, context.getPackageName());
+            // The mirror lives in the Termux prefix, so it belongs to a build
+            // that bundles the bootstrap. A prefix holding only `avm-pkg`
+            // serves no package, and the profile has its own source.
+            if (hasBootstrapAsset(context)) {
+                configurePackageMirror(prefixDir, context.getPackageName());
+            }
             installAvmCli(context, prefixDir);
             hydrateProfile(filesDir, prefixDir);
             installPkgShim(context, filesDir);

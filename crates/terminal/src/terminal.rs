@@ -130,13 +130,70 @@ fn wait_for_android_shell_ready() {
     }
 }
 
+// The project environment loader runs the shell too, so the profile
+// environment lives in `util` next to it and is re-exported here.
 #[cfg(target_os = "android")]
-fn android_system_shell() -> Option<(String, Option<Vec<String>>)> {
+pub use util::shell_env::{AndroidProfileEnvironment, android_profile_environment};
+
+#[cfg(target_os = "android")]
+fn apply_android_profile_environment(env: &mut HashMap<String, String>) {
+    let Some(files_dir) = std::env::var_os("AVM_PREFIX") else {
+        return;
+    };
+    let Some(profile) = android_profile_environment(Path::new(&files_dir)) else {
+        return;
+    };
+    let path_prefix = profile.path_prefix.to_string_lossy().into_owned();
+    // A terminal started with no project environment has no `PATH` of its own,
+    // and the profile's `bin` alone lacks the system commands, so the process
+    // `PATH` is the base.
+    let base_path = env
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    // A launch that already read the profile put it in `PATH`, and the shell
+    // would start with the directory named twice.
+    let path = match base_path {
+        existing if existing.split(':').any(|entry| entry == path_prefix) => existing,
+        existing if !existing.is_empty() => format!("{path_prefix}:{existing}"),
+        _ => path_prefix,
+    };
+    env.insert("PATH".to_string(), path);
+    // The packages keep the RUNPATH they were built with, `/data/data/
+    // com.termux/files/usr/lib`, but the isolated layout leaves their
+    // libraries in the slots, so the loader has to be told where they are.
+    if let Some(library_path) = profile.library_path {
+        env.insert("LD_LIBRARY_PATH".to_string(), library_path);
+    }
+    if let Some(data_dirs) = profile.data_dirs {
+        env.insert("XDG_DATA_DIRS".to_string(), data_dirs);
+    }
+    if let Some(terminfo_dirs) = profile.terminfo_dirs {
+        env.insert("TERMINFO_DIRS".to_string(), terminfo_dirs);
+    }
+    if let Some(shell) = profile.shell {
+        env.insert("SHELL".to_string(), shell.to_string_lossy().into_owned());
+    }
+    if let Some(cert_file) = profile.cert_file {
+        env.insert(
+            "SSL_CERT_FILE".to_string(),
+            cert_file.to_string_lossy().into_owned(),
+        );
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_system_shell(env: &HashMap<String, String>) -> Option<(String, Option<Vec<String>>)> {
     // The host names the shell it wants in `SHELL`: the bootstrap's bash, or
     // the profile's bash once a package has installed one. `login` only exists
     // to reach the bootstrap's shell from its own `/etc/passwd`, so it is the
     // fallback, not the first choice.
-    if let Some(shell) = std::env::var_os("SHELL") {
+    let shell = env
+        .get("SHELL")
+        .cloned()
+        .or_else(|| std::env::var("SHELL").ok());
+    if let Some(shell) = shell {
         let shell_path = Path::new(&shell);
         if shell_path.is_file() {
             return Some((
@@ -1198,6 +1255,7 @@ impl TerminalBuilder {
             let working_directory = {
                 wait_for_android_shell_ready();
                 env.remove("LD_LIBRARY_PATH");
+                apply_android_profile_environment(&mut env);
                 working_directory.or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             };
 
@@ -1261,7 +1319,7 @@ impl TerminalBuilder {
                     }
                     #[cfg(target_os = "android")]
                     {
-                        android_system_shell()
+                        android_system_shell(&env)
                             .map(|(program, args)| ShellParams::new(program, args, None))
                     }
                     #[cfg(not(any(windows, target_os = "android")))]

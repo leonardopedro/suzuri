@@ -161,49 +161,40 @@ mod entry {
                 // A profile written by `avm-pkg install` sits beside the Termux
                 // prefix and holds the packages the user asked for. It is
                 // absent until a package is installed, so Termux keeps serving
-                // the shell until then.
-                let profile_dir = files_dir.join("profile");
-                if profile_dir.is_dir() {
-                    let share_dir = profile_dir.join("share");
+                // the shell until then. The hydration of a fresh install also
+                // writes it after this point, which is why a terminal looks the
+                // profile up again when it spawns.
+                if let Some(profile) = zed_app::android_profile_environment(&files_dir) {
                     let profile_path = match std::env::var_os("PATH") {
                         Some(existing) if !existing.is_empty() => {
-                            let mut combined = profile_dir.join("bin").into_os_string();
+                            let mut combined = profile.path_prefix.clone().into_os_string();
                             combined.push(":");
                             combined.push(existing);
                             combined
                         }
-                        _ => profile_dir.join("bin").into_os_string(),
+                        _ => profile.path_prefix.clone().into_os_string(),
                     };
 
-                    // A profile holding only `bin/pkg` has no package in it yet,
-                    // so it has no trust anchors either. `openssl_probe` keeps
-                    // `SSL_CERT_FILE` only while the file exists and Android has
-                    // no fallback bundle, so pointing it at a missing file would
-                    // leave every TLS connection with no roots: keep the
-                    // bootstrap's certificate until the profile installs one.
-                    let profile_cert = profile_dir.join("etc/tls/cert.pem");
-                    let profile_cert_installed = profile_cert.is_file();
-
-                    // The profile's packages are the ones the user chose, so a
-                    // terminal runs the profile's bash once it holds one; the
-                    // bootstrap's bash stands in until then.
-                    let profile_bash = profile_dir.join("bin/bash");
-                    let profile_bash_installed = profile_bash.is_file();
-
                     // SAFETY: called on the main thread before spawning worker
-                    // threads, GPUI, or the editor runtime.
+                    // threads, GPUI, or the editor runtime. A terminal does not
+                    // rely on these values, since it applies the profile to its
+                    // own environment when it spawns.
                     unsafe {
                         std::env::set_var("PATH", &profile_path);
-                        std::env::set_var("XDG_DATA_DIRS", &share_dir);
-                        std::env::set_var("TERMINFO_DIRS", share_dir.join("terminfo"));
-                        if profile_bash_installed {
-                            std::env::set_var("SHELL", &profile_bash);
+                        if let Some(data_dirs) = &profile.data_dirs {
+                            std::env::set_var("XDG_DATA_DIRS", data_dirs);
                         }
-                        if profile_cert_installed {
-                            std::env::set_var("SSL_CERT_FILE", &profile_cert);
+                        if let Some(terminfo_dirs) = &profile.terminfo_dirs {
+                            std::env::set_var("TERMINFO_DIRS", terminfo_dirs);
+                        }
+                        if let Some(shell) = &profile.shell {
+                            std::env::set_var("SHELL", shell);
+                        }
+                        if let Some(cert_file) = &profile.cert_file {
+                            std::env::set_var("SSL_CERT_FILE", cert_file);
                         }
                     }
-                    report(&format!("profile: {}\n", profile_dir.display()));
+                    report(&format!("profile: {}\n", files_dir.join("profile").display()));
                 }
                 report(&format!("home: {} (termux)\n", home_dir.display()));
 
