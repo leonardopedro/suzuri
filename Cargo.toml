@@ -154,6 +154,7 @@ members = [
     "crates/markdown_writing",
     "crates/markdown_preview",
     "crates/math_render",
+    "crates/mathed_code_tree",
     "crates/menu",
     "crates/mermaid_render",
     "crates/migrator",
