@@ -16,6 +16,22 @@ pub struct CodeTrees {
     pub markdown: String,
     pub bash: Vec<String>,
     pub jupyter: Vec<String>,
+    pub formals: Vec<FormalStatement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormalSpec {
+    pub cnl: String,
+    pub readback: Option<String>,
+    pub unf_hash: Option<String>,
+    pub proof_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormalStatement {
+    pub caption: String,
+    pub caption_start: usize,
+    pub spec: FormalSpec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,10 +186,27 @@ pub fn expand(source: &str, context: &ExpandContext) -> Result<CodeTrees, Expand
         }
     }
 
+    let mut formals = Vec::with_capacity(parser.formals.len());
+    for declaration in &parser.formals {
+        let caption = render_items(
+            &parser.definitions,
+            context,
+            &mut memo,
+            &declaration.body,
+            Plugin::Markdown,
+        );
+        formals.push(FormalStatement {
+            caption: caption.trim().to_string(),
+            caption_start: declaration.caption_start,
+            spec: declaration.spec.clone(),
+        });
+    }
+
     Ok(CodeTrees {
         markdown,
         bash,
         jupyter,
+        formals,
     })
 }
 
@@ -285,7 +318,7 @@ impl MarkerLayout {
                     at: statement.range.start,
                 });
             };
-            let name = match kind {
+            let (name, spec) = match kind {
                 SegmentKind::Definition | SegmentKind::Variable | SegmentKind::Base => {
                     let Some(name) = extract_name(rest, body_text) else {
                         return Err(ExpandError::InvalidName {
@@ -297,15 +330,24 @@ impl MarkerLayout {
                             at: statement.range.start,
                         });
                     }
-                    Some(name)
+                    (Some(name), None)
                 }
-                SegmentKind::Execution | SegmentKind::Kernel | SegmentKind::Formal => None,
+                SegmentKind::Formal => {
+                    let Some(spec) = parse_formal_spec(rest) else {
+                        return Err(ExpandError::Malformed {
+                            at: statement.range.start,
+                        });
+                    };
+                    (None, Some(spec))
+                }
+                SegmentKind::Execution | SegmentKind::Kernel => (None, None),
             };
             segments.insert(
                 start_marker.range.start,
                 Segment {
                     kind,
                     name,
+                    spec,
                     body,
                     marker_end: end_marker.range.start,
                 },
@@ -492,6 +534,56 @@ fn extract_name(extras: &[Argument], body: &str) -> Option<String> {
     }
 }
 
+fn parse_formal_spec(extras: &[Argument]) -> Option<FormalSpec> {
+    let literal = |index: usize| -> Option<&str> {
+        match extras.get(index)? {
+            Argument::Literal(text) => Some(text.trim()),
+            Argument::Marker(_) => None,
+        }
+    };
+    let cnl = unquote(literal(0)?);
+    if cnl.is_empty() {
+        return None;
+    }
+    let positional = |index: usize| -> Option<String> {
+        let text = literal(index)?;
+        if let Some((name, value)) = text.split_once(':') {
+            let name = name.trim();
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                && !value.trim().is_empty()
+            {
+                return None;
+            }
+        }
+        Some(unquote(text))
+    };
+    let readback = positional(1).filter(|value| !value.is_empty());
+    let unf_hash = positional(2)
+        .filter(|hash| {
+            hash.len() == 64 && hash.chars().all(|character| character.is_ascii_hexdigit())
+        })
+        .map(|hash| hash.to_ascii_lowercase());
+    let proof_id = extras
+        .iter()
+        .filter_map(|argument| match argument {
+            Argument::Literal(text) => Some(text.trim()),
+            Argument::Marker(_) => None,
+        })
+        .filter_map(|text| text.split_once(':'))
+        .find(|(name, _)| name.trim() == "proof")
+        .map(|(_, value)| unquote(value.trim()))
+        .filter(|id| !id.is_empty() && !id.starts_with('#'));
+    Some(FormalSpec {
+        cnl,
+        readback,
+        unf_hash,
+        proof_id,
+    })
+}
+
 fn unquote(value: &str) -> String {
     let bytes = value.as_bytes();
     if bytes.len() < 2 {
@@ -543,8 +635,15 @@ struct StatementToken {
 struct Segment {
     kind: SegmentKind,
     name: Option<String>,
+    spec: Option<FormalSpec>,
     body: Range<usize>,
     marker_end: usize,
+}
+
+struct FormalDeclaration<'a> {
+    body: Vec<Item<'a>>,
+    spec: FormalSpec,
+    caption_start: usize,
 }
 
 #[derive(Default)]
@@ -564,6 +663,7 @@ struct Definition<'a> {
 struct Parser<'a> {
     definitions: Vec<Definition<'a>>,
     references: Vec<Vec<usize>>,
+    formals: Vec<FormalDeclaration<'a>>,
 }
 
 enum Step<'a> {
@@ -764,7 +864,18 @@ impl<'a> Parser<'a> {
                 let item = match segment.kind {
                     SegmentKind::Execution => Item::Exec(body),
                     SegmentKind::Kernel => Item::Kernel(body),
-                    SegmentKind::Formal => Item::MarkdownOnly(body),
+                    SegmentKind::Formal => {
+                        let Some(spec) = segment.spec else {
+                            return Err(ExpandError::Malformed { at: absolute });
+                        };
+                        let leading = body_text.len() - body_text.trim_start().len();
+                        self.formals.push(FormalDeclaration {
+                            body: body.clone(),
+                            spec,
+                            caption_start: body_base + leading,
+                        });
+                        Item::MarkdownOnly(body)
+                    }
                     _ => return Err(ExpandError::Malformed { at: absolute }),
                 };
                 Ok((next, Some(item)))
@@ -1118,6 +1229,7 @@ mod tests {
                 markdown: "# Suzuri\n".to_string(),
                 bash: vec!["echo Suzuri --version".to_string()],
                 jupyter: vec!["print(Suzuri)".to_string()],
+                formals: Vec::new(),
             })
         );
     }
@@ -1277,6 +1389,7 @@ mod tests {
                 markdown: r"\unknown{command} stays text".to_string(),
                 bash: Vec::new(),
                 jupyter: Vec::new(),
+                formals: Vec::new(),
             })
         );
     }
@@ -1358,8 +1471,49 @@ mod tests {
                 markdown: r"\#1 literal ".to_string(),
                 bash: Vec::new(),
                 jupyter: Vec::new(),
+                formals: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn collects_formal_specs_for_derived_blocks() {
+        let hash = "600fbe115bf9d2788c7aaffbd64ff762762c48bb017d53338496b945ffa0d4e3";
+        let source = concat!(
+            r"\def{who}{Mary} ",
+            "#a \\var{who} sees Bob #b ",
+            "\\formal(#a,#b, \"Mary sees Bob\", \"See(mary, bob)\", \"",
+            "600fbe115bf9d2788c7aaffbd64ff762762c48bb017d53338496b945ffa0d4e3",
+            "\", proof: \"p1\")\n",
+            "#c short hash #d \\formal(#c,#d, \"C\", \"R\", \"abc\")",
+        );
+        let caption_start = source
+            .find(r"\var{who} sees Bob")
+            .expect("caption offset");
+        let trees = expand(source, &ExpandContext::default());
+        let Ok(trees) = trees else {
+            panic!("expected expansion, got {trees:?}");
+        };
+        assert_eq!(trees.formals.len(), 2);
+        let first = &trees.formals[0];
+        assert_eq!(first.caption, "Mary sees Bob");
+        assert_eq!(first.caption_start, caption_start);
+        assert_eq!(first.spec.cnl, "Mary sees Bob");
+        assert_eq!(first.spec.readback.as_deref(), Some("See(mary, bob)"));
+        assert_eq!(first.spec.unf_hash.as_deref(), Some(hash));
+        assert_eq!(first.spec.proof_id.as_deref(), Some("p1"));
+        let second = &trees.formals[1];
+        assert_eq!(second.caption, "short hash");
+        assert_eq!(second.spec.readback.as_deref(), Some("R"));
+        assert_eq!(second.spec.unf_hash, None);
+        assert_eq!(second.spec.proof_id, None);
+        assert!(trees.markdown.contains("Mary sees Bob"));
+        assert!(!trees.markdown.contains("\\formal("));
+
+        assert!(matches!(
+            expand("#a Caption #b \\formal(#a,#b)", &ExpandContext::default()),
+            Err(ExpandError::Malformed { .. })
+        ));
     }
 
     #[test]
