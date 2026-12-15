@@ -1,3 +1,6 @@
+mod formal_seam;
+pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;

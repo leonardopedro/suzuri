@@ -11,3 +11,7 @@ workspace = true
 [lib]
 path = "src/mathed_code_tree.rs"
 doctest = false
+
+[dependencies]
+serde_json.workspace = true
+smol.workspace = true

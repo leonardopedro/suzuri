@@ -11248,6 +11248,10 @@ dependencies = [
 [[package]]
 name = "mathed_code_tree"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "smol",
+]
 
 [[package]]
 name = "maybe-owned"
