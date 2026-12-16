@@ -8948,3 +8948,68 @@ async fn a_ready_formal_verdict_becomes_a_derived_block(cx: &mut TestAppContext)
         );
     });
 }
+
+#[gpui::test]
+async fn a_kernel_result_becomes_a_derived_block(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut cx = markdown_test_context(cx).await;
+    let base = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".cache/suzuri-debug/kernel-preview-tests")
+        .join(std::process::id().to_string());
+    std::fs::create_dir_all(&base).expect("create kernel preview test directory");
+    let binary = base.join("kernel");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ncat >/dev/null\necho '{\"kind\":\"result\",\"text\":\"2\"}'\n",
+    )
+    .expect("write fake kernel");
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake kernel executable");
+
+    cx.set_state(indoc::indoc! {r#"
+        ˇ\kernel{1 + 1}
+    "#});
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+            addon.kernel_bridge = mathed_code_tree::KernelBridge::with_binary(Some(binary));
+        }
+        recompute(editor, cx);
+    });
+
+    let mut applied = false;
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.update_editor(|editor, _, cx| {
+            let changed = editor
+                .addon_mut::<LivePreviewAddon>()
+                .map(|addon| addon.kernel_bridge.poll())
+                .unwrap_or_default();
+            if !changed.is_empty() {
+                recompute(editor, cx);
+            }
+        });
+        cx.executor().run_until_parked();
+        applied = cx.update_editor(|editor, _, cx| {
+            let Some(addon) = editor.addon::<LivePreviewAddon>() else {
+                return false;
+            };
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            assert!(snapshot.text().contains("\\kernel{"), "source must stay unchanged");
+            addon
+                .applied_blocks
+                .iter()
+                .any(|block| matches!(&block.kind, BlockRenderKind::KernelOutput { text } if text == "result: 2"))
+        });
+        if applied {
+            break;
+        }
+    }
+    if let Err(error) = std::fs::remove_dir_all(&base) {
+        log::debug!("could not remove kernel preview test directory: {error}");
+    }
+    assert!(applied, "kernel output block was not applied");
+}

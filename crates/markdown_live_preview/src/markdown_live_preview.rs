@@ -718,6 +718,9 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         concealed_math: Vec::new(),
         math_line_styles: BTreeMap::new(),
         formal_verdicts: HashMap::default(),
+        kernel_bridge: mathed_code_tree::KernelBridge::new(),
+        kernel_submitted: HashMap::default(),
+        kernel_polling: false,
         reveal_requires_focus: false,
         focused: false,
         focus_awaits_mouse_up: false,
@@ -821,6 +824,12 @@ struct LivePreviewAddon {
     /// `\formal` statements whose kernel check is pending or complete,
     /// keyed by the CNL sentence so editing the caption does not rerun it.
     formal_verdicts: HashMap<String, FormalVerdictState>,
+    /// Optional CAS kernel seam for derived `\kernel` outputs.
+    kernel_bridge: mathed_code_tree::KernelBridge,
+    /// Last kernel request submitted per block end offset, so an unchanged
+    /// block is not run again on every recompute.
+    kernel_submitted: HashMap<usize, (Option<String>, String)>,
+    kernel_polling: bool,
     /// Set by [`reveal_source_only_while_focused`]: the selection reveals
     /// source only while `focused`, so the editor reads as a rendered
     /// document until it is clicked into.
@@ -1395,6 +1404,11 @@ enum BlockRenderKind {
     FormalOutput {
         verdict: mathed_code_tree::FormalVerdict,
     },
+    /// A derived result for a `\kernel` block. The source document keeps the
+    /// block; this widget draws the kernel output below it.
+    KernelOutput {
+        text: String,
+    },
 }
 
 /// Obsidian's callout types, collapsed onto the handful of visual treatments
@@ -1721,6 +1735,7 @@ fn recompute(editor: &mut Editor, cx: &mut Context<Editor>) {
         extract_markers(editor, cx).map(|mut markers| {
             attach_citation_rendering(&mut markers, editor, cx);
             attach_formal_outputs(&mut markers, editor, cx);
+            attach_kernel_outputs(&mut markers, editor, cx);
             Arc::new(markers)
         })
     } else {
@@ -2190,6 +2205,131 @@ fn attach_formal_outputs(markers: &mut MarkerSet, editor: &mut Editor, cx: &mut 
     }
 }
 
+/// Adds one derived output block per `\kernel` block whose output is known.
+/// The source text is left untouched; the block is anchored at the end of the
+/// kernel statement and placed below that row.
+fn attach_kernel_outputs(markers: &mut MarkerSet, editor: &mut Editor, cx: &mut Context<Editor>) {
+    let text = {
+        let multibuffer = editor.buffer().read(cx);
+        let Some(buffer) = multibuffer.as_singleton() else {
+            return;
+        };
+        buffer.read(cx).snapshot().text()
+    };
+    if !text.contains("\\kernel") {
+        return;
+    }
+    let Ok(trees) = mathed_code_tree::expand(&text, &mathed_code_tree::ExpandContext::default())
+    else {
+        return;
+    };
+    if trees.kernels.is_empty() {
+        return;
+    }
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let document_length = snapshot.len().0;
+
+    let mut submitted = false;
+    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+        if addon.kernel_bridge.is_available() {
+            for kernel in &trees.kernels {
+                let block_end = kernel.block_end.min(document_length);
+                let key = (kernel.lang.clone(), kernel.code.clone());
+                if addon.kernel_submitted.get(&block_end) == Some(&key) {
+                    continue;
+                }
+                addon.kernel_bridge.invalidate_from(block_end);
+                match addon
+                    .kernel_bridge
+                    .submit(block_end, &kernel.code, kernel.lang.as_deref())
+                {
+                    Ok(_) => {
+                        addon.kernel_submitted.insert(block_end, key);
+                        submitted = true;
+                    }
+                    Err(reason) => {
+                        log::debug!("kernel job not started: {reason}");
+                    }
+                }
+            }
+            addon
+                .kernel_submitted
+                .retain(|block_end, _| *block_end <= document_length);
+        }
+    }
+
+    let start_polling = submitted
+        && editor
+            .addon::<LivePreviewAddon>()
+            .is_some_and(|addon| !addon.kernel_polling);
+    if start_polling {
+        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+            addon.kernel_polling = true;
+        }
+        cx.spawn(async move |editor, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(15))
+                    .await;
+                let keep_polling = editor
+                    .update(cx, |editor, cx| {
+                        let changed = {
+                            let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
+                                return false;
+                            };
+                            addon.kernel_bridge.poll()
+                        };
+                        if !changed.is_empty() {
+                            recompute(editor, cx);
+                        }
+                        let active = editor
+                            .addon::<LivePreviewAddon>()
+                            .is_some_and(|addon| addon.kernel_bridge.in_flight());
+                        if !active {
+                            if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                                addon.kernel_polling = false;
+                            }
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    let outputs: Vec<(usize, String)> = {
+        let Some(addon) = editor.addon::<LivePreviewAddon>() else {
+            return;
+        };
+        trees
+            .kernels
+            .iter()
+            .filter_map(|kernel| {
+                let block_end = kernel.block_end.min(document_length);
+                addon
+                    .kernel_bridge
+                    .outputs()
+                    .get(&block_end)
+                    .map(|text| (block_end, text.clone()))
+            })
+            .collect()
+    };
+    for (offset, text) in outputs {
+        let offset = MultiBufferOffset(offset.min(snapshot.len().0));
+        let range = snapshot.anchor_before(offset)..snapshot.anchor_after(offset);
+        markers.blocks.push(BlockMarker {
+            range,
+            height_estimate: 1,
+            kind: BlockRenderKind::KernelOutput { text },
+            indent_columns: 0,
+        });
+    }
+}
+
 fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
         return;
@@ -2418,6 +2558,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 BlockRenderKind::Math { .. }
                     | BlockRenderKind::Figure { .. }
                     | BlockRenderKind::FormalOutput { .. }
+                    | BlockRenderKind::KernelOutput { .. }
             ) {
                 // Editing display math keeps the rendering on screen: the
                 // widget moves below the revealed source and live-updates
@@ -2431,10 +2572,10 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         }
         let start_offset = marker.range.start.to_offset(&snapshot);
         let end_offset = marker.range.end.to_offset(&snapshot);
-        let mut source: String = if matches!(marker.kind, BlockRenderKind::FormalOutput { .. }) {
-            String::from("\\formal")
-        } else {
-            snapshot.text_for_range(start_offset..end_offset).collect()
+        let mut source: String = match marker.kind {
+            BlockRenderKind::FormalOutput { .. } => String::from("\\formal"),
+            BlockRenderKind::KernelOutput { .. } => String::from("\\kernel"),
+            _ => snapshot.text_for_range(start_offset..end_offset).collect(),
         };
         if source.trim().is_empty() {
             continue;
@@ -2828,6 +2969,9 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             ),
             BlockRenderKind::FormalOutput { verdict } => {
                 render_formal_output(verdict.clone(), marker.indent_columns)
+            }
+            BlockRenderKind::KernelOutput { text } => {
+                render_kernel_output(text.clone(), marker.indent_columns)
             }
         };
         let placement = if below {
@@ -8703,6 +8847,32 @@ fn render_formal_output(
                     .child(Label::new(heading).color(Color::Custom(accent)))
                     .child(
                         Label::new(detail)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Custom(colors.text_muted)),
+                    ),
+            )
+            .into_any_element()
+    })
+}
+
+fn render_kernel_output(text: String, indent_columns: u32) -> RenderBlock {
+    Arc::new(move |block_cx| {
+        let colors = block_cx.app.theme().colors().clone();
+        let gutter_width =
+            block_cx.margins.gutter.full_width() + block_cx.em_width * indent_columns as f32;
+        v_flex()
+            .pl(gutter_width)
+            .w(block_cx.max_width)
+            .pb_2()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .border_color(colors.text_muted)
+                    .rounded_md()
+                    .child(
+                        Label::new(text.clone())
                             .size(LabelSize::XSmall)
                             .color(Color::Custom(colors.text_muted)),
                     ),

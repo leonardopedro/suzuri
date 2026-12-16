@@ -22,6 +22,14 @@ pub struct CodeTrees {
     pub bash: Vec<String>,
     pub jupyter: Vec<String>,
     pub formals: Vec<FormalStatement>,
+    pub kernels: Vec<KernelStatement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelStatement {
+    pub code: String,
+    pub lang: Option<String>,
+    pub block_end: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,11 +215,28 @@ pub fn expand(source: &str, context: &ExpandContext) -> Result<CodeTrees, Expand
         });
     }
 
+    let mut kernels = Vec::with_capacity(parser.kernels.len());
+    for declaration in &parser.kernels {
+        let code = render_items(
+            &parser.definitions,
+            context,
+            &mut memo,
+            &declaration.body,
+            Plugin::Jupyter,
+        );
+        kernels.push(KernelStatement {
+            code,
+            lang: declaration.lang.clone(),
+            block_end: declaration.block_end,
+        });
+    }
+
     Ok(CodeTrees {
         markdown,
         bash,
         jupyter,
         formals,
+        kernels,
     })
 }
 
@@ -347,14 +372,20 @@ impl MarkerLayout {
                 }
                 SegmentKind::Execution | SegmentKind::Kernel => (None, None),
             };
+            let lang = match kind {
+                SegmentKind::Kernel => extract_lang(rest),
+                _ => None,
+            };
             segments.insert(
                 start_marker.range.start,
                 Segment {
                     kind,
                     name,
                     spec,
+                    lang,
                     body,
                     marker_end: end_marker.range.start,
+                    statement_end: statement.range.end,
                 },
             );
         }
@@ -515,6 +546,21 @@ fn parse_argument(text: &str, raw: Range<usize>) -> Option<Argument> {
     Some(Argument::Literal(trimmed.to_string()))
 }
 
+fn extract_lang(extras: &[Argument]) -> Option<String> {
+    for argument in extras {
+        if let Argument::Literal(literal) = argument {
+            let trimmed = literal.trim();
+            if let Some(value) = trimmed.strip_prefix("lang:") {
+                let lang = unquote(value.trim());
+                if !lang.is_empty() {
+                    return Some(lang);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_name(extras: &[Argument], body: &str) -> Option<String> {
     for argument in extras {
         if let Argument::Literal(literal) = argument {
@@ -641,14 +687,22 @@ struct Segment {
     kind: SegmentKind,
     name: Option<String>,
     spec: Option<FormalSpec>,
+    lang: Option<String>,
     body: Range<usize>,
     marker_end: usize,
+    statement_end: usize,
 }
 
 struct FormalDeclaration<'a> {
     body: Vec<Item<'a>>,
     spec: FormalSpec,
     caption_start: usize,
+}
+
+struct KernelDeclaration<'a> {
+    body: Vec<Item<'a>>,
+    lang: Option<String>,
+    block_end: usize,
 }
 
 #[derive(Default)]
@@ -669,6 +723,7 @@ struct Parser<'a> {
     definitions: Vec<Definition<'a>>,
     references: Vec<Vec<usize>>,
     formals: Vec<FormalDeclaration<'a>>,
+    kernels: Vec<KernelDeclaration<'a>>,
 }
 
 enum Step<'a> {
@@ -745,6 +800,11 @@ impl<'a> Parser<'a> {
                 let (next, body) = self.parse_block(
                     text, base, layout, position, "\\kernel{", scope, owner,
                 )?;
+                self.kernels.push(KernelDeclaration {
+                    body: body.clone(),
+                    lang: None,
+                    block_end: base + next,
+                });
                 Step::Item(next, Item::Kernel(body))
             } else if rest.starts_with(STORE_ROOT_MARKER) {
                 Step::Item(position + STORE_ROOT_MARKER.len(), Item::StoreRoot)
@@ -868,7 +928,14 @@ impl<'a> Parser<'a> {
                     self.parse_items(body_text, body_base, layout, owner, &mut body_scope)?;
                 let item = match segment.kind {
                     SegmentKind::Execution => Item::Exec(body),
-                    SegmentKind::Kernel => Item::Kernel(body),
+                    SegmentKind::Kernel => {
+                        self.kernels.push(KernelDeclaration {
+                            body: body.clone(),
+                            lang: segment.lang,
+                            block_end: segment.statement_end,
+                        });
+                        Item::Kernel(body)
+                    }
                     SegmentKind::Formal => {
                         let Some(spec) = segment.spec else {
                             return Err(ExpandError::Malformed { at: absolute });
@@ -1235,6 +1302,11 @@ mod tests {
                 bash: vec!["echo Suzuri --version".to_string()],
                 jupyter: vec!["print(Suzuri)".to_string()],
                 formals: Vec::new(),
+                kernels: vec![KernelStatement {
+                    code: "print(Suzuri)".to_string(),
+                    lang: None,
+                    block_end: source.len(),
+                }],
             })
         );
     }
@@ -1395,6 +1467,7 @@ mod tests {
                 bash: Vec::new(),
                 jupyter: Vec::new(),
                 formals: Vec::new(),
+                kernels: Vec::new(),
             })
         );
     }
@@ -1477,6 +1550,7 @@ mod tests {
                 bash: Vec::new(),
                 jupyter: Vec::new(),
                 formals: Vec::new(),
+                kernels: Vec::new(),
             })
         );
     }
@@ -1522,6 +1596,29 @@ mod tests {
     }
 
     #[test]
+    fn collects_kernel_segments_for_derived_blocks() {
+        let source = concat!(
+            r"\def{name}{Suzuri} ",
+            "#g print(\\var{name}) #h \\kernel(#g,#h, lang: \"python\")\n",
+            r"\kernel{1 + 1}",
+        );
+        let first_end = source.find("\n").expect("first kernel line");
+        let trees = expand(source, &ExpandContext::default());
+        let Ok(trees) = trees else {
+            panic!("expected expansion, got {trees:?}");
+        };
+        assert_eq!(trees.kernels.len(), 2);
+        let first = &trees.kernels[0];
+        assert_eq!(first.code, "print(Suzuri)");
+        assert_eq!(first.lang.as_deref(), Some("python"));
+        assert_eq!(first.block_end, first_end);
+        let second = &trees.kernels[1];
+        assert_eq!(second.code, "1 + 1");
+        assert_eq!(second.lang, None);
+        assert_eq!(second.block_end, source.len());
+    }
+
+    #[test]
     fn expands_a_thousand_substitutions() {
         let context = ExpandContext {
             store_root: "/data/user/0/app/files/s/slot".to_string(),
@@ -1545,6 +1642,8 @@ mod tests {
         assert_eq!(trees.markdown.matches("Suzuri math terminal").count(), 1000);
         assert_eq!(trees.bash, vec!["echo Suzuri math".to_string()]);
         assert_eq!(trees.jupyter, vec!["print(Suzuri math)".to_string()]);
+        assert_eq!(trees.kernels.len(), 1);
+        assert_eq!(trees.kernels[0].code, "print(Suzuri math)");
         eprintln!("1000 substitutions expanded in {elapsed:?}");
         assert!(
             elapsed < Duration::from_secs(2),
