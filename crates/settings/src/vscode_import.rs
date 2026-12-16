@@ -216,6 +216,7 @@ impl VsCodeSettings {
             markdown_export: None,
             auto_sync: None,
             typeset_preview: None,
+            mathed: None,
             markdown_preview: None,
             journal: None,
             language_models: None,

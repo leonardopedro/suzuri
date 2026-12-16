@@ -261,6 +261,9 @@ pub struct SettingsContent {
     /// The settings for live Typst and LaTeX preview.
     pub typeset_preview: Option<TypesetPreviewSettingsContent>,
 
+    /// The settings for mathed math documents.
+    pub mathed: Option<MathedSettingsContent>,
+
     pub repl: Option<ReplSettingsContent>,
 
     /// Whether or not to enable Helix mode.
@@ -425,7 +428,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         // SUZURI: begin. The fork's own settings sections must be listed here too.
-        markdown_live_preview, typeset_preview, citations, markdown_export, auto_sync,
+        markdown_live_preview, typeset_preview, citations, markdown_export, auto_sync, mathed,
         // SUZURI: end
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
@@ -1517,6 +1520,27 @@ pub struct AutoSyncSettingsContent {
     ///
     /// Default: 5
     pub pull_interval_minutes: Option<std::num::NonZeroU32>,
+}
+
+/// The settings for mathed math documents.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+pub struct MathedSettingsContent {
+    /// What an ASCII math run completes to inside `$...$`.
+    ///
+    /// Default: "latex"
+    pub completion_style: Option<CompletionStyle>,
+}
+
+/// How ASCII math runs complete inside math fences.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema, MergeFrom)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionStyle {
+    /// Complete only LaTeX command names.
+    #[default]
+    Latex,
+    /// Complete ASCII runs to Unicode math glyphs.
+    Unicode,
 }
 
 /// The settings for live Typst and LaTeX preview.

@@ -3,7 +3,7 @@ use gpui::{FontFallbacks, FontFeatures, FontWeight, Pixels};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use settings::{AlternateScroll, MathMode};
+pub use settings::{AlternateScroll, CompletionStyle, MathMode};
 
 use settings::{
     IntoGpui, PathHyperlinkRegex, RegisterSetting, ShowScrollbar, TerminalBell, TerminalBlink,
@@ -53,6 +53,20 @@ pub struct TerminalSettings {
     pub show_count_badge: bool,
     pub bell: TerminalBell,
     pub math_mode: MathMode,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
+pub struct MathedSettings {
+    pub completion_style: CompletionStyle,
+}
+
+impl settings::Settings for MathedSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        let content = content.mathed.clone().unwrap_or_default();
+        Self {
+            completion_style: content.completion_style.unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -172,7 +186,8 @@ impl From<settings::CursorShapeContent> for CursorShape {
 mod tests {
     use super::*;
     use settings::{
-        LocalSettingsKind, LocalSettingsPath, SettingsLocation, SettingsStore, WorktreeId,
+        LocalSettingsKind, LocalSettingsPath, Settings as _, SettingsLocation, SettingsStore,
+        WorktreeId,
     };
     use util::rel_path::rel_path;
 
@@ -183,6 +198,22 @@ mod tests {
                 path: rel_path(path),
             }))
             .path_hyperlink_regexes
+    }
+
+    #[test]
+    fn mathed_completion_style_defaults_to_latex_and_reads_unicode() {
+        let parsed = <settings::SettingsContent as settings::RootUserSettings>::parse_json_with_comments(
+            r#"{"mathed": {"completion_style": "unicode"}}"#,
+        )
+        .expect("mathed settings must parse");
+        assert_eq!(
+            MathedSettings::from_settings(&parsed).completion_style,
+            CompletionStyle::Unicode
+        );
+        assert_eq!(
+            MathedSettings::from_settings(&settings::SettingsContent::default()).completion_style,
+            CompletionStyle::Latex
+        );
     }
 
     #[gpui::test]
