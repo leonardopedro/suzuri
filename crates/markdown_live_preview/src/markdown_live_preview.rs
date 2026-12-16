@@ -2229,34 +2229,19 @@ fn attach_kernel_outputs(markers: &mut MarkerSet, editor: &mut Editor, cx: &mut 
     let snapshot = editor.buffer().read(cx).snapshot(cx);
     let document_length = snapshot.len().0;
 
-    let mut submitted = false;
-    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
-        if addon.kernel_bridge.is_available() {
-            for kernel in &trees.kernels {
-                let block_end = kernel.block_end.min(document_length);
-                let key = (kernel.lang.clone(), kernel.code.clone());
-                if addon.kernel_submitted.get(&block_end) == Some(&key) {
-                    continue;
-                }
-                addon.kernel_bridge.invalidate_from(block_end);
-                match addon
-                    .kernel_bridge
-                    .submit(block_end, &kernel.code, kernel.lang.as_deref())
-                {
-                    Ok(_) => {
-                        addon.kernel_submitted.insert(block_end, key);
-                        submitted = true;
-                    }
-                    Err(reason) => {
-                        log::debug!("kernel job not started: {reason}");
-                    }
-                }
-            }
-            addon
-                .kernel_submitted
-                .retain(|block_end, _| *block_end <= document_length);
+    let submitted = if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+        let outcome = trees.dispatch_kernels(
+            &mut addon.kernel_bridge,
+            &mut addon.kernel_submitted,
+            document_length,
+        );
+        for reason in outcome.errors {
+            log::debug!("kernel job not started: {reason}");
         }
-    }
+        outcome.submitted
+    } else {
+        false
+    };
 
     let start_polling = submitted
         && editor

@@ -36,6 +36,63 @@ pub struct KernelStatement {
     pub block_end: usize,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KernelDispatch {
+    pub submitted: bool,
+    pub errors: Vec<String>,
+}
+
+impl CodeTrees {
+    /// Expanded Markdown for `markdown_live_preview` or `terminal_markdown`.
+    pub fn markdown_document(&self) -> &str {
+        &self.markdown
+    }
+
+    /// Expanded Bash commands as one script for a terminal PTY or an
+    /// `avm-pkg` stage script.
+    pub fn bash_script(&self) -> String {
+        let mut script = String::new();
+        for command in &self.bash {
+            script.push_str(command);
+            script.push('\n');
+        }
+        script
+    }
+
+    /// Route the expanded Jupyter kernels to the kernel bridge.
+    ///
+    /// An unchanged block is not run again, and a missing binary is a silent
+    /// no-op. Errors are returned so the caller can log them.
+    pub fn dispatch_kernels<S: std::hash::BuildHasher>(
+        &self,
+        bridge: &mut KernelBridge,
+        submitted: &mut std::collections::HashMap<usize, (Option<String>, String), S>,
+        document_length: usize,
+    ) -> KernelDispatch {
+        let mut outcome = KernelDispatch::default();
+        if !bridge.is_available() {
+            return outcome;
+        }
+        for kernel in &self.kernels {
+            let block_end = kernel.block_end.min(document_length);
+            let key = (kernel.lang.clone(), kernel.code.clone());
+            if submitted.get(&block_end) == Some(&key) {
+                continue;
+            }
+            bridge.invalidate_from(block_end);
+            match bridge.submit(block_end, &kernel.code, kernel.lang.as_deref()) {
+                Ok(_) => {
+                    submitted.insert(block_end, key);
+                    outcome.submitted = true;
+                }
+                Err(reason) => outcome.errors.push(reason),
+            }
+        }
+        submitted.retain(|block_end, _| *block_end <= document_length);
+        outcome
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormalSpec {
     pub cnl: String,
@@ -1620,6 +1677,76 @@ mod tests {
         assert_eq!(second.code, "1 + 1");
         assert_eq!(second.lang, None);
         assert_eq!(second.block_end, source.len());
+    }
+
+    #[test]
+    fn routes_expanded_trees_to_plugin_outputs() {
+        let context = ExpandContext {
+            store_root: "root $dir".to_string(),
+            self_path: String::new(),
+        };
+        let source = concat!(r"\base{STORE_ROOT}", "\n", r"\exec{echo \base{STORE_ROOT}}");
+        let Ok(trees) = expand(source, &context) else {
+            panic!("expected expansion");
+        };
+        assert_eq!(trees.markdown_document(), "root \\$dir\n");
+        assert_eq!(trees.bash_script(), "echo 'root $dir'\n");
+        assert!(trees.kernels.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dispatch_kernels_routes_to_bridge_and_skips_unchanged_blocks() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".cache/suzuri-debug/mathed-dispatch-tests")
+            .join(std::process::id().to_string());
+        std::fs::create_dir_all(&base).expect("create dispatch test directory");
+        let binary = base.join("kernel");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\ncat >/dev/null\necho '{\"kind\":\"result\",\"text\":\"2\"}'\n",
+        )
+        .expect("write fake kernel");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake kernel executable");
+
+        let source = r"\kernel{1 + 1}";
+        let Ok(trees) = expand(source, &ExpandContext::default()) else {
+            panic!("expected expansion");
+        };
+        let mut bridge = KernelBridge::with_binary(Some(binary));
+        let mut submitted = std::collections::HashMap::new();
+        let first = trees.dispatch_kernels(&mut bridge, &mut submitted, source.len());
+        assert!(first.submitted);
+        assert!(first.errors.is_empty());
+        for _ in 0..200 {
+            let changed = bridge.poll();
+            if !changed.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            bridge.outputs().get(&source.len()).map(String::as_str),
+            Some("result: 2")
+        );
+        let second = trees.dispatch_kernels(&mut bridge, &mut submitted, source.len());
+        assert!(!second.submitted);
+        assert_eq!(bridge.runs(), 1);
+
+        let mut unavailable = KernelBridge::with_binary(None);
+        let mut empty_submitted = std::collections::HashMap::new();
+        let skipped = trees.dispatch_kernels(&mut unavailable, &mut empty_submitted, source.len());
+        assert!(!skipped.submitted);
+        assert!(skipped.errors.is_empty());
+        assert!(empty_submitted.is_empty());
+
+        if let Err(error) = std::fs::remove_dir_all(&base) {
+            log::debug!("could not remove dispatch test directory: {error}");
+        }
     }
 
     #[test]
