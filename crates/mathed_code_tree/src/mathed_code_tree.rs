@@ -1,7 +1,11 @@
 mod completion;
 mod formal_seam;
 mod kernel_seam;
+#[cfg(feature = "mathed-sync")]
+mod mathed_sync;
 mod references;
+#[cfg(feature = "mathed-sync")]
+mod rfc1751;
 mod semantic;
 pub use completion::{
     COMPLETIONS, Completion, CompletionEntry, LATEX_COMMANDS, LatexCompletion, completion_at,
@@ -14,6 +18,12 @@ pub use references::{
 pub use semantic::{
     Occurrence, OutlineEntry, RenameError, ReplaceOp, SemanticIndex, SemanticDefinition,
 };
+#[cfg(feature = "mathed-sync")]
+pub use mathed_sync::{
+    ByteDelta, DocAnchor, DocError, MathDoc, Presence, PresenceStore,
+};
+#[cfg(feature = "mathed-sync")]
+pub use rfc1751::u64_to_rfc1751;
 pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};
 pub use kernel_seam::{
     KERNEL_BIN_VAR, KERNEL_TRANSPORT_VAR, KernelBridge, KernelOutput, KernelTransport,

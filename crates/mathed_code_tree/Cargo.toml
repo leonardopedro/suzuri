@@ -19,10 +19,12 @@ required-features = ["cli"]
 
 [features]
 cli = ["dep:citations", "dep:math_render", "dep:resvg", "dep:usvg"]
+mathed-sync = ["dep:loro"]
 
 [dependencies]
 citations = { workspace = true, optional = true }
 log.workspace = true
+loro = { workspace = true, optional = true }
 math_render = { workspace = true, optional = true }
 resvg = { workspace = true, optional = true }
 serde_json.workspace = true
