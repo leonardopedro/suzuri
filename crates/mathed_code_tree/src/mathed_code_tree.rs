@@ -1,5 +1,7 @@
 mod formal_seam;
 mod kernel_seam;
+mod semantic;
+pub use semantic::{Occurrence, RenameError, ReplaceOp, SemanticIndex, SemanticDefinition};
 pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};
 pub use kernel_seam::{
     KERNEL_BIN_VAR, KERNEL_TRANSPORT_VAR, KernelBridge, KernelOutput, KernelTransport,
@@ -581,30 +583,37 @@ fn parse_statement(text: &str, at: usize) -> Option<StatementToken> {
     if depth != 0 {
         return None;
     }
-    let args = arg_bounds
-        .into_iter()
-        .filter_map(|raw| parse_argument(text, raw))
-        .collect();
+    let mut args = Vec::new();
+    let mut arg_ranges = Vec::new();
+    for raw in arg_bounds {
+        if let Some((argument, range)) = parse_argument(text, raw) {
+            args.push(argument);
+            arg_ranges.push(range);
+        }
+    }
     Some(StatementToken {
         name,
         args,
+        arg_ranges,
         range: at..cursor + 1,
     })
 }
 
-fn parse_argument(text: &str, raw: Range<usize>) -> Option<Argument> {
-    let slice = text.get(raw)?;
+fn parse_argument(text: &str, raw: Range<usize>) -> Option<(Argument, Range<usize>)> {
+    let slice = text.get(raw.clone())?;
     let trimmed = slice.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let leading = slice.len() - slice.trim_start().len();
+    let range = raw.start + leading..raw.start + leading + trimmed.len();
     if let Some(rest) = trimmed.strip_prefix('#')
         && !rest.is_empty()
         && rest.chars().all(|character| character.is_ascii_alphanumeric())
     {
-        return Some(Argument::Marker(rest.to_string()));
+        return Some((Argument::Marker(rest.to_string()), range));
     }
-    Some(Argument::Literal(trimmed.to_string()))
+    Some((Argument::Literal(trimmed.to_string()), range))
 }
 
 fn extract_lang(extras: &[Argument]) -> Option<String> {
@@ -740,6 +749,7 @@ fn utf8_len(first_byte: u8) -> usize {
 struct StatementToken {
     name: String,
     args: Vec<Argument>,
+    arg_ranges: Vec<Range<usize>>,
     range: Range<usize>,
 }
 
@@ -1174,9 +1184,9 @@ fn is_valid_name(name: &str) -> bool {
     let Some(first) = characters.next() else {
         return false;
     };
-    (first.is_ascii_alphabetic() || first == '_')
+    (unicode_ident::is_xid_start(first) || first == '_')
         && characters.all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+            unicode_ident::is_xid_continue(character) || matches!(character, '_' | '-' | '.')
         })
 }
 

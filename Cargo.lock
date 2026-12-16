@@ -11253,6 +11253,7 @@ dependencies = [
  "log",
  "serde_json",
  "smol",
+ "unicode-ident",
 ]
 
 [[package]]
