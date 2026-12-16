@@ -1155,6 +1155,59 @@ pub fn completion_popup(
     list.into_any_element()
 }
 
+/// A pending ASCII-to-Unicode completion at the cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MathGlyphPreview {
+    /// How many cells the typed ASCII run covers.
+    pub run_columns: usize,
+    /// The glyph committed by Tab or Space.
+    pub glyph: String,
+    /// The ASCII run that the commit replaces.
+    pub ascii: String,
+}
+
+/// The glyph a run being typed inside math would commit to.
+///
+/// Uses the terminal's own opening rule so a shell prompt's `$` does not
+/// count as math.
+pub fn math_glyph_preview(
+    rows: &[String],
+    cursor: (i32, usize),
+) -> Option<MathGlyphPreview> {
+    let (line, column) = cursor;
+    let line = usize::try_from(line).ok()?;
+    let typed: String = rows.get(line)?.chars().take(column).collect();
+    if !inside_math(&typed) {
+        return None;
+    }
+    let bytes = typed.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && mathed_code_tree::is_run_char(bytes[start - 1] as char) {
+        start -= 1;
+    }
+    let run = &typed[start..];
+    if run.is_empty() {
+        return None;
+    }
+    let entry = mathed_code_tree::completion_entry_for_run(run)?;
+    Some(MathGlyphPreview {
+        run_columns: run.chars().count(),
+        glyph: entry.glyph.to_string(),
+        ascii: run.to_string(),
+    })
+}
+
+/// The IME-style underlined preview drawn at the cursor.
+pub fn glyph_preview(preview: &MathGlyphPreview, style: &BlockStyle) -> AnyElement {
+    div()
+        .underline()
+        .font_family(style.mono_family.clone())
+        .text_size(px(style.font_size))
+        .text_color(style.text)
+        .child(SharedString::from(preview.glyph.clone()))
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,6 +1379,30 @@ mod tests {
         let rows = rows(&["$\\zzz"]);
         let column = rows[0].chars().count();
         assert!(math_completion(&rows, (0, column)).is_none());
+    }
+
+    #[test]
+    fn glyph_preview_fires_only_inside_math() {
+        let rows = rows(&["~ $ echo \"$->", "ls ->", "$-"]);
+        let column = rows[0].chars().count();
+        let preview = math_glyph_preview(&rows, (0, column)).expect("arrow completes");
+        assert_eq!(preview.ascii, "->");
+        assert_eq!(preview.glyph, "→");
+        assert_eq!(preview.run_columns, 2);
+
+        let shell = rows[1].chars().count();
+        assert!(math_glyph_preview(&rows, (1, shell)).is_none());
+        let open = rows[2].chars().count();
+        assert!(math_glyph_preview(&rows, (2, open)).is_none());
+    }
+
+    #[test]
+    fn glyph_preview_rejects_ambiguous_and_unknown_runs() {
+        let rows = rows(&["$ \\subs", "$ \\alphabet", "$ #"]);
+        for (line, row) in rows.iter().enumerate() {
+            let column = row.chars().count();
+            assert!(math_glyph_preview(&rows, (line as i32, column)).is_none());
+        }
     }
 
     #[test]

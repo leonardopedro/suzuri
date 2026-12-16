@@ -163,6 +163,9 @@ pub struct TerminalView {
     /// last frame found them. The element refreshes it every frame; the keys
     /// only move through it and accept a command.
     pub(crate) math_completion: Option<MathCompletionState>,
+    /// The glyph preview for the run being typed at the prompt, refreshed
+    /// each frame like `math_completion`.
+    pub(crate) math_glyph_preview: Option<terminal_markdown::MathGlyphPreview>,
     pub(crate) long_press_char_selection: bool,
     pub(crate) selection_handle_drag: Option<TerminalSelectionHandleDrag>,
     pub(crate) last_selection_handles: editor::SelectionHandles,
@@ -324,6 +327,7 @@ impl TerminalView {
             scroll_top: Pixels::ZERO,
             math_row_tops: terminal_markdown::RowTops::default(),
             math_completion: None,
+            math_glyph_preview: None,
             long_press_char_selection: false,
             selection_handle_drag: None,
             last_selection_handles: editor::SelectionHandles::default(),
@@ -1471,59 +1475,87 @@ impl TerminalView {
         }
     }
 
-    /// Moves through or accepts the math completion list. Returns whether the
-    /// keystroke was used, so the shell does not see it too.
+    /// Moves through or accepts the math completion list or glyph preview.
+    /// Returns whether the keystroke was used, so the shell does not see it
+    /// too.
     fn handle_math_completion_key(
         &mut self,
         keystroke: &Keystroke,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(state) = self.math_completion.as_ref() else {
-            return false;
-        };
         if keystroke.modifiers.modified() {
             return false;
         }
 
-        match keystroke.key.as_str() {
-            "up" | "down" => {
-                let count = state.completion.candidates.len();
-                let step = if keystroke.key == "up" { count - 1 } else { 1 };
-                let selected = (state.selected + step) % count;
-                if let Some(state) = self.math_completion.as_mut() {
-                    state.selected = selected;
+        if self.math_completion.is_some() {
+            match keystroke.key.as_str() {
+                "up" | "down" => {
+                    let Some(state) = self.math_completion.as_mut() else {
+                        return false;
+                    };
+                    let count = state.completion.candidates.len();
+                    let step = if keystroke.key == "up" { count - 1 } else { 1 };
+                    state.selected = (state.selected + step) % count;
+                    cx.notify();
+                    true
                 }
-                cx.notify();
-                true
+                "tab" | "enter" => {
+                    let Some(state) = self.math_completion.take() else {
+                        return false;
+                    };
+                    let Some(candidate) = state.completion.candidates.get(state.selected) else {
+                        return false;
+                    };
+                    let Some(remainder) = state.completion.remainder(candidate) else {
+                        return false;
+                    };
+                    if !remainder.is_empty() {
+                        self.terminal.update(cx, |terminal, _| {
+                            terminal.input(remainder.as_bytes().to_vec());
+                        });
+                    }
+                    true
+                }
+                "escape" => {
+                    self.math_completion = None;
+                    cx.notify();
+                    true
+                }
+                _ => {
+                    // Anything else changes the command being typed, and the
+                    // next frame reads the new one off the grid.
+                    self.math_completion = None;
+                    false
+                }
             }
-            "tab" | "enter" => {
-                let Some(state) = self.math_completion.take() else {
-                    return false;
-                };
-                let Some(candidate) = state.completion.candidates.get(state.selected) else {
-                    return false;
-                };
-                let Some(remainder) = state.completion.remainder(candidate) else {
-                    return false;
-                };
-                if !remainder.is_empty() {
+        } else if self.math_glyph_preview.is_some() {
+            match keystroke.key.as_str() {
+                "tab" | "space" => {
+                    let Some(preview) = self.math_glyph_preview.take() else {
+                        return false;
+                    };
+                    let mut input = vec![0x7f; preview.run_columns];
+                    input.extend_from_slice(preview.glyph.as_bytes());
+                    // No repaint here: the grid still holds the ASCII run, so
+                    // a frame before the shell echoes the edit would show the
+                    // preview again.
                     self.terminal.update(cx, |terminal, _| {
-                        terminal.input(remainder.as_bytes().to_vec());
+                        terminal.input(input);
                     });
+                    true
                 }
-                true
+                "escape" => {
+                    self.math_glyph_preview = None;
+                    cx.notify();
+                    true
+                }
+                _ => {
+                    self.math_glyph_preview = None;
+                    false
+                }
             }
-            "escape" => {
-                self.math_completion = None;
-                cx.notify();
-                true
-            }
-            _ => {
-                // Anything else changes the command being typed, and the next
-                // frame reads the new one off the grid.
-                self.math_completion = None;
-                false
-            }
+        } else {
+            false
         }
     }
 
@@ -4103,6 +4135,102 @@ mod tests {
             terminal_view.read_with(&cx, |view, _| view.math_completion.is_none()),
             "accepting a command closes the list"
         );
+    }
+
+    #[gpui::test]
+    async fn unicode_style_previews_and_commits_a_glyph(cx: &mut TestAppContext) {
+        use terminal::terminal_settings::{CompletionStyle, MathedSettings, MathMode};
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let mut settings = TerminalSettings::get_global(cx).clone();
+            settings.math_mode = MathMode::Mathed;
+            TerminalSettings::override_global(settings, cx);
+            MathedSettings::override_global(
+                MathedSettings {
+                    completion_style: CompletionStyle::Unicode,
+                },
+                cx,
+            );
+        });
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(b"$ echo \"$->", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let preview = terminal_view
+            .read_with(&cx, |view, _| view.math_glyph_preview.clone())
+            .expect("an ASCII run inside math previews a glyph");
+        assert_eq!(preview.ascii, "->");
+        assert_eq!(preview.glyph, "→");
+        assert!(
+            terminal_view.read_with(&cx, |view, _| view.math_completion.is_none()),
+            "the command list is replaced by the glyph preview"
+        );
+
+        let tab = Keystroke::parse("tab").unwrap();
+        let consumed = terminal_view.update(&mut cx, |view, cx| {
+            view.handle_math_completion_key(&tab, cx)
+        });
+        assert!(consumed, "the glyph preview must use the tab keystroke");
+        terminal.update(&mut cx, |terminal, _| {
+            assert_eq!(
+                terminal.take_input_log(),
+                vec![vec![0x7f, 0x7f, 0xe2, 0x86, 0x92]],
+                "commit erases the ASCII run and types the glyph"
+            );
+        });
+        assert!(
+            terminal_view.read_with(&cx, |view, _| view.math_glyph_preview.is_none()),
+            "committing the glyph closes the preview"
+        );
+    }
+
+    #[gpui::test]
+    async fn unicode_style_commits_a_glyph_on_space(cx: &mut TestAppContext) {
+        use terminal::terminal_settings::{CompletionStyle, MathedSettings, MathMode};
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let mut settings = TerminalSettings::get_global(cx).clone();
+            settings.math_mode = MathMode::Mathed;
+            TerminalSettings::override_global(settings, cx);
+            MathedSettings::override_global(
+                MathedSettings {
+                    completion_style: CompletionStyle::Unicode,
+                },
+                cx,
+            );
+        });
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(b"$ echo \"$->", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let space = Keystroke::parse("space").unwrap();
+        let consumed = terminal_view.update(&mut cx, |view, cx| {
+            view.handle_math_completion_key(&space, cx)
+        });
+        assert!(consumed, "space commits the preview instead of reaching the shell");
+        terminal.update(&mut cx, |terminal, _| {
+            assert_eq!(
+                terminal.take_input_log(),
+                vec![vec![0x7f, 0x7f, 0xe2, 0x86, 0x92]],
+                "the space is consumed by the commit"
+            );
+        });
     }
 
     #[gpui::test]

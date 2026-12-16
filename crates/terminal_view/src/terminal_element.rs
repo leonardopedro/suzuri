@@ -21,7 +21,7 @@ use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
     Range, SelectionSide, Terminal, TerminalBounds,
     is_app_chosen_exact_color as terminal_is_app_chosen_exact_color, is_default_background_color,
-    terminal_settings::{MathMode, TerminalSettings},
+    terminal_settings::{CompletionStyle, MathedSettings, MathMode, TerminalSettings},
 };
 use theme::{ActiveTheme, Theme};
 use theme_settings::ThemeSettings;
@@ -2372,21 +2372,32 @@ impl Element for TerminalElement {
                         });
                     }
 
-                    // A command is offered while it is being typed at the
-                    // prompt, which only happens on the cursor's row, and only
-                    // in `mathed`: `overlay` keeps the shell to itself.
-                    let completion = if matches!(math_mode, MathMode::Mathed)
+                    // A completion is offered while a command or ASCII run is
+                    // being typed at the prompt, which only happens on the
+                    // cursor's row, and only in `mathed`: `overlay` keeps the
+                    // shell to itself.
+                    let active = matches!(math_mode, MathMode::Mathed)
                         && self.focused
-                        && display_offset == 0
-                    {
-                        let screen_rows =
-                            terminal_markdown::screen_rows(&self.terminal.read(cx).last_content);
-                        terminal_markdown::math_completion(
-                            &screen_rows,
-                            (cursor_cell.point.line, cursor_cell.point.column),
-                        )
+                        && display_offset == 0;
+                    let completion_style = MathedSettings::get_global(cx).completion_style;
+                    let screen_rows = if active {
+                        Some(terminal_markdown::screen_rows(
+                            &self.terminal.read(cx).last_content,
+                        ))
                     } else {
                         None
+                    };
+                    let cursor = (cursor_cell.point.line, cursor_cell.point.column);
+                    let (completion, glyph_preview) = match (screen_rows.as_deref(), completion_style) {
+                        (Some(screen_rows), CompletionStyle::Latex) => (
+                            terminal_markdown::math_completion(screen_rows, cursor),
+                            None,
+                        ),
+                        (Some(screen_rows), CompletionStyle::Unicode) => (
+                            None,
+                            terminal_markdown::math_glyph_preview(screen_rows, cursor),
+                        ),
+                        (None, _) => (None, None),
                     };
                     let selected = match &completion {
                         Some(completion) => self
@@ -2431,6 +2442,24 @@ impl Element for TerminalElement {
                         popup
                     });
 
+                    if let Some(preview) = &glyph_preview {
+                        let mut element = terminal_markdown::glyph_preview(preview, style);
+                        let preview_size = element.layout_as_root(
+                            size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                            window,
+                            cx,
+                        );
+                        let cursor_line = cursor_cell.point.line;
+                        let row_top = dimensions.bounds.origin.y + rows.top_offset(cursor_line);
+                        let origin = GpuiPoint::new(
+                            dimensions.bounds.origin.x
+                                + dimensions.cell_width * cursor_cell.point.column as f32,
+                            row_top,
+                        ) - GpuiPoint::new(px(0.), scroll_top);
+                        element.prepaint_as_root(origin, preview_size.into(), window, cx);
+                        math_completion_popup = Some(element);
+                    }
+
                     self.terminal_view.update(cx, |terminal_view, _| {
                         let next = completion.map(|completion| MathCompletionState {
                             completion,
@@ -2438,6 +2467,9 @@ impl Element for TerminalElement {
                         });
                         if terminal_view.math_completion != next {
                             terminal_view.math_completion = next;
+                        }
+                        if terminal_view.math_glyph_preview != glyph_preview {
+                            terminal_view.math_glyph_preview = glyph_preview;
                         }
                     });
                 };
