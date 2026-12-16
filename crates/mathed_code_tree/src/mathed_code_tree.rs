@@ -1,5 +1,7 @@
 mod formal_seam;
+mod kernel_seam;
 pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};
+pub use kernel_seam::{KERNEL_BIN_VAR, KernelBridge, KernelOutput};
 
 use std::collections::BTreeMap;
 use std::fmt;

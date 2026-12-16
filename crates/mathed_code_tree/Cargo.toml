@@ -13,5 +13,6 @@ path = "src/mathed_code_tree.rs"
 doctest = false
 
 [dependencies]
+log.workspace = true
 serde_json.workspace = true
 smol.workspace = true
