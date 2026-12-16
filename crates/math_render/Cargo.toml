@@ -21,5 +21,6 @@ ratex-svg = { workspace = true, features = ["embed-fonts"] }
 ratex-types.workspace = true
 
 [dev-dependencies]
+mathed_code_tree.workspace = true
 usvg.workspace = true
 resvg.workspace = true

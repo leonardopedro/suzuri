@@ -375,6 +375,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_completion_glyph_renders() {
+        let theme = MathTheme::default();
+        let failed: Vec<_> = mathed_code_tree::COMPLETIONS
+            .iter()
+            .filter(|entry| render_to_svg(entry.glyph, MathStyle::Inline, &theme).is_err())
+            .map(|entry| (entry.ascii, entry.glyph))
+            .collect();
+        assert!(failed.is_empty(), "RaTeX rejected completion glyphs: {failed:?}");
+    }
+
     /// Live preview re-renders on every keystroke, so partial input arrives
     /// constantly. It must produce an error, never a panic.
     #[test]
