@@ -3,7 +3,7 @@ use gpui::{FontFallbacks, FontFeatures, FontWeight, Pixels};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use settings::{AlternateScroll, CompletionStyle, MathedSettings, MathMode};
+pub use settings::{AlternateScroll, CompletionStyle, LoroSyncMode, MathedSettings, MathMode};
 
 use settings::{
     IntoGpui, PathHyperlinkRegex, RegisterSetting, ShowScrollbar, TerminalBell, TerminalBlink,
@@ -199,6 +199,22 @@ mod tests {
         assert_eq!(
             MathedSettings::from_settings(&settings::SettingsContent::default()).completion_style,
             CompletionStyle::Latex
+        );
+    }
+
+    #[test]
+    fn mathed_loro_sync_defaults_to_off_and_reads_on() {
+        let parsed = <settings::SettingsContent as settings::RootUserSettings>::parse_json_with_comments(
+            r#"{"mathed": {"loro_sync": "on"}}"#,
+        )
+        .expect("mathed settings must parse");
+        assert_eq!(
+            MathedSettings::from_settings(&parsed).loro_sync,
+            LoroSyncMode::On
+        );
+        assert_eq!(
+            MathedSettings::from_settings(&settings::SettingsContent::default()).loro_sync,
+            LoroSyncMode::Off
         );
     }
 

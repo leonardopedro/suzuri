@@ -72,6 +72,7 @@ impl Settings for CopilotSettings {
 #[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
 pub struct MathedSettings {
     pub completion_style: CompletionStyle,
+    pub loro_sync: LoroSyncMode,
 }
 
 impl Settings for MathedSettings {
@@ -79,6 +80,7 @@ impl Settings for MathedSettings {
         let content = content.mathed.clone().unwrap_or_default();
         Self {
             completion_style: content.completion_style.unwrap_or_default(),
+            loro_sync: content.loro_sync.unwrap_or_default(),
         }
     }
 }

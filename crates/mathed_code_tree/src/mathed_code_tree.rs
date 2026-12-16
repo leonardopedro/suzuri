@@ -20,7 +20,9 @@ pub use semantic::{
 };
 #[cfg(feature = "mathed-sync")]
 pub use mathed_sync::{
-    ByteDelta, DocAnchor, DocError, MathDoc, Presence, PresenceStore,
+    BlockRange, ByteDelta, ConflictRecord, ConflictTracker, DeltaPacket, DocAnchor, DocError,
+    Footprint, ImportOutcome, MathDoc, Presence, PresenceStore, SidecarSession, footprints_overlap,
+    load_sidecar, open_sidecar_document, overlapping_pairs, save_sidecar, sidecar_path,
 };
 #[cfg(feature = "mathed-sync")]
 pub use rfc1751::u64_to_rfc1751;

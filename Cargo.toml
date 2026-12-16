@@ -301,6 +301,7 @@ publish = false
 edition = "2024"
 
 [workspace.dependencies]
+blake3 = "1.8.9"
 
 #
 # Workspace member crates

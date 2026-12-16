@@ -1530,6 +1530,21 @@ pub struct MathedSettingsContent {
     ///
     /// Default: "latex"
     pub completion_style: Option<CompletionStyle>,
+    /// Whether mathed keeps an uncommitted Loro sidecar for `.md` documents.
+    ///
+    /// Default: "off"
+    pub loro_sync: Option<LoroSyncMode>,
+}
+
+/// Whether the opt-in Loro bridge maintains a sidecar snapshot.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema, MergeFrom)]
+#[serde(rename_all = "snake_case")]
+pub enum LoroSyncMode {
+    /// Keep no Loro sidecar and do not write snapshots.
+    #[default]
+    Off,
+    /// Keep a Loro sidecar under the app data directory.
+    On,
 }
 
 /// How ASCII math runs complete inside math fences.
