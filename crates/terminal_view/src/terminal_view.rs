@@ -166,6 +166,9 @@ pub struct TerminalView {
     /// The glyph preview for the run being typed at the prompt, refreshed
     /// each frame like `math_completion`.
     pub(crate) math_glyph_preview: Option<terminal_markdown::MathGlyphPreview>,
+    /// A preview dismissed with Escape at a given cursor position, so
+    /// repainting the unchanged grid does not bring it back.
+    pub(crate) suppressed_glyph_preview: Option<terminal_markdown::MathGlyphPreview>,
     pub(crate) long_press_char_selection: bool,
     pub(crate) selection_handle_drag: Option<TerminalSelectionHandleDrag>,
     pub(crate) last_selection_handles: editor::SelectionHandles,
@@ -328,6 +331,7 @@ impl TerminalView {
             math_row_tops: terminal_markdown::RowTops::default(),
             math_completion: None,
             math_glyph_preview: None,
+            suppressed_glyph_preview: None,
             long_press_char_selection: false,
             selection_handle_drag: None,
             last_selection_handles: editor::SelectionHandles::default(),
@@ -1545,7 +1549,7 @@ impl TerminalView {
                     true
                 }
                 "escape" => {
-                    self.math_glyph_preview = None;
+                    self.suppressed_glyph_preview = self.math_glyph_preview.take();
                     cx.notify();
                     true
                 }
@@ -4229,6 +4233,63 @@ mod tests {
                 terminal.take_input_log(),
                 vec![vec![0x7f, 0x7f, 0xe2, 0x86, 0x92]],
                 "the space is consumed by the commit"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn unicode_style_escape_cancels_the_glyph_preview(cx: &mut TestAppContext) {
+        use terminal::terminal_settings::{CompletionStyle, MathedSettings, MathMode};
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let mut settings = TerminalSettings::get_global(cx).clone();
+            settings.math_mode = MathMode::Mathed;
+            TerminalSettings::override_global(settings, cx);
+            MathedSettings::override_global(
+                MathedSettings {
+                    completion_style: CompletionStyle::Unicode,
+                },
+                cx,
+            );
+        });
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(b"$ echo \"$->", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            terminal_view.read_with(&cx, |view, _| view.math_glyph_preview.is_some()),
+            "an ASCII run inside math previews a glyph"
+        );
+
+        let escape = Keystroke::parse("escape").unwrap();
+        let consumed = terminal_view.update(&mut cx, |view, cx| {
+            view.handle_math_completion_key(&escape, cx)
+        });
+        assert!(consumed, "escape is consumed by the preview");
+        assert!(
+            terminal_view.read_with(&cx, |view, _| view.math_glyph_preview.is_none()),
+            "escape closes the glyph preview"
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            terminal_view.read_with(&cx, |view, _| view.math_glyph_preview.is_none()),
+            "the unchanged grid does not show the dismissed preview again"
+        );
+        terminal.update(&mut cx, |terminal, _| {
+            assert!(
+                terminal.take_input_log().is_empty(),
+                "escape types nothing into the shell"
             );
         });
     }

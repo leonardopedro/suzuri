@@ -1158,6 +1158,8 @@ pub fn completion_popup(
 /// A pending ASCII-to-Unicode completion at the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MathGlyphPreview {
+    /// Cursor row and column the preview was computed for.
+    pub cursor: (i32, usize),
     /// How many cells the typed ASCII run covers.
     pub run_columns: usize,
     /// The glyph committed by Tab or Space.
@@ -1191,6 +1193,7 @@ pub fn math_glyph_preview(
     }
     let entry = mathed_code_tree::completion_entry_for_run(run)?;
     Some(MathGlyphPreview {
+        cursor,
         run_columns: run.chars().count(),
         glyph: entry.glyph.to_string(),
         ascii: run.to_string(),

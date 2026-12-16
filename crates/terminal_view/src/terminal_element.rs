@@ -2399,6 +2399,19 @@ impl Element for TerminalElement {
                         ),
                         (None, _) => (None, None),
                     };
+                    let suppressed = self
+                        .terminal_view
+                        .read(cx)
+                        .suppressed_glyph_preview
+                        .clone();
+                    let keep_suppression = glyph_preview
+                        .as_ref()
+                        .is_some_and(|preview| suppressed.as_ref() == Some(preview));
+                    let glyph_preview = if keep_suppression {
+                        None
+                    } else {
+                        glyph_preview
+                    };
                     let selected = match &completion {
                         Some(completion) => self
                             .terminal_view
@@ -2470,6 +2483,10 @@ impl Element for TerminalElement {
                         }
                         if terminal_view.math_glyph_preview != glyph_preview {
                             terminal_view.math_glyph_preview = glyph_preview;
+                        }
+                        if !keep_suppression && terminal_view.suppressed_glyph_preview.is_some()
+                        {
+                            terminal_view.suppressed_glyph_preview = None;
                         }
                     });
                 };
