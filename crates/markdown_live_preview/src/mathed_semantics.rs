@@ -301,9 +301,13 @@ pub struct CompositeSemanticsProvider {
 }
 
 impl CompositeSemanticsProvider {
-    pub fn new(stock: Rc<dyn SemanticsProvider>, cx: &mut App) -> Self {
+    pub fn new(
+        stock: Rc<dyn SemanticsProvider>,
+        project: Entity<project::Project>,
+        cx: &mut App,
+    ) -> Self {
         let citation: Rc<dyn SemanticsProvider> =
-            Rc::new(CitationSemanticsProvider::new(stock, cx));
+            Rc::new(CitationSemanticsProvider::new(stock, project, cx));
         Self {
             mathed: MathedSemanticsProvider::new(citation),
         }

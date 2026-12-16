@@ -6,7 +6,9 @@ pub use completion::{
     COMPLETIONS, Completion, CompletionEntry, LATEX_COMMANDS, LatexCompletion, completion_at,
     completion_entry_for_run, in_math, is_run_char, latex_completion_at,
 };
-pub use semantic::{Occurrence, RenameError, ReplaceOp, SemanticIndex, SemanticDefinition};
+pub use semantic::{
+    Occurrence, OutlineEntry, RenameError, ReplaceOp, SemanticIndex, SemanticDefinition,
+};
 pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};
 pub use kernel_seam::{
     KERNEL_BIN_VAR, KERNEL_TRANSPORT_VAR, KernelBridge, KernelOutput, KernelTransport,

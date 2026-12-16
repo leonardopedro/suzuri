@@ -82,6 +82,9 @@ pub struct Bibliography {
     /// Parsed entries per absolute `.bib` path. A file that fails to parse
     /// holds an empty list, which also serves as its tombstone on deletion.
     files: HashMap<PathBuf, Vec<BibEntry>>,
+    /// Byte ranges of each entry's key in its `.bib` source, for
+    /// go-to-definition from a citation in a note.
+    file_locations: HashMap<PathBuf, Vec<(SharedString, std::ops::Range<usize>)>>,
     /// The same files parsed by hayagriva, for rendering formatted
     /// citations. Kept apart from `files` because hayagriva's parser is the
     /// stricter of the two: an entry it rejects still resolves and completes,
@@ -107,6 +110,7 @@ impl Bibliography {
         }
         let bibliography = cx.new(|_| Bibliography {
             files: HashMap::default(),
+            file_locations: HashMap::default(),
             libraries: HashMap::default(),
             keys: HashSet::default(),
             scanned_projects: HashSet::default(),
@@ -143,6 +147,16 @@ impl Bibliography {
 
     pub fn entries(&self) -> impl Iterator<Item = &BibEntry> {
         self.files.values().flatten()
+    }
+
+    /// Path and byte range of the first `.bib` entry with this key, if any.
+    pub fn location_of(&self, key: &str) -> Option<(&Path, std::ops::Range<usize>)> {
+        self.file_locations.iter().find_map(|(path, locations)| {
+            locations
+                .iter()
+                .find(|(candidate, _)| candidate.as_ref() == key)
+                .map(|(_, range)| (path.as_path(), range.clone()))
+        })
     }
 
     /// Walks the project's worktrees for `.bib` files the first time this
@@ -199,20 +213,22 @@ impl Bibliography {
         cx.spawn(async move |cx| {
             let mut results = Vec::with_capacity(paths.len());
             for path in paths {
-                let (entries, library) = match fs.load(&path).await {
+                let (entries, library, locations) = match fs.load(&path).await {
                     Ok(source) => {
-                        cx.background_spawn(
-                            async move { (parse_bib(&source), parse_library(&source)) },
-                        )
+                        cx.background_spawn(async move {
+                            let locations = entry_key_ranges(&source);
+                            (parse_bib(&source), parse_library(&source), locations)
+                        })
                         .await
                     }
-                    Err(_) => (Vec::new(), hayagriva::Library::new()),
+                    Err(_) => (Vec::new(), hayagriva::Library::new(), Vec::new()),
                 };
-                results.push((path, entries, library));
+                results.push((path, entries, library, locations));
             }
             bibliography.update(cx, |bibliography, cx| {
-                for (path, entries, library) in results {
+                for (path, entries, library, locations) in results {
                     bibliography.files.insert(path.clone(), entries);
+                    bibliography.file_locations.insert(path.clone(), locations);
                     bibliography.libraries.insert(path, library);
                 }
                 bibliography.rebuild_keys();
@@ -225,6 +241,7 @@ impl Bibliography {
     pub fn remove_path(bibliography: &Entity<Bibliography>, path: &Path, cx: &mut App) {
         bibliography.update(cx, |bibliography, cx| {
             bibliography.libraries.remove(path);
+            bibliography.file_locations.remove(path);
             if bibliography.files.remove(path).is_some() {
                 bibliography.rebuild_keys();
                 cx.notify();
@@ -296,6 +313,56 @@ fn parse_library(source: &str) -> hayagriva::Library {
             hayagriva::Library::new()
         }
     }
+}
+
+/// Finds the byte range of every entry key (`@type{key,`) in a `.bib`
+/// source without a full parse, so go-to-definition can land on the key.
+fn entry_key_ranges(source: &str) -> Vec<(SharedString, std::ops::Range<usize>)> {
+    let bytes = source.as_bytes();
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'@' {
+            index += 1;
+            continue;
+        }
+        let entry_start = index;
+        index += 1;
+        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+        {
+            index += 1;
+        }
+        if index == entry_start + 1 {
+            continue;
+        }
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || !(bytes[index] == b'{' || bytes[index] == b'(') {
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let key_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(
+                bytes[index],
+                b',' | b'{' | b'}' | b'(' | b')' | b'=' | b'"' | b'#'
+            )
+        {
+            index += 1;
+        }
+        if index > key_start {
+            ranges.push((
+                SharedString::from(source[key_start..index].to_string()),
+                key_start..index,
+            ));
+        }
+    }
+    ranges
 }
 
 /// `.bib` titles often carry the file's own line wrapping; a completion
@@ -585,18 +652,61 @@ impl CompletionProvider for CitationCompletionProvider {
 pub struct CitationSemanticsProvider {
     inner: Rc<dyn SemanticsProvider>,
     bibliography: Entity<Bibliography>,
+    project: Entity<Project>,
 }
 
 impl CitationSemanticsProvider {
-    pub fn new(inner: Rc<dyn SemanticsProvider>, cx: &mut App) -> Self {
+    pub fn new(
+        inner: Rc<dyn SemanticsProvider>,
+        project: Entity<Project>,
+        cx: &mut App,
+    ) -> Self {
         Self {
             inner,
             bibliography: Bibliography::global(cx),
+            project,
         }
     }
 }
 
 impl CitationSemanticsProvider {
+    fn citation_definition(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        cx: &mut App,
+    ) -> Option<Task<anyhow::Result<Option<Vec<project::LocationLink>>>>> {
+        let (path, key_range) = {
+            let buffer_ref = buffer.read(cx);
+            if !buffer_is_markdown(buffer_ref) {
+                return None;
+            }
+            let offset = position.to_offset(buffer_ref);
+            let (_, key) = citation_key_at(buffer_ref, offset)?;
+            let bibliography = self.bibliography.read(cx);
+            let (path, range) = bibliography.location_of(&key)?;
+            (path.to_path_buf(), range)
+        };
+        let open_task = self
+            .project
+            .update(cx, |project, cx| project.open_local_buffer(path, cx));
+        Some(cx.spawn(async move |cx| {
+            let target = open_task.await?;
+            let range = target.update(cx, |buffer, _| {
+                let start = key_range.start.min(buffer.len());
+                let end = key_range.end.min(buffer.len());
+                buffer.anchor_before(start)..buffer.anchor_after(end)
+            });
+            Ok(Some(vec![project::LocationLink {
+                origin: None,
+                target: project::Location {
+                    buffer: target,
+                    range,
+                },
+            }]))
+        }))
+    }
+
     /// The reference rendered in the document's CSL style, with its in-text
     /// form; the plain title/author/year card when the entry cannot be
     /// rendered.
@@ -740,6 +850,9 @@ impl SemanticsProvider for CitationSemanticsProvider {
         kind: editor::GotoDefinitionKind,
         cx: &mut App,
     ) -> Option<Task<anyhow::Result<Option<Vec<project::LocationLink>>>>> {
+        if let Some(task) = self.citation_definition(buffer, position, cx) {
+            return Some(task);
+        }
         self.inner.definitions(buffer, position, kind, cx)
     }
 

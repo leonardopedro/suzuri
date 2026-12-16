@@ -29,6 +29,7 @@ impl Editor {
             return Task::ready(Vec::new());
         };
 
+        let math_items = math_outline_items(buffer.read(cx));
         if lsp_symbols_enabled(buffer.read(cx), cx) {
             let refresh_task = self
                 .lsp_data_tasks
@@ -39,7 +40,7 @@ impl Editor {
                 if let Some(refresh_task) = refresh_task {
                     refresh_task.await;
                 }
-                editor
+                let mut items = editor
                     .read_with(cx, |editor, _| {
                         editor
                             .lsp_document_symbols
@@ -48,13 +49,21 @@ impl Editor {
                             .unwrap_or_default()
                     })
                     .ok()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                items.extend(math_items);
+                items
             })
         } else {
             let buffer_snapshot = buffer.read(cx).snapshot();
             let syntax = cx.theme().syntax().clone();
-            cx.background_executor()
-                .spawn(async move { buffer_snapshot.outline(Some(&syntax)).items })
+            let background_task = cx
+                .background_executor()
+                .spawn(async move { buffer_snapshot.outline(Some(&syntax)).items });
+            cx.spawn(async move |_, _| {
+                let mut items = background_task.await;
+                items.extend(math_items);
+                items
+            })
         }
     }
 
@@ -237,6 +246,38 @@ impl Editor {
             },
         );
     }
+}
+
+/// Math definitions in a markdown buffer, shown in the outline with use
+/// counts alongside the language outline.
+fn math_outline_items(buffer: &Buffer) -> Vec<OutlineItem<text::Anchor>> {
+    if !buffer
+        .language()
+        .is_some_and(|language| language.name() == language::LanguageName::new("Markdown"))
+    {
+        return Vec::new();
+    }
+    let text = buffer.text();
+    let index = mathed_code_tree::SemanticIndex::build_index(&text);
+    index
+        .outline_entries()
+        .into_iter()
+        .map(|entry| {
+            let range =
+                buffer.anchor_before(entry.range.start)..buffer.anchor_after(entry.range.end);
+            OutlineItem {
+                depth: 0,
+                range: range.clone(),
+                selection_range: range.clone(),
+                source_range_for_text: range,
+                text: format!("{} ({})", entry.name, entry.uses).into(),
+                highlight_ranges: Vec::new(),
+                name_ranges: vec![0..entry.name.len()],
+                body_range: None,
+                annotation_range: None,
+            }
+        })
+        .collect()
 }
 
 fn lsp_symbols_enabled(buffer: &Buffer, cx: &App) -> bool {

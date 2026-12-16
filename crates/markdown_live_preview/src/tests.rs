@@ -5114,6 +5114,77 @@ async fn test_mathed_semantics_definition_highlights_and_diagnostics(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_citation_definition_opens_bib_entry(cx: &mut TestAppContext) {
+    use text::OffsetRangeExt as _;
+
+    let source = "see [@smith2020]\n";
+    let bib = "@article{smith2020,\n  title = {Study},\n  year = {2020},\n}\n";
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[("Note.md", source), ("refs.bib", bib)],
+        "Note.md",
+    )
+    .await;
+    cx.run_until_parked();
+    let (provider, buffer) = editor.read_with(cx, |editor, cx| {
+        let provider = editor
+            .semantics_provider()
+            .expect("editor has semantics");
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        (provider, buffer)
+    });
+    let position = buffer.read_with(cx, |buffer, _| {
+        buffer.anchor_before(source.find("smith2020").expect("citation key") + 1)
+    });
+    let definitions = cx
+        .update(|_, cx| {
+            provider.definitions(&buffer, position, editor::GotoDefinitionKind::Symbol, cx)
+        })
+        .expect("citation definitions are served")
+        .await
+        .expect("definitions task succeeds")
+        .expect("a bib entry is found");
+    assert_eq!(definitions.len(), 1);
+    let target_buffer = definitions[0].target.buffer.clone();
+    assert_ne!(target_buffer.entity_id(), buffer.entity_id());
+    let (target_text, target_range) = target_buffer.read_with(cx, |target, _| {
+        let text = target.text();
+        let range = definitions[0].target.range.to_offset(target);
+        (text, range)
+    });
+    assert_eq!(&target_text[target_range], "smith2020");
+    assert!(target_text.starts_with("@article{smith2020,"));
+}
+
+#[gpui::test]
+async fn test_math_definitions_appear_in_the_outline(cx: &mut TestAppContext) {
+    let source = "\\def{alpha}{A}\n\ntext $alpha + alpha$\n";
+    let (editor, _fs, cx) =
+        markdown_vault_test_context(cx, &[("Note.md", source)], "Note.md").await;
+    let buffer_id = editor.read_with(cx, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer")
+            .read(cx)
+            .remote_id()
+    });
+    let items = editor
+        .update(cx, |editor, cx| editor.buffer_outline_items(buffer_id, cx))
+        .await;
+    let texts: Vec<String> = items.iter().map(|item| item.text.to_string()).collect();
+    assert!(
+        texts.iter().any(|text| text == "alpha (2)"),
+        "outline includes the math definition with its use count: {texts:?}"
+    );
+}
+
+#[gpui::test]
 async fn test_mathed_rename_is_one_undo_step_and_refusal_is_a_no_op(cx: &mut TestAppContext) {
 
     let source = "\\def{alpha}{A}\n\nmath $alpha + alpha$";

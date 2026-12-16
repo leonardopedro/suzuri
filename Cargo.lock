@@ -5675,6 +5675,7 @@ dependencies = [
  "log",
  "lsp",
  "markdown",
+ "mathed_code_tree",
  "menu",
  "multi_buffer",
  "ordered-float 5.5.0",

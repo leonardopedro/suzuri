@@ -583,7 +583,9 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         // semantics surface working.
         if let Some(semantics) = editor.semantics_provider() {
             editor.set_semantics_provider(Some(Rc::new(CompositeSemanticsProvider::new(
-                semantics, cx,
+                semantics,
+                project.clone(),
+                cx,
             ))));
         }
         subscriptions.push(cx.subscribe_in(&project, window, {

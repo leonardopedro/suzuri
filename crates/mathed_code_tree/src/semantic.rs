@@ -20,6 +20,13 @@ pub struct Occurrence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineEntry {
+    pub name: String,
+    pub range: Range<usize>,
+    pub uses: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplaceOp {
     pub range: Range<usize>,
     pub with: String,
@@ -86,6 +93,22 @@ impl SemanticIndex {
             .iter()
             .filter(|occurrence| occurrence.resolved == Some(definition))
             .count()
+    }
+
+    /// Definitions as outline entries, each with its use count.
+    pub fn outline_entries(&self) -> Vec<OutlineEntry> {
+        self.defs
+            .iter()
+            .enumerate()
+            .filter_map(|(definition, item)| {
+                let range = self.definition_location(definition)?;
+                Some(OutlineEntry {
+                    name: item.name.clone(),
+                    range,
+                    uses: self.use_count(definition),
+                })
+            })
+            .collect()
     }
 
     /// Returns the definition a cursor at `offset` refers to, either on the
