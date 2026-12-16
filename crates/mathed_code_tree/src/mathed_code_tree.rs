@@ -1,10 +1,15 @@
 mod completion;
 mod formal_seam;
 mod kernel_seam;
+mod references;
 mod semantic;
 pub use completion::{
     COMPLETIONS, Completion, CompletionEntry, LATEX_COMMANDS, LatexCompletion, completion_at,
     completion_entry_for_run, in_math, is_run_char, latex_completion_at,
+};
+pub use references::{
+    BibliographyStatement, CitationKey, CiteStatement, ReferenceMap, RefStatement,
+    map_references,
 };
 pub use semantic::{
     Occurrence, OutlineEntry, RenameError, ReplaceOp, SemanticIndex, SemanticDefinition,

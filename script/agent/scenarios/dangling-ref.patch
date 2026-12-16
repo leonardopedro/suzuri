@@ -1,0 +1,8 @@
+--- demo.md
++++ demo.md
+@@ -17,3 +17,5 @@
+ Cited via \cite(#bibstart, #bibend, "inline2021") and anchored at \ref(#anchor).
+ 
+ #anchor Anchor text.
++
++Missing \ref(#absent).

@@ -616,7 +616,7 @@ fn semantic_report(
             })
         })
         .collect();
-    let unresolved_refs: Vec<Value> = cross_refs
+    let mut unresolved_refs: Vec<Value> = cross_refs
         .unresolved
         .iter()
         .map(|occurrence| {
@@ -627,7 +627,33 @@ fn semantic_report(
         })
         .collect();
 
-    let (bib_keys, bib_files) = load_bibliography(note, diagnostics);
+    let references = mathed_code_tree::map_references(source);
+    for statement in references.unresolved_refs() {
+        let line = line_number(source, statement.range.start);
+        diagnostics.push(DiagnosticEntry {
+            line,
+            source: "citations",
+            message: format!("Unresolved reference `#{}`", statement.target),
+        });
+        unresolved_refs.push(json!({
+            "key": format!("#{}", statement.target),
+            "line": line,
+        }));
+    }
+
+    let (mut bib_keys, bib_files) = load_bibliography(note, diagnostics);
+    for statement in &references.bibliographies {
+        let format = statement.format.as_deref().unwrap_or("bibtex");
+        if !matches!(format, "bibtex" | "biblatex") {
+            continue;
+        }
+        let Some(body) = source.get(statement.body.clone()) else {
+            continue;
+        };
+        for entry in citations::parse_bibliography(body) {
+            bib_keys.insert(entry.key.to_string());
+        }
+    }
     let mut resolved_cites = Vec::new();
     let mut unresolved_cites = Vec::new();
     for (range, key) in citations::citation_keys_in(source) {
@@ -646,6 +672,14 @@ fn semantic_report(
             resolved_cites.push(json!({"key": key, "line": line}));
         } else {
             unresolved_cites.push(json!({"key": key, "line": line}));
+        }
+    }
+    for key in references.citation_keys() {
+        let line = line_number(source, key.range.start);
+        if bib_keys.contains(key.key.as_str()) {
+            resolved_cites.push(json!({"key": key.key, "line": line}));
+        } else {
+            unresolved_cites.push(json!({"key": key.key, "line": line}));
         }
     }
 

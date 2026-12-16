@@ -10,3 +10,10 @@ $$\frac{1}{2}$$ {#eq:half}
 ```
 
 See [@eq:half] and [@smith2020] for the reference.
+
+\bibliography(#bibstart, #bibend, notes, format: "bibtex")
+#bibstart@article{inline2021, title={Inline Paper}, author={Doe, Jane}, year={2021}}#bibend
+
+Cited via \cite(#bibstart, #bibend, "inline2021") and anchored at \ref(#anchor).
+
+#anchor Anchor text.

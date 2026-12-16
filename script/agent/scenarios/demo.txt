@@ -19,3 +19,8 @@ apply break-formula.patch
 expect formulas == 2
 expect formula 2 error
 expect diag == 1
+
+# Add a dangling mathed reference: it must be reported, not ignored.
+apply dangling-ref.patch
+expect refs unresolved == 1
+expect diag == 2
