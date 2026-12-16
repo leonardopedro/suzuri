@@ -19,6 +19,7 @@ doctest = false
 anyhow.workspace = true
 async-recursion.workspace = true
 breadcrumbs.workspace = true
+citations.workspace = true
 collections.workspace = true
 db.workspace = true
 dirs.workspace = true

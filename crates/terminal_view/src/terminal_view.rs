@@ -1698,6 +1698,7 @@ impl Render for TerminalView {
                                 terminal_handle,
                                 terminal_view_handle,
                                 self.workspace.clone(),
+                                self.project.clone(),
                                 self.focus_handle.clone(),
                                 focused,
                                 self.should_show_cursor(focused, cx),

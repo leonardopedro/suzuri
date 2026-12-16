@@ -296,6 +296,9 @@ struct InlineNode {
     code: bool,
     link: bool,
     math: Option<MathStyle>,
+    /// Keys of a bracketed citation group, with `text` holding the group as
+    /// written for the fallback when a key does not resolve.
+    citation: Option<Vec<SharedString>>,
 }
 
 impl InlineNode {
@@ -308,6 +311,7 @@ impl InlineNode {
             code: false,
             link: false,
             math: None,
+            citation: None,
         }
     }
 
@@ -318,6 +322,7 @@ impl InlineNode {
             && self.code == other.code
             && self.link == other.link
             && self.math == other.math
+            && self.citation.is_some() == other.citation.is_some()
     }
 }
 
@@ -493,7 +498,96 @@ fn parse_blocks(source: &str) -> Vec<BlockNode> {
     }
 
     flush(&mut blocks, &mut inline, &mut heading, &mut item);
+    for block in blocks.iter_mut() {
+        let inline = match block {
+            BlockNode::Paragraph(inline)
+            | BlockNode::Heading { inline, .. }
+            | BlockNode::ListItem { inline, .. } => inline,
+            BlockNode::Code(_) | BlockNode::Rule => continue,
+        };
+        let mut split = Vec::new();
+        for node in inline.drain(..) {
+            split_inline_citations(node, &mut split);
+        }
+        *inline = split;
+    }
     blocks
+}
+
+/// Parses a bracketed citation group `[@key]` or `[@a; @b]` into its keys.
+/// Returns `None` for any bracketed text that is not a citation group, so
+/// ordinary prose stays unchanged.
+fn parse_citation_group(text: &str) -> Option<Vec<String>> {
+    let inner = text.strip_prefix('[')?.strip_suffix(']')?;
+    let mut keys = Vec::new();
+    for part in inner.split(';') {
+        let part = part.trim();
+        let rest = part.strip_prefix("-@").or_else(|| part.strip_prefix('@'))?;
+        let key_end = rest
+            .find(|character: char| character.is_whitespace() || character == ',')
+            .unwrap_or(rest.len());
+        let key = rest[..key_end].trim_end_matches([
+            ':', '.', '#', '$', '%', '&', '+', '?', '<', '>', '~', '/', '-',
+        ]);
+        let remainder = rest[key_end..].trim();
+        if key.is_empty()
+            || (!remainder.is_empty() && !remainder.starts_with(','))
+            || !key.chars().all(|character| {
+                character.is_ascii_alphanumeric()
+                    || matches!(
+                        character,
+                        '_' | ':' | '.' | '#' | '$' | '%' | '&' | '-' | '+' | '?' | '<' | '>'
+                            | '~' | '/'
+                    )
+            })
+        {
+            return None;
+        }
+        keys.push(key.to_string());
+    }
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+/// Splits one parsed text run around bracketed citation groups, so each group
+/// can be formatted against the bibliography while the rest stays ordinary
+/// text. Runs are already merged by style, which also joins a group that the
+/// markdown parser emitted as several text events.
+fn split_inline_citations(node: InlineNode, out: &mut Vec<InlineNode>) {
+    if node.citation.is_some() || node.math.is_some() {
+        out.push(node);
+        return;
+    }
+    let text = node.text.to_string();
+    let mut plain_start = 0usize;
+    let mut search = 0usize;
+    while let Some(open_rel) = text[search..].find('[') {
+        let open = search + open_rel;
+        let Some(close_rel) = text[open..].find(']') else {
+            break;
+        };
+        let close = open + close_rel;
+        let candidate = &text[open..=close];
+        let Some(keys) = parse_citation_group(candidate) else {
+            search = open + 1;
+            continue;
+        };
+        if open > plain_start {
+            let mut plain = node.clone();
+            plain.text = SharedString::from(text[plain_start..open].to_string());
+            out.push(plain);
+        }
+        let mut citation = node.clone();
+        citation.text = SharedString::from(candidate.to_string());
+        citation.citation = Some(keys.into_iter().map(SharedString::from).collect());
+        out.push(citation);
+        plain_start = close + 1;
+        search = plain_start;
+    }
+    if plain_start < text.len() {
+        let mut plain = node;
+        plain.text = SharedString::from(text[plain_start..].to_string());
+        out.push(plain);
+    }
 }
 
 fn push_inline(node: InlineNode, inline: &mut Vec<InlineNode>, quote_depth: usize) {
@@ -555,6 +649,10 @@ struct MathCache {
     /// Parsed sources, so a terminal that repaints for a blinking cursor does
     /// not re-parse every visible block each frame.
     blocks: HashMap<SharedString, Arc<Vec<BlockNode>>>,
+    /// Formatted citations, keyed by the bracketed group as written. Only
+    /// resolved groups are cached, so a library that finishes loading later
+    /// still gets picked up on the next frame.
+    citations: HashMap<SharedString, SharedString>,
 }
 
 impl gpui::Global for MathCache {}
@@ -759,6 +857,10 @@ fn inline_row_with(
             row = row.child(render_math(&node.text, math_style, style, cx));
             continue;
         }
+        if let Some(keys) = &node.citation {
+            row = row.child(render_citation(&node.text, keys, style, cx));
+            continue;
+        }
 
         for word in node.text.split_inclusive(' ') {
             let mut text = div().child(SharedString::from(word.to_string()));
@@ -782,6 +884,54 @@ fn inline_row_with(
     }
 
     row.into_any_element()
+}
+
+/// Formats one bracketed citation group against the workspace bibliography,
+/// caching the result once every key resolves. An unresolved group keeps its
+/// source text, matching the way unresolved formulas keep their LaTeX.
+fn render_citation(
+    source: &SharedString,
+    keys: &[SharedString],
+    style: &BlockStyle,
+    cx: &mut App,
+) -> AnyElement {
+    let cached = cx
+        .try_global::<MathCache>()
+        .and_then(|cache| cache.citations.get(source).cloned());
+    let text = match cached {
+        Some(text) => text,
+        None => match format_citation(keys, cx) {
+            Some(text) => {
+                cx.default_global::<MathCache>()
+                    .citations
+                    .insert(source.clone(), text.clone());
+                text
+            }
+            None => source.clone(),
+        },
+    };
+    div()
+        .child(text)
+        .text_color(style.text)
+        .into_any_element()
+}
+
+fn format_citation(keys: &[SharedString], cx: &mut App) -> Option<SharedString> {
+    let bibliography = citations::Bibliography::global(cx);
+    let (csl_style, _) = citations::style_or_default(citations::DEFAULT_STYLE)?;
+    let bibliography_ref = bibliography.read(cx);
+    let items = keys
+        .iter()
+        .map(|key| {
+            Some(citations::CiteItem {
+                entry: bibliography_ref.entry_for_rendering(key)?,
+                locator: None,
+                form: citations::CiteForm::Normal,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut rendered = citations::render_document(std::slice::from_ref(&items), &csl_style);
+    rendered.citations.pop().map(SharedString::from)
 }
 
 fn render_math(
@@ -1505,6 +1655,78 @@ mod tests {
         assert!(inline.iter().any(|node| node.italic));
         assert!(inline.iter().any(|node| node.code));
         assert!(inline.iter().any(|node| node.math == Some(MathStyle::Inline)));
+    }
+
+    #[test]
+    fn recognizes_citation_groups_in_inline_text() {
+        let blocks = parse_blocks("see [@smith2020] and [@a; @b], not [prose] or [@bad key]");
+        let BlockNode::Paragraph(inline) = &blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let citations: Vec<(String, Vec<String>)> = inline
+            .iter()
+            .filter_map(|node| {
+                let keys = node.citation.as_ref()?;
+                Some((
+                    node.text.to_string(),
+                    keys.iter().map(|key| key.to_string()).collect(),
+                ))
+            })
+            .collect();
+        assert_eq!(citations.len(), 2, "{citations:?}");
+        assert_eq!(citations[0], ("[@smith2020]".to_string(), vec!["smith2020".to_string()]));
+        assert_eq!(
+            citations[1],
+            (
+                "[@a; @b]".to_string(),
+                vec!["a".to_string(), "b".to_string()]
+            )
+        );
+        assert!(
+            inline
+                .iter()
+                .any(|node| !node.citation.is_some() && node.text.contains("[prose]")),
+            "text that is not a citation group stays plain"
+        );
+    }
+
+    #[gpui::test]
+    async fn formats_a_citation_group_from_the_bibliography(cx: &mut gpui::TestAppContext) {
+        use project::{FakeFs, Project};
+        use serde_json::json;
+        use settings::SettingsStore;
+
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/vault",
+            json!({
+                "refs": {
+                    "refs.bib": "@article{smith2020,\n  title = {A Study},\n  author = {Smith, Jane},\n  date = {2020},\n}\n"
+                }
+            }),
+        )
+        .await;
+        let project = Project::test(fs, ["/vault".as_ref()], cx).await;
+        cx.update(|cx| {
+            let bibliography = citations::Bibliography::global(cx);
+            citations::Bibliography::ensure_project(&bibliography, &project, cx);
+        });
+        cx.run_until_parked();
+
+        let formatted = cx
+            .update(|cx| format_citation(&[SharedString::from("smith2020")], cx))
+            .expect("a known key formats through hayagriva");
+        assert!(formatted.contains("Smith"), "formatted citation: {formatted}");
+        assert!(formatted.contains("2020"), "formatted citation: {formatted}");
+        assert!(
+            cx.update(|cx| format_citation(&[SharedString::from("missing2020")], cx))
+                .is_none(),
+            "an unknown key keeps its source text"
+        );
     }
 
     #[test]

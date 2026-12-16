@@ -19168,6 +19168,7 @@ dependencies = [
  "anyhow",
  "async-recursion",
  "breadcrumbs",
+ "citations",
  "collections",
  "db",
  "dirs",

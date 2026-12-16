@@ -451,6 +451,7 @@ pub struct TerminalElement {
     terminal: Entity<Terminal>,
     terminal_view: Entity<TerminalView>,
     workspace: WeakEntity<Workspace>,
+    project: WeakEntity<project::Project>,
     focus: FocusHandle,
     focused: bool,
     cursor_visible: bool,
@@ -472,6 +473,7 @@ impl TerminalElement {
         terminal: Entity<Terminal>,
         terminal_view: Entity<TerminalView>,
         workspace: WeakEntity<Workspace>,
+        project: WeakEntity<project::Project>,
         focus: FocusHandle,
         focused: bool,
         cursor_visible: bool,
@@ -482,6 +484,7 @@ impl TerminalElement {
             terminal,
             terminal_view,
             workspace,
+            project,
             focused,
             focus: focus.clone(),
             cursor_visible,
@@ -2116,6 +2119,10 @@ impl Element for TerminalElement {
                 let mut block_style = None;
                 let mut baseline = px(0.0);
                 if math_mode != MathMode::Off {
+                    if let Some(project) = self.project.upgrade() {
+                        let bibliography = citations::Bibliography::global(cx);
+                        citations::Bibliography::ensure_project(&bibliography, &project, cx);
+                    }
                     let terminal = self.terminal.read(cx);
                     // A block under the live cursor is left as text, otherwise the
                     // user would be editing rows they cannot see.
