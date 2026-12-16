@@ -1,6 +1,10 @@
+mod completion;
 mod formal_seam;
 mod kernel_seam;
 mod semantic;
+pub use completion::{
+    COMPLETIONS, Completion, CompletionEntry, completion_at, in_math, is_run_char,
+};
 pub use semantic::{Occurrence, RenameError, ReplaceOp, SemanticIndex, SemanticDefinition};
 pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};
 pub use kernel_seam::{
