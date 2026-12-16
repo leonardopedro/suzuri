@@ -18,7 +18,7 @@ mod zotero;
 
 pub use bibliography::{
     BibEntry, Bibliography, CitationCompletionProvider, CitationSemanticsProvider, citation_key_at,
-    citation_key_start,
+    citation_key_start, citation_keys_in, parse_bibliography,
 };
 pub use insert_citation::{CitationFormat, CitationPicker, InsertCitation, choose_key};
 pub use keys::{disambiguate, is_portable_key, mint_key};

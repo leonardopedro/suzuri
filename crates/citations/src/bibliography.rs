@@ -250,6 +250,60 @@ impl Bibliography {
     }
 }
 
+/// Parses a `.bib` source into entries without a GPUI context, for headless
+/// tools such as `mathed-preview`.
+pub fn parse_bibliography(source: &str) -> Vec<BibEntry> {
+    parse_bib(source)
+}
+
+/// Every `@key` citation in a markdown source, with its byte range including
+/// the `@`, for headless citation resolution.
+pub fn citation_keys_in(source: &str) -> Vec<(std::ops::Range<usize>, SharedString)> {
+    let bytes = source.as_bytes();
+    let mut keys = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'@' {
+            index += 1;
+            continue;
+        }
+        let before = source[..index].chars().next_back();
+        if !citation_boundary(before) {
+            index += 1;
+            continue;
+        }
+        let key_start = index + 1;
+        let mut key_end = key_start;
+        while key_end < bytes.len() {
+            let Some(character) = source[key_end..].chars().next() else {
+                break;
+            };
+            if !is_citation_key_char(character) {
+                break;
+            }
+            key_end += character.len_utf8();
+        }
+        let key = source[key_start..key_end].trim_end_matches(|character: char| {
+            !(character.is_ascii_alphanumeric() || character == '_')
+        });
+        if !key.is_empty()
+            && key
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            keys.push((
+                index..key_start + key.len(),
+                SharedString::from(key.to_string()),
+            ));
+            index = key_start + key.len();
+        } else {
+            index += 1;
+        }
+    }
+    keys
+}
+
 /// Reduces a BibTeX/BibLaTeX source to the entries' displayable fields. A
 /// source that fails to parse yields nothing: while the user is mid-edit on
 /// their `.bib`, flagging every citation in every note as unresolved would be

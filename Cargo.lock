@@ -5675,7 +5675,6 @@ dependencies = [
  "log",
  "lsp",
  "markdown",
- "mathed_code_tree",
  "menu",
  "multi_buffer",
  "ordered-float 5.5.0",
@@ -11252,10 +11251,14 @@ dependencies = [
 name = "mathed_code_tree"
 version = "0.1.0"
 dependencies = [
+ "citations",
  "log",
+ "math_render",
+ "resvg",
  "serde_json",
  "smol",
  "unicode-ident",
+ "usvg",
 ]
 
 [[package]]

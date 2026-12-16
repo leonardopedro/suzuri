@@ -432,6 +432,35 @@ impl SemanticsProvider for CompositeSemanticsProvider {
     }
 }
 
+/// Math definitions in a markdown buffer, shown in the outline with use
+/// counts alongside the language outline.
+pub fn math_outline_items(buffer: &Buffer) -> Vec<language::OutlineItem<text::Anchor>> {
+    if !buffer_is_markdown(buffer) {
+        return Vec::new();
+    }
+    let text = buffer.text();
+    let index = SemanticIndex::build_index(&text);
+    index
+        .outline_entries()
+        .into_iter()
+        .map(|entry| {
+            let range =
+                buffer.anchor_before(entry.range.start)..buffer.anchor_after(entry.range.end);
+            language::OutlineItem {
+                depth: 0,
+                range: range.clone(),
+                selection_range: range.clone(),
+                source_range_for_text: range,
+                text: format!("{} ({})", entry.name, entry.uses).into(),
+                highlight_ranges: Vec::new(),
+                name_ranges: vec![0..entry.name.len()],
+                body_range: None,
+                annotation_range: None,
+            }
+        })
+        .collect()
+}
+
 /// Marks identifiers that no definition resolves, with the editor's wavy
 /// diagnostic styling.
 pub(crate) fn update_diagnostics(editor: &mut Editor, cx: &mut Context<Editor>) {

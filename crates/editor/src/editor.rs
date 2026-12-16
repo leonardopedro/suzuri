@@ -1290,6 +1290,8 @@ pub struct Editor {
     pub(crate) refresh_matching_bracket_highlights_task: Task<()>,
     lsp_document_links: LspDocumentLinks,
     lsp_document_symbols: HashMap<BufferId, Vec<OutlineItem<text::Anchor>>>,
+    outline_extension:
+        Option<Rc<dyn Fn(&Buffer) -> Vec<OutlineItem<text::Anchor>>>>,
     refresh_outline_symbols_at_cursor_at_cursor_task: Task<()>,
     outline_symbols_at_cursor: Option<(BufferId, Vec<OutlineItem<Anchor>>)>,
     sticky_headers_task: Task<()>,
@@ -2686,6 +2688,7 @@ impl Editor {
             refresh_matching_bracket_highlights_task: Task::ready(()),
             lsp_document_links: LspDocumentLinks::new(cx),
             lsp_document_symbols: HashMap::default(),
+            outline_extension: None,
             refresh_outline_symbols_at_cursor_at_cursor_task: Task::ready(()),
             outline_symbols_at_cursor: None,
             sticky_headers_task: Task::ready(()),

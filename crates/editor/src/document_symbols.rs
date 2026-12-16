@@ -29,7 +29,11 @@ impl Editor {
             return Task::ready(Vec::new());
         };
 
-        let math_items = math_outline_items(buffer.read(cx));
+        let math_items = self
+            .outline_extension
+            .as_ref()
+            .map(|extension| extension(buffer.read(cx)))
+            .unwrap_or_default();
         if lsp_symbols_enabled(buffer.read(cx), cx) {
             let refresh_task = self
                 .lsp_data_tasks
@@ -246,38 +250,15 @@ impl Editor {
             },
         );
     }
-}
 
-/// Math definitions in a markdown buffer, shown in the outline with use
-/// counts alongside the language outline.
-fn math_outline_items(buffer: &Buffer) -> Vec<OutlineItem<text::Anchor>> {
-    if !buffer
-        .language()
-        .is_some_and(|language| language.name() == language::LanguageName::new("Markdown"))
-    {
-        return Vec::new();
+    /// Registers extra outline items for buffers, such as definitions the
+    /// language server does not know about.
+    pub fn set_outline_extension(
+        &mut self,
+        extension: Option<std::rc::Rc<dyn Fn(&Buffer) -> Vec<OutlineItem<text::Anchor>>>>,
+    ) {
+        self.outline_extension = extension;
     }
-    let text = buffer.text();
-    let index = mathed_code_tree::SemanticIndex::build_index(&text);
-    index
-        .outline_entries()
-        .into_iter()
-        .map(|entry| {
-            let range =
-                buffer.anchor_before(entry.range.start)..buffer.anchor_after(entry.range.end);
-            OutlineItem {
-                depth: 0,
-                range: range.clone(),
-                selection_range: range.clone(),
-                source_range_for_text: range,
-                text: format!("{} ({})", entry.name, entry.uses).into(),
-                highlight_ranges: Vec::new(),
-                name_ranges: vec![0..entry.name.len()],
-                body_range: None,
-                annotation_range: None,
-            }
-        })
-        .collect()
 }
 
 fn lsp_symbols_enabled(buffer: &Buffer, cx: &App) -> bool {

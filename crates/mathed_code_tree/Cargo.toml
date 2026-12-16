@@ -12,8 +12,20 @@ workspace = true
 path = "src/mathed_code_tree.rs"
 doctest = false
 
+[[bin]]
+name = "mathed-preview"
+path = "src/mathed_preview.rs"
+required-features = ["cli"]
+
+[features]
+cli = ["dep:citations", "dep:math_render", "dep:resvg", "dep:usvg"]
+
 [dependencies]
+citations = { workspace = true, optional = true }
 log.workspace = true
+math_render = { workspace = true, optional = true }
+resvg = { workspace = true, optional = true }
 serde_json.workspace = true
 smol.workspace = true
 unicode-ident.workspace = true
+usvg = { workspace = true, optional = true }

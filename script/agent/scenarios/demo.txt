@@ -1,0 +1,21 @@
+# Headless agent-loop scenario: every replay assertion verb runs against demo.md.
+
+doc ../demo.md
+expect formulas == 2
+expect formula 1 ok
+expect formula 2 ok
+expect figures == 1
+expect figure f0 w == 640
+expect figure f0 h == 360
+expect figure f0 kind == pty
+expect defs == 1
+expect dangling == 0
+expect refs unresolved == 0
+expect cites unresolved == 0
+expect diag == 0
+
+# Break the display formula: it must read as an error, not disappear.
+apply break-formula.patch
+expect formulas == 2
+expect formula 2 error
+expect diag == 1

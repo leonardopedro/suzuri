@@ -1,0 +1,11 @@
+--- demo.md
++++ demo.md
+@@ -5,7 +5,7 @@
+ 
+ Inline math $alpha + alpha$ and display math:
+ 
+-$$\frac{1}{2}$$
++$$\notacommand{1}$$
+ 
+ ```figure kind=pty launch="top" w=640 h=360
+ ```

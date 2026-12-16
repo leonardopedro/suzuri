@@ -587,6 +587,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
                 project.clone(),
                 cx,
             ))));
+            editor.set_outline_extension(Some(Rc::new(mathed_semantics::math_outline_items)));
         }
         subscriptions.push(cx.subscribe_in(&project, window, {
             let image_cache = image_cache.clone();
