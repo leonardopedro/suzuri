@@ -3,7 +3,9 @@
 
 use std::{ops::Range, rc::Rc};
 
-use citations::CitationSemanticsProvider;
+use citations::{
+    CitationSemanticsProvider, build_cross_ref_index, citation_keys_in, is_cross_ref_key,
+};
 use editor::{Editor, GotoDefinitionKind, RenameTarget, SemanticsProvider};
 use gpui::{App, Context, Entity, Task};
 use language::{
@@ -461,8 +463,8 @@ pub fn math_outline_items(buffer: &Buffer) -> Vec<language::OutlineItem<text::An
         .collect()
 }
 
-/// Marks identifiers that no definition resolves, with the editor's wavy
-/// diagnostic styling.
+/// Marks identifiers that no definition resolves, unresolved cross-references,
+/// and colliding `.bib` keys, with the editor's wavy diagnostic styling.
 pub(crate) fn update_diagnostics(editor: &mut Editor, cx: &mut Context<Editor>) {
     let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
         return;
@@ -472,36 +474,78 @@ pub(crate) fn update_diagnostics(editor: &mut Editor, cx: &mut Context<Editor>) 
     }) {
         return;
     }
-    let (snapshot, entries) = {
+
+    let mut issues: Vec<(Range<usize>, &'static str, String)> = Vec::new();
+    let text = {
         let buffer_ref = buffer.read(cx);
-        let snapshot = buffer_ref.snapshot();
         let text = buffer_ref.text();
         let index = SemanticIndex::build_index(&text);
-        let entries = index
-            .unresolved_occurrences()
+        for occurrence in index.unresolved_occurrences() {
+            issues.push((
+                occurrence.range,
+                "mathed",
+                format!("Unresolved math identifier `{}`", occurrence.name),
+            ));
+        }
+        let cross_refs = build_cross_ref_index(&text);
+        for occurrence in cross_refs.unresolved {
+            issues.push((
+                occurrence.range,
+                "citations",
+                format!("Unresolved cross-reference `{}`", occurrence.key),
+            ));
+        }
+        for duplicate in cross_refs.duplicates {
+            issues.push((
+                duplicate.range,
+                "citations",
+                format!("Duplicate cross-reference target `{}`", duplicate.key),
+            ));
+        }
+        text
+    };
+
+    let bibliography = citations::Bibliography::global(cx);
+    for (range, key) in citation_keys_in(&text) {
+        if is_cross_ref_key(&key)
+            && bibliography
+                .read(cx)
+                .contains_key(key.as_ref())
+        {
+            issues.push((
+                range,
+                "citations",
+                format!(
+                    "Citation key `{key}` collides with a cross-reference; cross-reference wins"
+                ),
+            ));
+        }
+    }
+
+    issues.sort_by_key(|(range, _, _)| range.start);
+    let diagnostics = {
+        let buffer_ref = buffer.read(cx);
+        let snapshot = buffer_ref.snapshot();
+        let entries = issues
             .into_iter()
             .enumerate()
-            .map(|(group_index, occurrence)| {
-                let range = buffer_ref.anchor_before(occurrence.range.start)
-                    ..buffer_ref.anchor_before(occurrence.range.end);
+            .map(|(group_index, (range, source, message))| {
+                let anchor_range = buffer_ref.anchor_before(range.start)
+                    ..buffer_ref.anchor_after(range.end);
                 let diagnostic = Diagnostic {
-                    source: Some("mathed".to_string()),
+                    source: Some(source.to_string()),
                     severity: DiagnosticSeverity::WARNING,
-                    message: DiagnosticMessage::plain(format!(
-                        "Unresolved math identifier `{}`",
-                        occurrence.name
-                    )),
+                    message: DiagnosticMessage::plain(message),
                     group_id: group_index,
                     is_primary: true,
                     underline: true,
                     ..Default::default()
                 };
-                DiagnosticEntry::new(range, diagnostic)
+                DiagnosticEntry::new(anchor_range, diagnostic)
             })
             .collect::<Vec<_>>();
-        (snapshot, entries)
+        DiagnosticSet::from_sorted_entries(entries, &snapshot)
     };
-    let diagnostics = DiagnosticSet::from_sorted_entries(entries, &snapshot);
     buffer.update(cx, |buffer, cx| {
         buffer.update_diagnostics(MATHED_DIAGNOSTICS_SERVER_ID, diagnostics, cx);
     });

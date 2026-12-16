@@ -9,6 +9,7 @@
 //! insert time, under a key this crate chose and will never change.
 
 mod bibliography;
+mod cross_refs;
 mod insert_citation;
 mod keys;
 mod library;
@@ -19,6 +20,10 @@ mod zotero;
 pub use bibliography::{
     BibEntry, Bibliography, CitationCompletionProvider, CitationSemanticsProvider, citation_key_at,
     citation_key_start, citation_keys_in, parse_bibliography,
+};
+pub use cross_refs::{
+    CrossRefIndex, CrossRefKind, CrossRefOccurrence, CrossRefTarget, build_index as build_cross_ref_index,
+    is_cross_ref_key,
 };
 pub use insert_citation::{CitationFormat, CitationPicker, InsertCitation, choose_key};
 pub use keys::{disambiguate, is_portable_key, mint_key};

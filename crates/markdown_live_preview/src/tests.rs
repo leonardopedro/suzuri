@@ -5185,6 +5185,87 @@ async fn test_math_definitions_appear_in_the_outline(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_cross_ref_definition_diagnostics_and_bib_collision(cx: &mut TestAppContext) {
+    use text::OffsetRangeExt as _;
+
+    let source = "$$x = 1$$ {#eq:one}\n\nSee [@eq:one] and [@eq:missing].\n";
+    let bib = "@article{eq:one,\n  title = {Colliding},\n  year = {2020},\n}\n";
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[("Note.md", source), ("refs.bib", bib)],
+        "Note.md",
+    )
+    .await;
+    cx.run_until_parked();
+    let (provider, buffer) = editor.read_with(cx, |editor, cx| {
+        let provider = editor
+            .semantics_provider()
+            .expect("editor has semantics");
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        (provider, buffer)
+    });
+
+    let resolved_offset = source.find("[@eq:one]").expect("resolved reference") + 2;
+    let resolved_position =
+        buffer.read_with(cx, |buffer, _| buffer.anchor_before(resolved_offset));
+    let definitions = cx
+        .update(|_, cx| {
+            provider.definitions(&buffer, resolved_position, editor::GotoDefinitionKind::Symbol, cx)
+        })
+        .expect("cross-ref definitions are served")
+        .await
+        .expect("definitions task succeeds")
+        .expect("the equation target is found");
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(
+        definitions[0].target.buffer.entity_id(),
+        buffer.entity_id(),
+        "a cross-reference jumps inside the same note"
+    );
+    let target_range = buffer.read_with(cx, |buffer, _| {
+        definitions[0].target.range.to_offset(buffer)
+    });
+    assert_eq!(&source[target_range], "$$x = 1$$");
+
+    let missing_offset = source.find("[@eq:missing]").expect("missing reference") + 2;
+    let missing_position = buffer.read_with(cx, |buffer, _| buffer.anchor_before(missing_offset));
+    let missing = cx
+        .update(|_, cx| {
+            provider.definitions(&buffer, missing_position, editor::GotoDefinitionKind::Symbol, cx)
+        })
+        .expect("unresolved cross-refs still answer")
+        .await
+        .expect("definitions task succeeds");
+    assert!(missing.is_none(), "an unresolved cross-ref has no definition");
+
+    let messages = cx.update(|_, cx| {
+        buffer
+            .read(cx)
+            .buffer_diagnostics(None)
+            .into_iter()
+            .filter(|entry| entry.diagnostic.source.as_deref() == Some("citations"))
+            .map(|entry| entry.diagnostic.message.as_str().to_string())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("Unresolved cross-reference `eq:missing`")),
+        "unresolved refs are reported: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("collides with a cross-reference")),
+        "colon bib keys collide with cross-refs: {messages:?}"
+    );
+}
+
+#[gpui::test]
 async fn test_mathed_rename_is_one_undo_step_and_refusal_is_a_no_op(cx: &mut TestAppContext) {
 
     let source = "\\def{alpha}{A}\n\nmath $alpha + alpha$";

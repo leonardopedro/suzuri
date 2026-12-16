@@ -33,6 +33,7 @@ struct FormulaSpan {
 struct FigureSpec {
     line: usize,
     kind: &'static str,
+    id: String,
     app_id: String,
     launch: String,
     width: f32,
@@ -154,6 +155,7 @@ fn build_report(path: &Path, options: &Options, semantic: bool) -> Result<Value,
 fn figure_json(figure: &FigureSpec) -> Value {
     json!({
         "kind": figure.kind,
+        "id": figure.id,
         "w": round3(figure.width),
         "h": round3(figure.height),
         "app_id": figure.app_id,
@@ -262,6 +264,7 @@ fn parse_figure_info(info: &str) -> Option<FigureSpec> {
     let mut spec = FigureSpec {
         line: 0,
         kind: "wayland",
+        id: String::new(),
         app_id: "*".to_string(),
         launch: String::new(),
         width: FIGURE_DEFAULT_WIDTH,
@@ -283,6 +286,7 @@ fn parse_figure_info(info: &str) -> Option<FigureSpec> {
                     _ => return None,
                 };
             }
+            "id" => spec.id = value,
             "app_id" if !saw_app_id => {
                 saw_app_id = true;
                 spec.app_id = value;
@@ -584,14 +588,60 @@ fn semantic_report(
         })
         .collect();
 
+    let cross_refs = citations::build_cross_ref_index(source);
+    for occurrence in &cross_refs.unresolved {
+        diagnostics.push(DiagnosticEntry {
+            line: line_number(source, occurrence.range.start),
+            source: "citations",
+            message: format!("Unresolved cross-reference `{}`", occurrence.key),
+        });
+    }
+    for duplicate in &cross_refs.duplicates {
+        diagnostics.push(DiagnosticEntry {
+            line: line_number(source, duplicate.range.start),
+            source: "citations",
+            message: format!("Duplicate cross-reference target `{}`", duplicate.key),
+        });
+    }
+    let refs_targets: Vec<Value> = cross_refs
+        .targets
+        .iter()
+        .map(|target| {
+            json!({
+                "key": target.key,
+                "kind": target.kind.as_str(),
+                "number": target.number,
+                "label": target.label(),
+                "line": line_number(source, target.range.start),
+            })
+        })
+        .collect();
+    let unresolved_refs: Vec<Value> = cross_refs
+        .unresolved
+        .iter()
+        .map(|occurrence| {
+            json!({
+                "key": occurrence.key,
+                "line": line_number(source, occurrence.range.start),
+            })
+        })
+        .collect();
+
     let (bib_keys, bib_files) = load_bibliography(note, diagnostics);
     let mut resolved_cites = Vec::new();
     let mut unresolved_cites = Vec::new();
-    let mut unresolved_refs = Vec::new();
     for (range, key) in citations::citation_keys_in(source) {
         let line = line_number(source, range.start);
-        if is_cross_ref(&key) {
-            unresolved_refs.push(json!({"key": key, "line": line}));
+        if citations::is_cross_ref_key(&key) {
+            if bib_keys.contains(key.as_ref()) {
+                diagnostics.push(DiagnosticEntry {
+                    line,
+                    source: "citations",
+                    message: format!(
+                        "Citation key `{key}` collides with a cross-reference; cross-reference wins"
+                    ),
+                });
+            }
         } else if bib_keys.contains(key.as_ref()) {
             resolved_cites.push(json!({"key": key, "line": line}));
         } else {
@@ -603,7 +653,7 @@ fn semantic_report(
         "defs": defs,
         "dangling": dangling,
         "refs": {
-            "targets": [],
+            "targets": refs_targets,
             "unresolved": unresolved_refs,
         },
         "cites": {
@@ -612,12 +662,6 @@ fn semantic_report(
             "unresolved": unresolved_cites,
         },
     })
-}
-
-fn is_cross_ref(key: &str) -> bool {
-    ["eq:", "fig:", "sec:", "tbl:"]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
 }
 
 fn load_bibliography(

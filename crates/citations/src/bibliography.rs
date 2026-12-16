@@ -737,6 +737,18 @@ impl CitationSemanticsProvider {
             }
             let offset = position.to_offset(buffer_ref);
             let (_, key) = citation_key_at(buffer_ref, offset)?;
+            if crate::cross_refs::is_cross_ref_key(&key) {
+                let index = crate::cross_refs::build_index(&buffer_ref.text());
+                let link = index.target(&key).map(|target| project::LocationLink {
+                    origin: None,
+                    target: project::Location {
+                        buffer: buffer.clone(),
+                        range: buffer_ref.anchor_before(target.range.start)
+                            ..buffer_ref.anchor_after(target.range.end),
+                    },
+                });
+                return Some(Task::ready(Ok(link.map(|link| vec![link]))));
+            }
             let bibliography = self.bibliography.read(cx);
             let (path, range) = bibliography.location_of(&key)?;
             (path.to_path_buf(), range)

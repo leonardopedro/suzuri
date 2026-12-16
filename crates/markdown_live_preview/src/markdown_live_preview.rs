@@ -1166,6 +1166,8 @@ struct FigureSpec {
     /// What the figure embeds. `kind=pty` runs the command in a terminal;
     /// every other fence embeds a Wayland client.
     kind: FigureKind,
+    /// Optional cross-reference label, such as `id=fig:plot`.
+    id: String,
     /// Glob over the client's `app_id`. The first client that matches a
     /// registered slot is drawn here instead of opening a workspace tab.
     /// Unused by a PTY figure, which has no client to claim.
@@ -1220,6 +1222,7 @@ fn parse_figure_info(info: &str) -> Option<FigureSpec> {
 
     let mut spec = FigureSpec {
         kind: FigureKind::Wayland,
+        id: String::new(),
         app_id: "*".to_string(),
         launch: String::new(),
         width: FIGURE_DEFAULT_WIDTH,
@@ -1227,6 +1230,7 @@ fn parse_figure_info(info: &str) -> Option<FigureSpec> {
     };
     let mut saw_app_id = false;
     let mut saw_launch = false;
+    let mut saw_id = false;
     for (key, range) in figure_options(rest) {
         let raw = &rest[range];
         // A quoted value must be closed: an unterminated quote is a typo, not
@@ -1242,6 +1246,10 @@ fn parse_figure_info(info: &str) -> Option<FigureSpec> {
                     "pty" => FigureKind::Pty,
                     _ => return None,
                 };
+            }
+            "id" if !saw_id => {
+                saw_id = true;
+                spec.id = value;
             }
             "app_id" if !saw_app_id => {
                 saw_app_id = true;

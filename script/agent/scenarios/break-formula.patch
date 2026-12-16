@@ -4,8 +4,8 @@
  
  Inline math $alpha + alpha$ and display math:
  
--$$\frac{1}{2}$$
-+$$\notacommand{1}$$
+-$$\frac{1}{2}$$ {#eq:half}
++$$\notacommand{1}$$ {#eq:half}
  
  ```figure kind=pty launch="top" w=640 h=360
  ```
