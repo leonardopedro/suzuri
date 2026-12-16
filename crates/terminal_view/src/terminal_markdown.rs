@@ -342,7 +342,20 @@ enum BlockNode {
 ///
 /// Deliberately flatter than markdown: nested quotes and tables keep their text
 /// and lose their layout, because a terminal row is a line of prose, not a page.
+/// Expands a mathed code tree into Markdown for display. A source that fails
+/// to expand is shown raw, so a malformed directive never hides text.
+fn expand_markdown(source: &str) -> String {
+    if !source.contains('\\') && !source.contains('@') {
+        return source.to_string();
+    }
+    match mathed_code_tree::expand(source, &mathed_code_tree::ExpandContext::default()) {
+        Ok(trees) => trees.markdown_document().to_string(),
+        Err(_) => source.to_string(),
+    }
+}
+
 fn parse_blocks(source: &str) -> Vec<BlockNode> {
+    let source = expand_markdown(source);
     let mut options = Options::empty();
     options.insert(
         Options::ENABLE_STRIKETHROUGH
@@ -377,7 +390,7 @@ fn parse_blocks(source: &str) -> Vec<BlockNode> {
     };
 
 
-    for event in Parser::new_ext(source, options) {
+    for event in Parser::new_ext(&source, options) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {}
@@ -1268,6 +1281,27 @@ mod tests {
         let rows = rows(&["```", "text", "```"]);
         assert!(fenced_blocks(&rows, Some(1)).is_empty());
         assert_eq!(fenced_blocks(&rows, Some(9)).len(), 1);
+    }
+
+    #[test]
+    fn a_mathed_block_renders_expanded_markdown() {
+        let blocks = parse_blocks(r"\def{name}{Suzuri}\var{name}");
+
+        let BlockNode::Paragraph(inline) = &blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].text.as_ref(), "Suzuri");
+    }
+
+    #[test]
+    fn a_mathed_block_that_fails_to_expand_stays_raw() {
+        let blocks = parse_blocks(r"\var{missing}");
+
+        let BlockNode::Paragraph(inline) = &blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(inline[0].text.as_ref(), r"\var{missing}");
     }
 
     #[test]

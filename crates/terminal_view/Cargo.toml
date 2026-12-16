@@ -28,6 +28,7 @@ gpui.workspace = true
 itertools.workspace = true
 language.workspace = true
 log.workspace = true
+mathed_code_tree.workspace = true
 math_render.workspace = true
 menu.workspace = true
 project.workspace = true
