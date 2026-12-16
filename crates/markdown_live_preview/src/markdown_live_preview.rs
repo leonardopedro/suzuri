@@ -1112,6 +1112,10 @@ enum InlineKind {
     /// `[1]`. The whole group is concealed; touching it hands back the
     /// source with its key chips.
     Citation { rendered: SharedString },
+    /// A pandoc-crossref reference (`[@eq:x]`, `[@fig:x]`, `[@sec:x]`,
+    /// `[@tbl:x]`) rendered as its numbered label. The whole reference is
+    /// concealed; touching it hands back the source.
+    CrossRef { rendered: SharedString },
     /// A LaTeX formula (`$x$` or `$$x$$`), rendered as a typeset image.
     ///
     /// Rendering is asynchronous, so the placeholder reads whatever the shared
@@ -1168,6 +1172,8 @@ struct FigureSpec {
     kind: FigureKind,
     /// Optional cross-reference label, such as `id=fig:plot`.
     id: String,
+    /// Numbered label drawn under a labeled figure, such as `Fig. 1`.
+    label: String,
     /// Glob over the client's `app_id`. The first client that matches a
     /// registered slot is drawn here instead of opening a workspace tab.
     /// Unused by a PTY figure, which has no client to claim.
@@ -1223,6 +1229,7 @@ fn parse_figure_info(info: &str) -> Option<FigureSpec> {
     let mut spec = FigureSpec {
         kind: FigureKind::Wayland,
         id: String::new(),
+        label: String::new(),
         app_id: "*".to_string(),
         launch: String::new(),
         width: FIGURE_DEFAULT_WIDTH,
@@ -1414,6 +1421,8 @@ enum BlockRenderKind {
     Math {
         /// The LaTeX between the delimiters.
         source: String,
+        /// Numbered margin tag for a labeled equation, such as `(1)`.
+        tag: Option<SharedString>,
     },
     /// A derived result for a `\formal` statement. The source document keeps
     /// the declaration; this widget draws the kernel verdict below it.
@@ -2417,6 +2426,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             | InlineKind::Footnote { .. }
             | InlineKind::Link { .. }
             | InlineKind::Citation { .. }
+            | InlineKind::CrossRef { .. }
             | InlineKind::Math { .. } => &marker.range,
         };
         let span = reveal_span.start.to_offset(&snapshot).0..reveal_span.end.to_offset(&snapshot).0;
@@ -2947,7 +2957,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     collapsed,
                 )
             }
-            BlockRenderKind::Math { source } => {
+            BlockRenderKind::Math { source, tag } => {
                 request_math_render(
                     MathKey {
                         source: SharedString::from(source.clone()),
@@ -2959,6 +2969,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     weak_editor.clone(),
                     marker.range.clone(),
                     SharedString::from(source.clone()),
+                    tag.clone(),
                     below,
                     marker.indent_columns,
                 )
@@ -3841,7 +3852,9 @@ fn fold_placeholder(marker: &InlineMarker, editor: WeakEntity<Editor>) -> FoldPl
         // The label stands in for the link in the display text, so soft
         // wrapping and the cursor's column math see the width that is drawn.
         InlineKind::Link { label, .. } => Some(placeholder_display_text(label)),
-        InlineKind::Citation { rendered } => Some(placeholder_display_text(rendered)),
+        InlineKind::Citation { rendered } | InlineKind::CrossRef { rendered } => {
+            Some(placeholder_display_text(rendered))
+        }
         InlineKind::Bullet
         | InlineKind::Checkbox { .. }
         | InlineKind::Footnote { .. }
@@ -3933,6 +3946,22 @@ fn fold_placeholder(marker: &InlineMarker, editor: WeakEntity<Editor>) -> FoldPl
                         .text_color(colors.text)
                         .bg(colors.editor_document_highlight_read_background)
                         .rounded_sm()
+                        .child(rendered)
+                        .into_any_element()
+                })
+                .into_any_element()
+            })
+        }
+        InlineKind::CrossRef { rendered } => {
+            let rendered = rendered.clone();
+            Arc::new(move |_, _, _| {
+                let rendered = rendered.clone();
+                at_editor_font_size(move |font_size, cx| {
+                    let colors = cx.theme().colors();
+                    div()
+                        .font(note_font(cx))
+                        .text_size(font_size)
+                        .text_color(colors.text_accent)
                         .child(rendered)
                         .into_any_element()
                 })
@@ -4059,7 +4088,7 @@ fn marker_content_key(kind: &InlineKind) -> u64 {
             4 + hasher.finish()
         }
         // A style change re-renders every group over unchanged ranges.
-        InlineKind::Citation { rendered } => {
+        InlineKind::Citation { rendered } | InlineKind::CrossRef { rendered } => {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = collections::FxHasher::default();
             rendered.hash(&mut hasher);
@@ -8471,6 +8500,15 @@ fn render_figure_block(
             .child(
                 v_flex()
                     .w(width)
+                    .when(!spec.label.is_empty(), |this| {
+                        this.child(
+                            div().w(width).pb_1().flex().justify_center().child(
+                                Label::new(spec.label.clone())
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    })
                     .child(
                         div()
                             .id(block_id)
@@ -8887,6 +8925,7 @@ fn render_math_block(
     editor: WeakEntity<Editor>,
     range: Range<Anchor>,
     source: SharedString,
+    tag: Option<SharedString>,
     below: bool,
     indent_columns: u32,
 ) -> RenderBlock {
@@ -8917,6 +8956,8 @@ fn render_math_block(
         let cx = &mut *block_cx.app;
         let font_size = theme_settings::ThemeSettings::get_global(cx).buffer_font_size(cx);
         let text_color = cx.theme().colors().editor_foreground;
+        let tag_color = cx.theme().colors().text_muted;
+        let tag = tag.clone();
         let key = MathKey {
             source: source.clone(),
             style: MathStyle::Display,
@@ -8963,7 +9004,6 @@ fn render_math_block(
             .pr(horizontal_padding)
             .py(block_cx.line_height * 0.25)
             .flex()
-            .justify_center()
             .items_center()
             .when(!below, |this| {
                 this.cursor_pointer().on_mouse_down(
@@ -8971,7 +9011,22 @@ fn render_math_block(
                     reveal_source_on_mouse_down(editor, start),
                 )
             })
+            .child(div().flex_1())
             .child(content)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .when_some(tag, |this, tag| {
+                        this.child(
+                            Label::new(tag)
+                                .size(LabelSize::Small)
+                                .color(Color::Custom(tag_color)),
+                        )
+                    }),
+            )
             .into_any_element()
     })
 }
@@ -9946,6 +10001,7 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
 
     extraction.scan_wikilinks();
     extraction.scan_citations();
+    extraction.scan_cross_references();
     extraction.scan_footnotes();
     extraction.scan_highlights();
     extraction.scan_tags();
@@ -10002,7 +10058,7 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         }
     });
 
-    Some(MarkerSet {
+    let mut markers = MarkerSet {
         inline,
         blocks,
         references_heading,
@@ -10021,7 +10077,9 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         tags,
         code,
         soft_breaks,
-    })
+    };
+    attach_cross_reference_tags(&mut markers, editor, cx);
+    Some(markers)
 }
 
 struct Extraction<'a> {
@@ -10205,7 +10263,13 @@ impl Extraction<'_> {
             return;
         }
 
-        if display && self.node_is_alone_on_its_lines(node) {
+        let label_end = if display {
+            self.equation_label_end(node.end_byte())
+        } else {
+            None
+        };
+        let alone_range = node.start_byte()..label_end.unwrap_or(node.end_byte());
+        if display && self.range_is_alone_on_its_lines(alone_range) {
             let (start_row, end_row) = self.node_rows(node);
             let height_estimate = (end_row - start_row + 1).max(2);
             self.push_block_rows(
@@ -10214,6 +10278,7 @@ impl Extraction<'_> {
                 height_estimate,
                 BlockRenderKind::Math {
                     source: source.to_string(),
+                    tag: None,
                 },
             );
             return;
@@ -10322,7 +10387,9 @@ impl Extraction<'_> {
             return false;
         }
         if display {
-            if !self.range_is_alone_on_its_lines(construct.clone()) {
+            let label_end = self.equation_label_end(close.end);
+            let alone_range = open.start..label_end.unwrap_or(close.end);
+            if !self.range_is_alone_on_its_lines(alone_range) {
                 return false;
             }
             let start_row = MultiBufferOffset(construct.start)
@@ -10335,6 +10402,7 @@ impl Extraction<'_> {
                 (end_row - start_row + 1).max(2),
                 BlockRenderKind::Math {
                     source: source.to_string(),
+                    tag: None,
                 },
             );
         } else {
@@ -10372,8 +10440,27 @@ impl Extraction<'_> {
     }
 
     /// Whether only whitespace shares the node's first and last lines with it.
-    fn node_is_alone_on_its_lines(&self, node: tree_sitter::Node) -> bool {
-        self.range_is_alone_on_its_lines(node.byte_range())
+    /// End offset of a trailing `{#eq:...}` attribute on the formula's last
+    /// line, when only whitespace surrounds it. This keeps a labeled display
+    /// formula a block instead of an inline formula with trailing text.
+    fn equation_label_end(&self, formula_end: usize) -> Option<usize> {
+        let rest = self.text.get(formula_end..)?;
+        let line = rest.split('\n').next().unwrap_or(rest);
+        let trimmed = line.trim_start();
+        let leading = line.len() - trimmed.len();
+        let attribute = trimmed.strip_prefix("{#")?;
+        let label_end = attribute.find(|character: char| {
+            character == '}' || character.is_whitespace()
+        })?;
+        let label = &attribute[..label_end];
+        if !label.starts_with("eq:") {
+            return None;
+        }
+        let brace = attribute[label_end..].find('}')? + label_end;
+        if !attribute[brace + 1..].trim().is_empty() {
+            return None;
+        }
+        Some(formula_end + leading + 2 + brace + 1)
     }
 
     fn range_is_alone_on_its_lines(&self, range: Range<usize>) -> bool {
@@ -11165,6 +11252,11 @@ impl Extraction<'_> {
                 {
                     continue;
                 }
+                if keys.iter().any(|key| {
+                    citations::is_cross_ref_key(&inner[key.start + 1..key.end])
+                }) {
+                    continue;
+                }
                 let start = region.start + open;
                 let end = region.start + close + 1;
                 if self
@@ -11210,6 +11302,57 @@ impl Extraction<'_> {
                     continue;
                 }
                 self.bare_citations.push(self.anchor_range(start..end));
+            }
+        }
+        self.prose_regions = regions;
+    }
+
+    /// Conceal pandoc-crossref references (`[@eq:x]`, `[@fig:x]`, `[@sec:x]`,
+    /// `[@tbl:x]`) and draw the numbered label from the reference index. An
+    /// unresolved reference stays as written so its diagnostic points at it.
+    fn scan_cross_references(&mut self) {
+        let index = citations::build_cross_ref_index(self.text);
+        if index.targets.is_empty() {
+            return;
+        }
+        let regions = std::mem::take(&mut self.prose_regions);
+        for region in &regions {
+            let Some(region_text) = self.text.get(region.clone()) else {
+                continue;
+            };
+            for (key_range, key) in citations::citation_keys_in(region_text) {
+                if !citations::is_cross_ref_key(&key) {
+                    continue;
+                }
+                let Some(start) = key_range
+                    .start
+                    .checked_sub(1)
+                    .filter(|&start| region_text.as_bytes().get(start) == Some(&b'['))
+                else {
+                    continue;
+                };
+                if region_text.as_bytes().get(key_range.end) != Some(&b']') {
+                    continue;
+                }
+                let end = key_range.end + 1;
+                let Some(target) = index.target(&key) else {
+                    continue;
+                };
+                let absolute_start = region.start + start;
+                let absolute_end = region.start + end;
+                if self
+                    .code_spans
+                    .iter()
+                    .any(|span| span.start < absolute_end && absolute_start < span.end)
+                {
+                    continue;
+                }
+                self.inline.push(InlineMarker {
+                    range: self.anchor_range(absolute_start..absolute_end),
+                    kind: InlineKind::CrossRef {
+                        rendered: SharedString::from(target.label()),
+                    },
+                });
             }
         }
         self.prose_regions = regions;
@@ -11897,6 +12040,60 @@ fn is_references_heading(title: &str) -> bool {
         title.trim().to_ascii_lowercase().as_str(),
         "references" | "bibliography" | "works cited" | "reference list"
     )
+}
+
+/// Adds numbered margin tags to labeled display math and figures, using the
+/// same cross-reference index that resolves `[@eq:x]`/`[@fig:x]` labels.
+fn attach_cross_reference_tags(markers: &mut MarkerSet, editor: &Editor, cx: &App) {
+    let multibuffer = editor.buffer().read(cx);
+    let Some(buffer) = multibuffer.as_singleton() else {
+        return;
+    };
+    let buffer = buffer.read(cx);
+    let text = buffer.text();
+    let index = citations::build_cross_ref_index(&text);
+    if index.targets.is_empty() {
+        return;
+    }
+    let snapshot = multibuffer.snapshot(cx);
+    for marker in &mut markers.blocks {
+        match &mut marker.kind {
+            BlockRenderKind::Math { tag, .. } if tag.is_none() => {
+                let block_text: String = snapshot.text_for_range(marker.range.clone()).collect();
+                let Some(key) = trailing_equation_key(&block_text) else {
+                    continue;
+                };
+                if let Some(target) = index.target(key) {
+                    *tag = Some(SharedString::from(format!("({})", target.number)));
+                }
+            }
+            BlockRenderKind::Figure { spec } => {
+                if spec.id.starts_with("fig:")
+                    && let Some(target) = index.target(&spec.id)
+                {
+                    spec.label = target.label();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn trailing_equation_key(text: &str) -> Option<&str> {
+    let line = text.rsplit('\n').next()?;
+    let trimmed = line.trim_end();
+    let attribute = trimmed.rfind("{#")?;
+    let rest = &trimmed[attribute + 2..];
+    let label_end = rest.find(|character: char| character == '}' || character.is_whitespace())?;
+    let key = &rest[..label_end];
+    if !key.starts_with("eq:") {
+        return None;
+    }
+    let brace = rest[label_end..].find('}')? + label_end;
+    if !rest[brace + 1..].trim().is_empty() {
+        return None;
+    }
+    Some(key)
 }
 
 /// Renders the note's citations in its CSL style (the frontmatter `csl:`

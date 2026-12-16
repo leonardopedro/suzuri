@@ -2340,6 +2340,77 @@ async fn test_citation_reveals_on_touch(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_cross_reference_labels_reveal_on_touch(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+        $$x = 1$$ {#eq:one}
+        See [@eq:one] and [@eq:missing].
+    "});
+    cx.executor().run_until_parked();
+    let display = cx.display_text();
+    assert!(
+        display.contains("See Eq. (1) and [@eq:missing]."),
+        "resolved refs render their numbered label while unresolved refs stay raw: {display}"
+    );
+
+    // Cursor inside the reference reveals its source; the label disappears.
+    cx.set_state(indoc::indoc! {"
+        plain line
+        $$x = 1$$ {#eq:one}
+        See [@eq:oˇne] and [@eq:missing].
+    "});
+    cx.executor().run_until_parked();
+    let display = cx.display_text();
+    assert!(
+        display.contains("See [@eq:one] and [@eq:missing]."),
+        "a touched cross-reference shows its source: {display}"
+    );
+
+    // Cursor inside the labeled display math reveals the label attribute.
+    cx.set_state(indoc::indoc! {"
+        plain line
+        $$x = ˇ1$$ {#eq:one}
+        See [@eq:one] and [@eq:missing].
+    "});
+    cx.executor().run_until_parked();
+    let display = cx.display_text();
+    assert!(
+        display.contains("$$x = 1$$ {#eq:one}"),
+        "the labeled formula reveals its source: {display}"
+    );
+}
+
+#[gpui::test]
+async fn test_labeled_math_and_figure_get_margin_tags(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+
+        $$y = 2$$ {#eq:two}
+
+        ```figure kind=pty launch=\"top\" id=fig:plot w=320 h=200
+        ```
+    "});
+    cx.executor().run_until_parked();
+    let (math_tag, figure_label) = cx.update_editor(|editor, _, cx| {
+        let markers = extract_markers(editor, cx).expect("Markdown markers");
+        let tag = markers.blocks.iter().find_map(|block| match &block.kind {
+            BlockRenderKind::Math { tag, .. } => tag.clone(),
+            _ => None,
+        });
+        let label = markers.blocks.iter().find_map(|block| match &block.kind {
+            BlockRenderKind::Figure { spec } => Some(spec.label.clone()),
+            _ => None,
+        });
+        (tag, label)
+    });
+    assert_eq!(math_tag.as_deref(), Some("(1)"));
+    assert_eq!(figure_label.as_deref(), Some("Fig. 1"));
+}
+
+#[gpui::test]
 async fn test_table_structure_extraction(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
     cx.set_state(indoc::indoc! {"
@@ -3807,7 +3878,7 @@ async fn test_bracket_display_math_with_setext_underlines(cx: &mut TestAppContex
                 let start = block.range.start.to_point(&snapshot).row;
                 let end = block.range.end.to_point(&snapshot).row;
                 let formula = match &block.kind {
-                    BlockRenderKind::Math { source } => Some(source.trim()),
+                    BlockRenderKind::Math { source, .. } => Some(source.trim()),
                     BlockRenderKind::Markdown => None,
                     _ => panic!("unexpected block"),
                 };
