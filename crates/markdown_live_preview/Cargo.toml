@@ -25,6 +25,7 @@ icu_segmenter.workspace = true
 image.workspace = true
 log.workspace = true
 language.workspace = true
+lsp.workspace = true
 markdown.workspace = true
 mathed_code_tree.workspace = true
 math_render.workspace = true
@@ -54,7 +55,6 @@ editor = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 indoc.workspace = true
 language = { workspace = true, features = ["test-support"] }
-lsp.workspace = true
 pretty_assertions.workspace = true
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }

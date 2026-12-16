@@ -1685,6 +1685,15 @@ pub struct RenameTarget {
     language_server_id: Option<LanguageServerId>,
 }
 
+impl RenameTarget {
+    pub fn new(range: Range<text::Anchor>, language_server_id: Option<LanguageServerId>) -> Self {
+        Self {
+            range,
+            language_server_id,
+        }
+    }
+}
+
 #[doc(hidden)]
 pub struct RenameState {
     pub range: Range<Anchor>,

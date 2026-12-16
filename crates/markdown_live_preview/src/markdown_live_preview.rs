@@ -65,9 +65,11 @@ const MARKDOWN: &str = "Markdown";
 const MARKDOWN_INLINE: &str = "Markdown-Inline";
 
 mod mathed_completion;
+mod mathed_semantics;
 
 pub use citations::{Bibliography, CitationCompletionProvider, CitationSemanticsProvider};
 pub use mathed_completion::{CompositeCompletionProvider, MathedCompletionProvider};
+pub use mathed_semantics::{CompositeSemanticsProvider, MathedSemanticsProvider};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkdownHeadingStyle {
@@ -580,7 +582,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         // (rather than replacing) keeps LSP hovers and the rest of the
         // semantics surface working.
         if let Some(semantics) = editor.semantics_provider() {
-            editor.set_semantics_provider(Some(Rc::new(CitationSemanticsProvider::new(
+            editor.set_semantics_provider(Some(Rc::new(CompositeSemanticsProvider::new(
                 semantics, cx,
             ))));
         }
@@ -1753,6 +1755,7 @@ fn recompute(editor: &mut Editor, cx: &mut Context<Editor>) {
     apply_emphasis_highlights(editor, markers.as_deref(), cx);
     apply_heading_line_styles(editor, markers.as_deref(), cx);
     apply_decorations(editor, cx);
+    mathed_semantics::update_diagnostics(editor, cx);
 }
 
 /// Namespaces within `HighlightKey::MarkdownLivePreview`, one per decoration

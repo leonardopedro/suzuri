@@ -5051,6 +5051,148 @@ async fn test_composite_completion_routes_citations_and_math(cx: &mut TestAppCon
     assert_eq!(glyphs, vec!["→"]);
 }
 
+#[gpui::test]
+async fn test_mathed_semantics_definition_highlights_and_diagnostics(cx: &mut TestAppContext) {
+    use text::OffsetRangeExt as _;
+
+    let source = "\\def{alpha}{A}\n\nmath $alpha + alpha + beta$";
+    let (editor, _fs, cx) = markdown_vault_test_context(cx, &[("Note.md", source)], "Note.md").await;
+
+    let (provider, buffer) = editor.read_with(cx, |editor, cx| {
+        let provider = editor
+            .semantics_provider()
+            .expect("editor has semantics");
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        (provider, buffer)
+    });
+    let use_offset = source.rfind("alpha").expect("second use") + 2;
+    let position = buffer.read_with(cx, |buffer, _| buffer.anchor_before(use_offset));
+
+    let definitions = cx
+        .update(|_, cx| provider.definitions(&buffer, position, editor::GotoDefinitionKind::Symbol, cx))
+        .expect("math definitions are served")
+        .await
+        .expect("definitions task succeeds")
+        .expect("a definition is found");
+    assert_eq!(definitions.len(), 1);
+    let target = buffer.read_with(cx, |buffer, _| {
+        definitions[0].target.range.to_offset(buffer)
+    });
+    assert_eq!(&source[target.clone()], "alpha");
+    assert_eq!(target.start, source.find("alpha").expect("definition name"));
+
+    let highlights = cx
+        .update(|_, cx| provider.document_highlights(&buffer, position, cx))
+        .expect("math highlights are served")
+        .await
+        .expect("highlights task succeeds");
+    assert_eq!(highlights.len(), 3, "definition and two uses highlight");
+    assert_eq!(highlights[0].kind, lsp::DocumentHighlightKind::WRITE);
+    assert!(highlights[1..]
+        .iter()
+        .all(|highlight| highlight.kind == lsp::DocumentHighlightKind::READ));
+
+    let unresolved = cx.update(|_, cx| {
+        buffer
+            .read(cx)
+            .buffer_diagnostics(None)
+            .into_iter()
+            .filter(|entry| entry.diagnostic.source.as_deref() == Some("mathed"))
+            .map(|entry| entry.diagnostic.message.as_str().to_string())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        unresolved
+            .iter()
+            .any(|message| message.contains("`beta`")),
+        "dangling identifiers are reported: {unresolved:?}"
+    );
+}
+
+#[gpui::test]
+async fn test_mathed_rename_is_one_undo_step_and_refusal_is_a_no_op(cx: &mut TestAppContext) {
+
+    let source = "\\def{alpha}{A}\n\nmath $alpha + alpha$";
+    let (editor, _fs, cx) = markdown_vault_test_context(cx, &[("Note.md", source)], "Note.md").await;
+    let (provider, buffer) = editor.read_with(cx, |editor, cx| {
+        let provider = editor
+            .semantics_provider()
+            .expect("editor has semantics");
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        (provider, buffer)
+    });
+    let use_offset = source.rfind("alpha").expect("second use") + 2;
+    let position = buffer.read_with(cx, |buffer, _| buffer.anchor_before(use_offset));
+
+    let refused = cx
+        .update(|_, cx| {
+            provider.perform_rename(&buffer, position, "bad name".to_string(), None, cx)
+        })
+        .expect("rename is served")
+        .await
+        .expect("rename task succeeds");
+    assert!(refused.0.is_empty(), "an invalid name makes zero edits");
+    assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), source);
+
+    let renamed = cx
+        .update(|_, cx| provider.perform_rename(&buffer, position, "beta".to_string(), None, cx))
+        .expect("rename is served")
+        .await
+        .expect("rename task succeeds");
+    assert_eq!(renamed.0.len(), 1);
+    let renamed_text = buffer.read_with(cx, |buffer, _| buffer.text());
+    assert_eq!(renamed_text, "\\def{beta}{A}\n\nmath $beta + beta$");
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.undo(cx);
+    });
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        source,
+        "one undo reverts every renamed occurrence"
+    );
+
+    let colliding_source = "\\def{alpha}{A}\n\\def{beta}{B}\n$alpha$";
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[("Note.md", colliding_source)],
+        "Note.md",
+    )
+    .await;
+    let (provider, buffer) = editor.read_with(cx, |editor, cx| {
+        let provider = editor
+            .semantics_provider()
+            .expect("editor has semantics");
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        (provider, buffer)
+    });
+    let position = buffer.read_with(cx, |buffer, _| buffer.anchor_before(5));
+    let refused = cx
+        .update(|_, cx| {
+            provider.perform_rename(&buffer, position, "beta".to_string(), None, cx)
+        })
+        .expect("rename is served")
+        .await
+        .expect("rename task succeeds");
+    assert!(refused.0.is_empty(), "a colliding name makes zero edits");
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        colliding_source
+    );
+}
+
 /// A vault often holds several copies of one master bibliography (a
 /// `references.bib` per paper); a key defined in many files is still one
 /// citation and must appear once in the menu.

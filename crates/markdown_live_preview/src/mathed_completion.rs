@@ -315,7 +315,7 @@ impl CompletionProvider for CompositeCompletionProvider {
     }
 }
 
-fn buffer_is_markdown(buffer: &Buffer) -> bool {
+pub(crate) fn buffer_is_markdown(buffer: &Buffer) -> bool {
     buffer
         .language()
         .is_some_and(|language| language.name() == LanguageName::new(crate::MARKDOWN))

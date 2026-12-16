@@ -88,6 +88,54 @@ impl SemanticIndex {
             .count()
     }
 
+    /// Returns the definition a cursor at `offset` refers to, either on the
+    /// definition's own name or on a resolved use.
+    pub fn symbol_at(&self, offset: usize) -> Option<usize> {
+        for (index, definition) in self.defs.iter().enumerate() {
+            if definition
+                .name_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&offset))
+            {
+                return Some(index);
+            }
+        }
+        self.occurrences
+            .iter()
+            .find(|occurrence| occurrence.range.contains(&offset))
+            .and_then(|occurrence| occurrence.resolved)
+    }
+
+    /// Returns the location of a definition: its name when one was parsed,
+    /// otherwise the whole body span.
+    pub fn definition_location(&self, definition: usize) -> Option<Range<usize>> {
+        let definition = self.defs.get(definition)?;
+        Some(
+            definition
+                .name_range
+                .clone()
+                .unwrap_or_else(|| definition.span.clone()),
+        )
+    }
+
+    /// Returns the definition name and every resolved use of it.
+    pub fn occurrence_ranges(&self, definition: usize) -> Vec<Range<usize>> {
+        let mut ranges = Vec::new();
+        if let Some(name_range) = self
+            .defs
+            .get(definition)
+            .and_then(|definition| definition.name_range.clone())
+        {
+            ranges.push(name_range);
+        }
+        for occurrence in &self.occurrences {
+            if occurrence.resolved == Some(definition) {
+                ranges.push(occurrence.range.clone());
+            }
+        }
+        ranges
+    }
+
     pub fn plan_rename(
         &self,
         definition: usize,
