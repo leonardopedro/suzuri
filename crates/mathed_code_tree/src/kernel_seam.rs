@@ -1,9 +1,10 @@
-use smol::io::AsyncWriteExt as _;
+use smol::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 /// Environment variable that pins the optional CAS kernel binary.
 pub const KERNEL_BIN_VAR: &str = "SUZURI_KERNEL_BIN";
@@ -12,6 +13,7 @@ pub const KERNEL_TRANSPORT_VAR: &str = "SUZURI_KERNEL_TRANSPORT";
 const DEFAULT_KERNEL_BIN: &str = "suzuri-kernel";
 const MATHED_KERNEL_MODULE: &str = "mathed_kernel";
 const JUPYTER_HEADER_BYTES: usize = 20;
+const JUPYTER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The wire contract between the bridge and the kernel binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,6 +25,9 @@ pub enum KernelTransport {
     /// `{"module","language","code"}` request and one `{"outputs":[...]}`
     /// JSON reply with Jupyter-shaped outputs (the `mathed_kernel` contract).
     MathedModule,
+    /// Framed Jupyter exchange over stdio (`kernel_info_request`,
+    /// `execute_request`, `shutdown_request`).
+    JupyterStdio,
 }
 
 /// One line-delimited JSON output event from the kernel.
@@ -176,22 +181,28 @@ impl KernelBridge {
         self.active = Some((generation, block_end));
         let tx = self.tx.clone();
         let transport = self.transport;
+        let code = code.to_string();
         let request = match transport {
             KernelTransport::LineDelimited => serde_json::json!({
                 "block_end": block_end,
                 "lang": lang,
                 "code": code,
-            }),
+            })
+            .to_string(),
             KernelTransport::MathedModule => serde_json::json!({
                 "module": MATHED_KERNEL_MODULE,
                 "language": lang.unwrap_or("mathed"),
                 "code": code,
-            }),
-        }
-        .to_string();
+            })
+            .to_string(),
+            KernelTransport::JupyterStdio => String::new(),
+        };
         self.runs += 1;
         std::thread::spawn(move || {
-            let outcome = smol::block_on(run_kernel(&binary, &request, transport));
+            let outcome = match transport {
+                KernelTransport::JupyterStdio => smol::block_on(run_jupyter_kernel(&binary, &code)),
+                _ => smol::block_on(run_kernel(&binary, &request, transport)),
+            };
             let event = KernelEvent {
                 generation,
                 block_end,
@@ -318,6 +329,254 @@ async fn run_kernel(binary: &Path, request: &str, transport: KernelTransport) ->
                 failure: Some(error),
             },
         },
+        KernelTransport::JupyterStdio => RunOutcome {
+            outputs: Vec::new(),
+            failure: Some("Jupyter stdio is not a line-delimited transport".to_string()),
+        },
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The kernel worker thread runs without a GPUI dispatcher"
+)]
+async fn run_jupyter_kernel(binary: &Path, code: &str) -> RunOutcome {
+    let mut child = match smol::process::Command::new(binary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return RunOutcome {
+                outputs: Vec::new(),
+                failure: Some(format!("could not run {}: {error}", binary.display())),
+            };
+        }
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return RunOutcome {
+            outputs: Vec::new(),
+            failure: Some("kernel stdin unavailable".to_string()),
+        };
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        return RunOutcome {
+            outputs: Vec::new(),
+            failure: Some("kernel stdout unavailable".to_string()),
+        };
+    };
+    let stderr_thread = child.stderr.take().map(drain_jupyter_stderr);
+    let session = jupyter_session_id();
+    let mut sequence = 0_u64;
+
+    let result = smol::future::or(
+        async {
+            let info = jupyter_request(
+                &session,
+                &mut sequence,
+                "kernel_info_request",
+                serde_json::json!({}),
+            );
+            write_jupyter_message(&mut stdin, &info).await?;
+            let mut pending = Vec::new();
+            collect_jupyter_until(&mut stdout, &mut pending, |message| {
+                jupyter_message_type(message) == Some("kernel_info_reply")
+            })
+            .await?;
+
+            let execute = jupyter_request(
+                &session,
+                &mut sequence,
+                "execute_request",
+                serde_json::json!({
+                    "code": code,
+                    "silent": false,
+                    "store_history": false,
+                    "user_expressions": {},
+                    "allow_stdin": false,
+                    "stop_on_error": true,
+                }),
+            );
+            write_jupyter_message(&mut stdin, &execute).await?;
+            let (messages, reply) = collect_jupyter_until(&mut stdout, &mut pending, |message| {
+                jupyter_message_type(message) == Some("execute_reply")
+            })
+            .await?;
+            let outputs = normalize_jupyter_execute(&messages, &reply);
+
+            let shutdown = jupyter_request(
+                &session,
+                &mut sequence,
+                "shutdown_request",
+                serde_json::json!({ "restart": false }),
+            );
+            if let Err(error) = write_jupyter_message(&mut stdin, &shutdown).await {
+                log::debug!("could not write kernel shutdown request: {error}");
+            }
+            Ok(outputs)
+        },
+        async {
+            smol::Timer::after(JUPYTER_TIMEOUT).await;
+            Err(format!(
+                "kernel timed out after {} ms",
+                JUPYTER_TIMEOUT.as_millis()
+            ))
+        },
+    )
+    .await;
+
+    drop(stdin);
+    if result.is_err() {
+        if let Err(error) = child.kill() {
+            log::debug!("could not kill kernel after failure: {error}");
+        }
+    }
+    reap_jupyter_child(&mut child).await;
+    let stderr = match stderr_thread {
+        Some(thread) => match thread.join() {
+            Ok(stderr) => stderr,
+            Err(_) => {
+                log::debug!("kernel stderr reader panicked");
+                String::new()
+            }
+        },
+        None => String::new(),
+    };
+    match result {
+        Ok(outputs) => RunOutcome {
+            outputs,
+            failure: None,
+        },
+        Err(mut failure) => {
+            if !stderr.is_empty() {
+                failure.push_str(": ");
+                failure.push_str(&stderr);
+            }
+            RunOutcome {
+                outputs: Vec::new(),
+                failure: Some(failure),
+            }
+        }
+    }
+}
+
+fn jupyter_session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("suzuri-{}-{nanos}", std::process::id())
+}
+
+fn jupyter_request(
+    session: &str,
+    sequence: &mut u64,
+    message_type: &str,
+    content: serde_json::Value,
+) -> serde_json::Value {
+    let next = sequence.checked_add(1).unwrap_or(1);
+    *sequence = next;
+    serde_json::json!({
+        "header": {
+            "msg_id": format!("{session}-{next}"),
+            "username": "mathed",
+            "session": session,
+            "msg_type": message_type,
+            "version": "5.3",
+        },
+        "parent_header": {},
+        "metadata": {},
+        "content": content,
+    })
+}
+
+fn jupyter_message_type(message: &serde_json::Value) -> Option<&str> {
+    message
+        .get("header")
+        .and_then(|header| header.get("msg_type"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| message.get("msg_type").and_then(serde_json::Value::as_str))
+}
+
+async fn write_jupyter_message<W>(writer: &mut W, message: &serde_json::Value) -> Result<(), String>
+where
+    W: smol::io::AsyncWrite + Unpin,
+{
+    writer
+        .write_all(&encode_jupyter_frame(message))
+        .await
+        .map_err(|error| format!("could not write kernel frame: {error}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|error| format!("could not flush kernel frame: {error}"))
+}
+
+async fn collect_jupyter_until<R, F>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+    is_reply: F,
+) -> Result<(Vec<serde_json::Value>, serde_json::Value), String>
+where
+    R: smol::io::AsyncRead + Unpin,
+    F: Fn(&serde_json::Value) -> bool,
+{
+    let mut seen = Vec::new();
+    loop {
+        let (messages, rest) = decode_jupyter_partial(pending)?;
+        *pending = rest;
+        for message in messages {
+            if is_reply(&message) {
+                return Ok((seen, message));
+            }
+            seen.push(message);
+        }
+        let mut chunk = [0_u8; 8192];
+        let read = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|error| format!("kernel stdout read failed: {error}"))?;
+        if read == 0 {
+            return Err("kernel closed stdout before replying".to_string());
+        }
+        pending.extend_from_slice(&chunk[..read]);
+    }
+}
+
+fn drain_jupyter_stderr(mut stderr: smol::process::ChildStderr) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Err(error) = smol::block_on(stderr.read_to_end(&mut bytes)) {
+            log::debug!("could not read kernel stderr: {error}");
+        }
+        String::from_utf8_lossy(&bytes).trim().to_string()
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The kernel worker thread runs without a GPUI dispatcher"
+)]
+async fn reap_jupyter_child(child: &mut smol::process::Child) {
+    let status = smol::future::or(async { Some(child.status().await) }, async {
+        smol::Timer::after(Duration::from_millis(500)).await;
+        None
+    })
+    .await;
+    match status {
+        Some(Ok(_)) => {}
+        Some(Err(error)) => log::debug!("could not wait for kernel: {error}"),
+        None => {
+            if let Err(error) = child.kill() {
+                log::debug!("could not kill kernel: {error}");
+            }
+            if let Err(error) = child.status().await {
+                log::debug!("could not wait for killed kernel: {error}");
+            }
+        }
     }
 }
 
@@ -539,25 +798,50 @@ pub fn jupyter_outputs_from_messages(messages: &[serde_json::Value]) -> Vec<Kern
                     }
                 }
             }
-            Some("error") => {
-                let ename = content
-                    .get("ename")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("KernelFailed");
-                let evalue = content
-                    .get("evalue")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                outputs.push(KernelOutput::Error {
-                    message: if evalue.is_empty() {
-                        ename.to_string()
-                    } else {
-                        format!("{ename}: {evalue}")
-                    },
-                });
-            }
+            Some("error") => outputs.push(jupyter_error_output(content)),
             _ => {}
         }
+    }
+    outputs
+}
+
+fn jupyter_error_output(content: &serde_json::Value) -> KernelOutput {
+    let ename = content
+        .get("ename")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("KernelFailed");
+    let evalue = content
+        .get("evalue")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    KernelOutput::Error {
+        message: if evalue.is_empty() {
+            ename.to_string()
+        } else {
+            format!("{ename}: {evalue}")
+        },
+    }
+}
+
+fn normalize_jupyter_execute(
+    messages: &[serde_json::Value],
+    reply: &serde_json::Value,
+) -> Vec<KernelOutput> {
+    let mut outputs = jupyter_outputs_from_messages(messages);
+    let status = reply
+        .get("content")
+        .and_then(|content| content.get("status"))
+        .and_then(serde_json::Value::as_str);
+    if status == Some("error")
+        && !outputs
+            .iter()
+            .any(|output| matches!(output, KernelOutput::Error { .. }))
+    {
+        let content = reply
+            .get("content")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        outputs.push(jupyter_error_output(&content));
     }
     outputs
 }
@@ -565,6 +849,9 @@ pub fn jupyter_outputs_from_messages(messages: &[serde_json::Value]) -> Vec<Kern
 fn resolve_transport(env_value: Option<OsString>) -> KernelTransport {
     match env_value.as_deref().and_then(OsStr::to_str).map(str::trim) {
         Some("mathed_kernel" | "mathed-kernel" | "module") => KernelTransport::MathedModule,
+        Some("jupyter" | "jupyter_stdio" | "jupyter-stdio" | "stdio") => {
+            KernelTransport::JupyterStdio
+        }
         _ => KernelTransport::LineDelimited,
     }
 }
@@ -620,7 +907,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    fn fake_script(body: &str) -> PathBuf {
+    fn fake_program(program: &str) -> PathBuf {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let base = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -633,14 +920,66 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create kernel test directory");
         let path = dir.join("kernel");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake kernel");
+        std::fs::write(&path, program).expect("write fake kernel");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("make fake kernel executable");
         path
     }
 
+    fn fake_script(body: &str) -> PathBuf {
+        fake_program(&format!("#!/bin/sh\n{body}\n"))
+    }
+
     fn fake_kernel(body: &str) -> PathBuf {
         fake_script(&format!("cat >/dev/null\n{body}"))
+    }
+
+    fn shell_bytes(bytes: &[u8]) -> String {
+        let mut escaped = String::new();
+        for byte in bytes {
+            escaped.push_str(&format!("\\{byte:03o}"));
+        }
+        escaped
+    }
+
+    fn fake_jupyter() -> PathBuf {
+        let info = encode_jupyter_frame(&serde_json::json!({
+            "header": { "msg_type": "kernel_info_reply" },
+            "content": {}
+        }));
+        let mut execute = Vec::new();
+        execute.extend_from_slice(&encode_jupyter_frame(&serde_json::json!({
+            "header": { "msg_type": "stream" },
+            "content": { "name": "stdout", "text": "hi" }
+        })));
+        execute.extend_from_slice(&encode_jupyter_frame(&serde_json::json!({
+            "header": { "msg_type": "execute_result" },
+            "content": { "data": { "text/plain": "42" } }
+        })));
+        execute.extend_from_slice(&encode_jupyter_frame(&serde_json::json!({
+            "header": { "msg_type": "execute_reply" },
+            "content": { "status": "ok" }
+        })));
+        let script = format!(
+            "#!/bin/sh\n\
+             while :; do\n\
+             header=$(dd bs=1 count=20 2>/dev/null | od -An -t u1)\n\
+             [ -n \"$header\" ] || break\n\
+             set -- $header\n\
+             [ $# -ge 4 ] || break\n\
+             length=$(( $1 * 16777216 + $2 * 65536 + $3 * 256 + $4 ))\n\
+             [ \"$length\" -gt 0 ] || break\n\
+             payload=$(dd bs=1 count=\"$length\" 2>/dev/null)\n\
+             case \"$payload\" in\n\
+             *'\"kernel_info_request\"'*) printf '%b' '{}' ;;\n\
+             *'\"execute_request\"'*) printf '%s' \"$payload\" > \"$(dirname \"$0\")/execute.json\"; printf '%b' '{}' ;;\n\
+             *'\"shutdown_request\"'*) break ;;\n\
+             esac\n\
+             done\n",
+            shell_bytes(&info),
+            shell_bytes(&execute),
+        );
+        fake_program(&script)
     }
 
     fn cleanup(path: &Path) {
@@ -842,6 +1181,67 @@ mod tests {
         garbage.truncate(JUPYTER_HEADER_BYTES);
         garbage.extend_from_slice(b"not json at all");
         assert!(decode_jupyter_frames(&garbage).is_err());
+    }
+
+    #[test]
+    fn jupyter_stdio_driver_runs_framed_exchange() {
+        let path = fake_jupyter();
+        let mut bridge = KernelBridge::with_binary_and_transport(
+            Some(path.clone()),
+            KernelTransport::JupyterStdio,
+        );
+        assert_eq!(bridge.transport(), KernelTransport::JupyterStdio);
+        bridge.submit(9, "1+1", Some("python")).expect("submit");
+        let changed = wait_for(&mut bridge);
+        assert_eq!(changed, vec![9]);
+        assert_eq!(
+            bridge.outputs().get(&9).map(String::as_str),
+            Some("stream: hi\nresult: 42")
+        );
+        let execute_path = path.with_file_name("execute.json");
+        let execute: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&execute_path).expect("read execute request"),
+        )
+        .expect("execute request is JSON");
+        assert_eq!(execute["header"]["msg_type"], "execute_request");
+        assert_eq!(execute["content"]["code"], "1+1");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn jupyter_stdio_driver_reports_early_exit() {
+        let path = fake_script("exit 3");
+        let mut bridge = KernelBridge::with_binary_and_transport(
+            Some(path.clone()),
+            KernelTransport::JupyterStdio,
+        );
+        bridge.submit(9, "1+1", None).expect("submit");
+        let changed = wait_for(&mut bridge);
+        assert!(changed.is_empty());
+        assert!(bridge.last_error().is_some());
+        assert!(bridge.outputs().is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn jupyter_execute_reply_error_is_kept_without_error_iopub() {
+        let outputs = normalize_jupyter_execute(
+            &[],
+            &serde_json::json!({
+                "header": { "msg_type": "execute_reply" },
+                "content": {
+                    "status": "error",
+                    "ename": "Bad",
+                    "evalue": "boom"
+                }
+            }),
+        );
+        assert_eq!(
+            outputs,
+            vec![KernelOutput::Error {
+                message: "Bad: boom".to_string()
+            }]
+        );
     }
 
     #[test]
