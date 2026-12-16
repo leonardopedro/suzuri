@@ -4848,6 +4848,209 @@ async fn test_citation_completion_offers_bib_keys(cx: &mut TestAppContext) {
     });
 }
 
+fn set_mathed_completion_style(cx: &mut gpui::VisualTestContext, style: settings::CompletionStyle) {
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.mathed.get_or_insert_default().completion_style = Some(style);
+            });
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_mathed_unicode_completion_previews_without_mutating(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[("Note.md", "math $ x -> $ prose ->")],
+        "Note.md",
+    )
+    .await;
+    set_mathed_completion_style(cx, settings::CompletionStyle::Unicode);
+
+    let inside = editor.update_in(cx, |editor, _window, cx| {
+        let project = editor
+            .project()
+            .expect("vault editor has a project")
+            .clone();
+        let provider = crate::MathedCompletionProvider::new(project);
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        let position = buffer.read(cx).anchor_before("math $ x ->".len());
+        let response = provider
+            .completion_response(&buffer, position, cx)
+            .expect("a run inside math previews a glyph");
+        let text = buffer.read(cx).text();
+        assert_eq!(text, "math $ x -> $ prose ->", "preview must not mutate the buffer");
+        response
+    });
+    assert_eq!(inside.completions.len(), 1);
+    assert_eq!(inside.completions[0].new_text, "→");
+    let replaced = editor.update(cx, |editor, cx| {
+        let buffer = editor.buffer().read(cx).as_singleton().expect("single buffer");
+        let buffer = buffer.read(cx);
+        let range = {
+            use text::ToOffset as _;
+            inside.completions[0].replace_range.start.to_offset(buffer)
+                ..inside.completions[0].replace_range.end.to_offset(buffer)
+        };
+        buffer.text()[range].to_string()
+    });
+    assert_eq!(replaced, "->");
+
+    let outside = editor.update_in(cx, |editor, _window, cx| {
+        let project = editor
+            .project()
+            .expect("vault editor has a project")
+            .clone();
+        let provider = crate::MathedCompletionProvider::new(project);
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        let position = buffer
+            .read(cx)
+            .anchor_before("math $ x -> $ prose ->".len());
+        provider.completion_response(&buffer, position, cx)
+    });
+    assert!(outside.is_none(), "plain prose stays ASCII");
+}
+
+#[gpui::test]
+async fn test_mathed_latex_completion_offers_commands(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[("Note.md", "math $ \\fra $ \\fra")],
+        "Note.md",
+    )
+    .await;
+    set_mathed_completion_style(cx, settings::CompletionStyle::Latex);
+
+    let inside = editor.update_in(cx, |editor, _window, cx| {
+        let project = editor
+            .project()
+            .expect("vault editor has a project")
+            .clone();
+        let provider = crate::MathedCompletionProvider::new(project);
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        let position = buffer.read(cx).anchor_before("math $ \\fra".len());
+        provider.completion_response(&buffer, position, cx)
+    })
+    .expect("the default style offers LaTeX commands");
+    let candidates: Vec<_> = inside
+        .completions
+        .iter()
+        .map(|completion| completion.new_text.as_str())
+        .collect();
+    assert_eq!(candidates, vec!["\\frac"]);
+
+    let outside = editor.update_in(cx, |editor, _window, cx| {
+        let project = editor
+            .project()
+            .expect("vault editor has a project")
+            .clone();
+        let provider = crate::MathedCompletionProvider::new(project);
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        let position = buffer.read(cx).anchor_before("math $ \\fra $ \\fra".len());
+        provider.completion_response(&buffer, position, cx)
+    });
+    assert!(outside.is_none(), "a backslash outside math is not a command");
+}
+
+#[gpui::test]
+async fn test_composite_completion_routes_citations_and_math(cx: &mut TestAppContext) {
+    use editor::CompletionProvider as _;
+
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[
+            ("Note.md", "cite [@smi\nmath $ x ->"),
+            (
+                "refs.bib",
+                "@article{smith2020,\n  title = {A Study},\n  year = {2020},\n}\n",
+            ),
+        ],
+        "Note.md",
+    )
+    .await;
+    set_mathed_completion_style(cx, settings::CompletionStyle::Unicode);
+
+    let citation_task = editor.update_in(cx, |editor, window, cx| {
+        let project = editor
+            .project()
+            .expect("vault editor has a project")
+            .clone();
+        let provider = crate::CompositeCompletionProvider::new(project, cx);
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        let position = buffer.read(cx).anchor_before("cite [@smi".len());
+        provider.completions(
+            &buffer,
+            position,
+            editor::CompletionContext {
+                trigger_kind: lsp::CompletionTriggerKind::INVOKED,
+                trigger_character: None,
+            },
+            window,
+            cx,
+        )
+    });
+    let citation = citation_task.await.expect("citation completions");
+    let keys: Vec<_> = citation
+        .into_iter()
+        .flat_map(|response| response.completions)
+        .map(|completion| completion.new_text)
+        .collect();
+    assert_eq!(keys, vec!["smith2020"]);
+
+    let math_task = editor.update_in(cx, |editor, window, cx| {
+        let project = editor
+            .project()
+            .expect("vault editor has a project")
+            .clone();
+        let provider = crate::CompositeCompletionProvider::new(project, cx);
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single buffer");
+        let position = buffer.read(cx).anchor_before("cite [@smi\nmath $ x ->".len());
+        provider.completions(
+            &buffer,
+            position,
+            editor::CompletionContext {
+                trigger_kind: lsp::CompletionTriggerKind::INVOKED,
+                trigger_character: None,
+            },
+            window,
+            cx,
+        )
+    });
+    let math = math_task.await.expect("math completions");
+    let glyphs: Vec<_> = math
+        .into_iter()
+        .flat_map(|response| response.completions)
+        .map(|completion| completion.new_text)
+        .collect();
+    assert_eq!(glyphs, vec!["→"]);
+}
+
 /// A vault often holds several copies of one master bibliography (a
 /// `references.bib` per paper); a key defined in many files is still one
 /// citation and must appear once in the menu.

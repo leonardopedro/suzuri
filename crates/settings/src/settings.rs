@@ -69,6 +69,20 @@ impl Settings for CopilotSettings {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
+pub struct MathedSettings {
+    pub completion_style: CompletionStyle,
+}
+
+impl Settings for MathedSettings {
+    fn from_settings(content: &SettingsContent) -> Self {
+        let content = content.mathed.clone().unwrap_or_default();
+        Self {
+            completion_style: content.completion_style.unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveSettingsProfileName(pub String);
 

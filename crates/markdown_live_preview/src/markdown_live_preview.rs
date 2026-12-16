@@ -64,7 +64,10 @@ struct LivePreviewFoldTag;
 const MARKDOWN: &str = "Markdown";
 const MARKDOWN_INLINE: &str = "Markdown-Inline";
 
+mod mathed_completion;
+
 pub use citations::{Bibliography, CitationCompletionProvider, CitationSemanticsProvider};
+pub use mathed_completion::{CompositeCompletionProvider, MathedCompletionProvider};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkdownHeadingStyle {
@@ -569,7 +572,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         subscriptions.push(cx.observe(&style_files, |editor, _, cx| {
             recompute(editor, cx);
         }));
-        editor.set_completion_provider(Some(Rc::new(CitationCompletionProvider::new(
+        editor.set_completion_provider(Some(Rc::new(CompositeCompletionProvider::new(
             project.clone(),
             cx,
         ))));

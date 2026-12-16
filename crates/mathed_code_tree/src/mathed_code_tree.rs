@@ -3,7 +3,8 @@ mod formal_seam;
 mod kernel_seam;
 mod semantic;
 pub use completion::{
-    COMPLETIONS, Completion, CompletionEntry, completion_at, in_math, is_run_char,
+    COMPLETIONS, Completion, CompletionEntry, LATEX_COMMANDS, LatexCompletion, completion_at,
+    completion_entry_for_run, in_math, is_run_char, latex_completion_at,
 };
 pub use semantic::{Occurrence, RenameError, ReplaceOp, SemanticIndex, SemanticDefinition};
 pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};

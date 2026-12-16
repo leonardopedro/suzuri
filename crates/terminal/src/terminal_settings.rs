@@ -3,7 +3,7 @@ use gpui::{FontFallbacks, FontFeatures, FontWeight, Pixels};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use settings::{AlternateScroll, CompletionStyle, MathMode};
+pub use settings::{AlternateScroll, CompletionStyle, MathedSettings, MathMode};
 
 use settings::{
     IntoGpui, PathHyperlinkRegex, RegisterSetting, ShowScrollbar, TerminalBell, TerminalBlink,
@@ -53,20 +53,6 @@ pub struct TerminalSettings {
     pub show_count_badge: bool,
     pub bell: TerminalBell,
     pub math_mode: MathMode,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
-pub struct MathedSettings {
-    pub completion_style: CompletionStyle,
-}
-
-impl settings::Settings for MathedSettings {
-    fn from_settings(content: &settings::SettingsContent) -> Self {
-        let content = content.mathed.clone().unwrap_or_default();
-        Self {
-            completion_style: content.completion_style.unwrap_or_default(),
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

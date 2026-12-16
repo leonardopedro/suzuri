@@ -95,6 +95,103 @@ pub const COMPLETIONS: &[CompletionEntry] = &[
     CompletionEntry { ascii: "\\emptyset", glyph: "∅" },
 ];
 
+/// LaTeX commands offered while a command name is typed inside math.
+///
+/// Hand-picked rather than the whole of KaTeX: the list is read at a glance
+/// on a terminal screen, and these are the commands a formula typed at a
+/// prompt reaches for.
+pub const LATEX_COMMANDS: &[&str] = &[
+    "\\Delta",
+    "\\Gamma",
+    "\\Lambda",
+    "\\Leftarrow",
+    "\\Leftrightarrow",
+    "\\Omega",
+    "\\Phi",
+    "\\Pi",
+    "\\Psi",
+    "\\Re",
+    "\\Rightarrow",
+    "\\Sigma",
+    "\\Theta",
+    "\\approx",
+    "\\bar",
+    "\\begin",
+    "\\binom",
+    "\\bmod",
+    "\\cap",
+    "\\cdot",
+    "\\cdots",
+    "\\cos",
+    "\\cup",
+    "\\ddot",
+    "\\ddots",
+    "\\dfrac",
+    "\\div",
+    "\\dot",
+    "\\end",
+    "\\equiv",
+    "\\exists",
+    "\\forall",
+    "\\frac",
+    "\\gamma",
+    "\\geq",
+    "\\gg",
+    "\\hat",
+    "\\hbar",
+    "\\in",
+    "\\infty",
+    "\\int",
+    "\\langle",
+    "\\lceil",
+    "\\ldots",
+    "\\lfloor",
+    "\\leq",
+    "\\lim",
+    "\\ll",
+    "\\log",
+    "\\mapsto",
+    "\\mathbf",
+    "\\mathbb",
+    "\\mathcal",
+    "\\mathrm",
+    "\\max",
+    "\\min",
+    "\\nabla",
+    "\\neq",
+    "\\notin",
+    "\\oint",
+    "\\operatorname",
+    "\\overline",
+    "\\partial",
+    "\\pm",
+    "\\prod",
+    "\\propto",
+    "\\qquad",
+    "\\quad",
+    "\\rangle",
+    "\\rceil",
+    "\\rfloor",
+    "\\right",
+    "\\sim",
+    "\\sqrt",
+    "\\subset",
+    "\\subseteq",
+    "\\sum",
+    "\\supset",
+    "\\tan",
+    "\\text",
+    "\\tfrac",
+    "\\tilde",
+    "\\times",
+    "\\to",
+    "\\underline",
+    "\\underset",
+    "\\vec",
+    "\\vdots",
+    "\\xrightarrow",
+];
+
 pub fn is_run_char(character: char) -> bool {
     character.is_ascii_alphanumeric()
         || matches!(
@@ -131,6 +228,24 @@ fn backward_run(text: &str, at: usize) -> (usize, &str) {
     (start, &text[start..at])
 }
 
+/// The entry an ASCII run completes to, if any.
+///
+/// Exact match wins; otherwise the run must be the strict prefix of exactly
+/// one entry. Ambiguity means "keep typing".
+pub fn completion_entry_for_run(run: &str) -> Option<&'static CompletionEntry> {
+    if let Some(entry) = COMPLETIONS.iter().find(|entry| entry.ascii == run) {
+        return Some(entry);
+    }
+    let mut matches = COMPLETIONS
+        .iter()
+        .filter(|entry| entry.ascii.len() > run.len() && entry.ascii.starts_with(run));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
 /// Compute the completion at byte offset `at` in `text`, if any.
 ///
 /// Fires only inside math fences. Exact table match wins; otherwise a
@@ -143,22 +258,44 @@ pub fn completion_at(text: &str, at: usize) -> Option<Completion> {
     if run.is_empty() {
         return None;
     }
-    let entry = if let Some(entry) = COMPLETIONS.iter().find(|entry| entry.ascii == run) {
-        entry
-    } else {
-        let mut matches = COMPLETIONS
-            .iter()
-            .filter(|entry| entry.ascii.len() > run.len() && entry.ascii.starts_with(run));
-        let first = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        first
-    };
+    let entry = completion_entry_for_run(run)?;
     Some(Completion {
         replace: start..at,
         with: entry.glyph.to_string(),
         preview: entry.glyph.to_string(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatexCompletion {
+    pub replace: Range<usize>,
+    pub candidates: Vec<&'static str>,
+}
+
+/// LaTeX commands that finish the partial command at `at`, inside math.
+pub fn latex_completion_at(text: &str, at: usize) -> Option<LatexCompletion> {
+    if !in_math(text, at) {
+        return None;
+    }
+    let (start, run) = backward_run(text, at);
+    if run.is_empty() {
+        return None;
+    }
+    let name = run.strip_prefix('\\')?;
+    if name.is_empty() || name.len() > 16 || !name.chars().all(|character| character.is_ascii_alphabetic()) {
+        return None;
+    }
+    let candidates: Vec<&'static str> = LATEX_COMMANDS
+        .iter()
+        .copied()
+        .filter(|command| command.len() > run.len() && command.starts_with(run))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(LatexCompletion {
+        replace: start..at,
+        candidates,
     })
 }
 
@@ -218,6 +355,16 @@ mod tests {
         let completion = completion_at("$ <= ", 4).expect("exact <= wins");
         assert_eq!(completion.with, "≤");
         assert!(completion_at("$", 1).is_none());
+    }
+
+    #[test]
+    fn latex_commands_complete_only_inside_math() {
+        let completion = latex_completion_at("$ \\fra ", 6).expect("partial command");
+        assert_eq!(completion.replace, 2..6);
+        assert_eq!(completion.candidates, vec!["\\frac"]);
+        assert!(latex_completion_at("\\fra ", 4).is_none());
+        assert!(latex_completion_at("$ \\frac ", 7).is_none());
+        assert!(latex_completion_at("$ x", 3).is_none());
     }
 
     #[test]

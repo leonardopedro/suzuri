@@ -1035,103 +1035,6 @@ pub fn row_math_overlay(
         .into_any_element()
 }
 
-/// LaTeX commands offered while a formula is typed at a prompt.
-///
-/// Hand-picked rather than the whole of KaTeX: the list is read at a glance on
-/// a terminal screen, and these are the commands a formula typed at a shell
-/// prompt reaches for.
-const MATH_COMMANDS: &[&str] = &[
-    "\\Delta",
-    "\\Gamma",
-    "\\Lambda",
-    "\\Leftarrow",
-    "\\Leftrightarrow",
-    "\\Omega",
-    "\\Phi",
-    "\\Pi",
-    "\\Psi",
-    "\\Re",
-    "\\Rightarrow",
-    "\\Sigma",
-    "\\Theta",
-    "\\approx",
-    "\\bar",
-    "\\begin",
-    "\\binom",
-    "\\bmod",
-    "\\cap",
-    "\\cdot",
-    "\\cdots",
-    "\\cos",
-    "\\cup",
-    "\\ddot",
-    "\\ddots",
-    "\\dfrac",
-    "\\div",
-    "\\dot",
-    "\\end",
-    "\\equiv",
-    "\\exists",
-    "\\forall",
-    "\\frac",
-    "\\gamma",
-    "\\geq",
-    "\\gg",
-    "\\hat",
-    "\\hbar",
-    "\\in",
-    "\\infty",
-    "\\int",
-    "\\langle",
-    "\\lceil",
-    "\\ldots",
-    "\\lfloor",
-    "\\leq",
-    "\\lim",
-    "\\ll",
-    "\\log",
-    "\\mapsto",
-    "\\mathbf",
-    "\\mathbb",
-    "\\mathcal",
-    "\\mathrm",
-    "\\max",
-    "\\min",
-    "\\nabla",
-    "\\neq",
-    "\\notin",
-    "\\oint",
-    "\\operatorname",
-    "\\overline",
-    "\\partial",
-    "\\pm",
-    "\\prod",
-    "\\propto",
-    "\\qquad",
-    "\\quad",
-    "\\rangle",
-    "\\rceil",
-    "\\rfloor",
-    "\\right",
-    "\\sim",
-    "\\sqrt",
-    "\\subset",
-    "\\subseteq",
-    "\\sum",
-    "\\supset",
-    "\\tan",
-    "\\text",
-    "\\tfrac",
-    "\\tilde",
-    "\\times",
-    "\\to",
-    "\\underline",
-    "\\underset",
-    "\\vec",
-    "\\vdots",
-    "\\xrightarrow",
-];
-
 /// How many commands the list shows at once.
 const MATH_COMPLETION_LIMIT: usize = 8;
 
@@ -1171,7 +1074,7 @@ pub fn math_completion(rows: &[String], cursor: (i32, usize)) -> Option<MathComp
         return None;
     }
 
-    let candidates: Vec<&'static str> = MATH_COMMANDS
+    let candidates: Vec<&'static str> = mathed_code_tree::LATEX_COMMANDS
         .iter()
         .copied()
         .filter(|command| command.len() > fragment.len() && command.starts_with(fragment))

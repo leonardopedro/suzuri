@@ -338,6 +338,65 @@ impl CitationCompletionProvider {
             bibliography: Bibliography::global(cx),
         }
     }
+
+    /// Whether `text` just opened a citation key at a markdown cursor.
+    pub fn handles_trigger(&self, buffer: &Entity<Buffer>, text: &str, cx: &App) -> bool {
+        text.ends_with('@')
+            && buffer_is_markdown(buffer.read(cx))
+            && self.bibliography.read(cx).has_entries()
+    }
+
+    /// Cite-key completions for the cursor, or `None` when the cursor is not
+    /// in a citation key so a composite provider can ask the next one.
+    pub fn completion_response(
+        &self,
+        buffer: &Entity<Buffer>,
+        buffer_position: text::Anchor,
+        cx: &App,
+    ) -> Option<CompletionResponse> {
+        let buffer_ref = buffer.read(cx);
+        if !buffer_is_markdown(buffer_ref) {
+            return None;
+        }
+        let offset = buffer_position.to_offset(buffer_ref);
+        let key_start = citation_key_start(buffer_ref, offset)?;
+        let replace_range = buffer_ref.anchor_before(key_start)..buffer_position;
+        let bibliography = self.bibliography.read(cx);
+        if !bibliography.has_entries() {
+            return None;
+        }
+        // The same key routinely appears in several `.bib` files (per-paper
+        // copies of one master bibliography); the menu wants one row per key,
+        // not one per file.
+        let mut seen = HashSet::default();
+        let completions = bibliography
+            .entries()
+            .filter(|entry| seen.insert(entry.key.clone()))
+            .map(|entry| Completion {
+                replace_range: replace_range.clone(),
+                new_text: entry.key.to_string(),
+                label: CodeLabel::plain(entry.key.to_string(), None),
+                documentation: entry.documentation(),
+                source: CompletionSource::Custom,
+                icon_path: None,
+                icon_color: None,
+                match_start: Some(replace_range.start),
+                snippet_deduplication_key: None,
+                insert_text_mode: None,
+                confirm: None,
+                group: None,
+            })
+            .collect();
+        Some(CompletionResponse {
+            completions,
+            // Cite keys are short; without dynamic width the menu pads out to
+            // the stock LSP width and dwarfs its rows.
+            display_options: CompletionDisplayOptions {
+                dynamic_width: true,
+            },
+            is_incomplete: false,
+        })
+    }
 }
 
 /// Where the key being typed starts (just after the `@`), if `offset` sits in
@@ -446,51 +505,8 @@ impl CompletionProvider for CitationCompletionProvider {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<anyhow::Result<Vec<CompletionResponse>>> {
-        let citation = {
-            let buffer = buffer.read(cx);
-            if buffer_is_markdown(buffer) {
-                let offset = buffer_position.to_offset(buffer);
-                citation_key_start(buffer, offset)
-                    .map(|key_start| buffer.anchor_before(key_start)..buffer_position)
-            } else {
-                None
-            }
-        };
-        if let Some(replace_range) = citation {
-            let bibliography = self.bibliography.read(cx);
-            if bibliography.has_entries() {
-                // The same key routinely appears in several `.bib` files
-                // (per-paper copies of one master bibliography); the menu
-                // wants one row per key, not one per file.
-                let mut seen = HashSet::default();
-                let completions = bibliography
-                    .entries()
-                    .filter(|entry| seen.insert(entry.key.clone()))
-                    .map(|entry| Completion {
-                        replace_range: replace_range.clone(),
-                        new_text: entry.key.to_string(),
-                        label: CodeLabel::plain(entry.key.to_string(), None),
-                        documentation: entry.documentation(),
-                        source: CompletionSource::Custom,
-                        icon_path: None,
-                        icon_color: None,
-                        match_start: Some(replace_range.start),
-                        snippet_deduplication_key: None,
-                        insert_text_mode: None,
-                        confirm: None,
-                        group: None,
-                    })
-                    .collect();
-                return Task::ready(Ok(vec![CompletionResponse {
-                    completions,
-                    // Cite keys are short; without dynamic width the menu
-                    // pads out to the stock LSP width and dwarfs its rows.
-                    display_options: CompletionDisplayOptions {
-                        dynamic_width: true,
-                    },
-                    is_incomplete: false,
-                }]));
-            }
+        if let Some(response) = self.completion_response(buffer, buffer_position, cx) {
+            return Task::ready(Ok(vec![response]));
         }
         self.inner
             .completions(buffer, buffer_position, trigger, window, cx)
@@ -534,10 +550,7 @@ impl CompletionProvider for CitationCompletionProvider {
         trigger_in_words: bool,
         cx: &mut Context<Editor>,
     ) -> bool {
-        if text.ends_with('@')
-            && buffer_is_markdown(buffer.read(cx))
-            && self.bibliography.read(cx).has_entries()
-        {
+        if self.handles_trigger(buffer, text, cx) {
             return true;
         }
         self.inner
