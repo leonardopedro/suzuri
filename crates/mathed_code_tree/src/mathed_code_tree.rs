@@ -1,7 +1,11 @@
 mod formal_seam;
 mod kernel_seam;
 pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};
-pub use kernel_seam::{KERNEL_BIN_VAR, KernelBridge, KernelOutput};
+pub use kernel_seam::{
+    KERNEL_BIN_VAR, KERNEL_TRANSPORT_VAR, KernelBridge, KernelOutput, KernelTransport,
+    decode_jupyter_frames, decode_jupyter_partial, encode_jupyter_frame,
+    jupyter_outputs_from_messages,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;

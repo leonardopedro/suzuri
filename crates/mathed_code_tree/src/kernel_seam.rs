@@ -1,13 +1,29 @@
 use smol::io::AsyncWriteExt as _;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 /// Environment variable that pins the optional CAS kernel binary.
 pub const KERNEL_BIN_VAR: &str = "SUZURI_KERNEL_BIN";
+/// Environment variable that selects the kernel wire transport.
+pub const KERNEL_TRANSPORT_VAR: &str = "SUZURI_KERNEL_TRANSPORT";
 const DEFAULT_KERNEL_BIN: &str = "suzuri-kernel";
+const MATHED_KERNEL_MODULE: &str = "mathed_kernel";
+const JUPYTER_HEADER_BYTES: usize = 20;
+
+/// The wire contract between the bridge and the kernel binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KernelTransport {
+    /// `{"block_end","lang","code"}` request and line-delimited
+    /// `{"kind":...}` events (the `suzuri-kernel` contract).
+    #[default]
+    LineDelimited,
+    /// `{"module","language","code"}` request and one `{"outputs":[...]}`
+    /// JSON reply with Jupyter-shaped outputs (the `mathed_kernel` contract).
+    MathedModule,
+}
 
 /// One line-delimited JSON output event from the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +68,7 @@ struct KernelEvent {
 /// replaced document, and a failed run keeps the last good output.
 pub struct KernelBridge {
     binary: Option<PathBuf>,
+    transport: KernelTransport,
     tx: Sender<KernelEvent>,
     rx: Receiver<KernelEvent>,
     generation: u64,
@@ -69,13 +86,20 @@ impl Default for KernelBridge {
 
 impl KernelBridge {
     pub fn new() -> Self {
-        Self::with_binary(resolve_binary(std::env::var_os(KERNEL_BIN_VAR)))
+        let binary = resolve_binary(std::env::var_os(KERNEL_BIN_VAR));
+        let transport = resolve_transport(std::env::var_os(KERNEL_TRANSPORT_VAR));
+        Self::with_binary_and_transport(binary, transport)
     }
 
     pub fn with_binary(binary: Option<PathBuf>) -> Self {
+        Self::with_binary_and_transport(binary, KernelTransport::LineDelimited)
+    }
+
+    pub fn with_binary_and_transport(binary: Option<PathBuf>, transport: KernelTransport) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             binary,
+            transport,
             tx,
             rx,
             generation: 0,
@@ -92,6 +116,10 @@ impl KernelBridge {
 
     pub fn binary(&self) -> Option<&Path> {
         self.binary.as_deref()
+    }
+
+    pub fn transport(&self) -> KernelTransport {
+        self.transport
     }
 
     pub fn in_flight(&self) -> bool {
@@ -117,6 +145,16 @@ impl KernelBridge {
         self.active = None;
     }
 
+    /// Change the wire transport and abandon a job started against the old one.
+    pub fn set_transport(&mut self, transport: KernelTransport) {
+        if self.transport == transport {
+            return;
+        }
+        self.transport = transport;
+        while self.rx.try_recv().is_ok() {}
+        self.active = None;
+    }
+
     /// Queue one execution for the block ending at `block_end`.
     ///
     /// A second submission is rejected while one job is running, because two
@@ -137,15 +175,23 @@ impl KernelBridge {
         self.generation = generation;
         self.active = Some((generation, block_end));
         let tx = self.tx.clone();
-        let request = serde_json::json!({
-            "block_end": block_end,
-            "lang": lang,
-            "code": code,
-        })
+        let transport = self.transport;
+        let request = match transport {
+            KernelTransport::LineDelimited => serde_json::json!({
+                "block_end": block_end,
+                "lang": lang,
+                "code": code,
+            }),
+            KernelTransport::MathedModule => serde_json::json!({
+                "module": MATHED_KERNEL_MODULE,
+                "language": lang.unwrap_or("mathed"),
+                "code": code,
+            }),
+        }
         .to_string();
         self.runs += 1;
         std::thread::spawn(move || {
-            let outcome = smol::block_on(run_kernel(&binary, &request));
+            let outcome = smol::block_on(run_kernel(&binary, &request, transport));
             let event = KernelEvent {
                 generation,
                 block_end,
@@ -203,7 +249,7 @@ struct RunOutcome {
     failure: Option<String>,
 }
 
-async fn run_kernel(binary: &Path, request: &str) -> RunOutcome {
+async fn run_kernel(binary: &Path, request: &str, transport: KernelTransport) -> RunOutcome {
     let mut child = match smol::process::Command::new(binary)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -254,13 +300,272 @@ async fn run_kernel(binary: &Path, request: &str) -> RunOutcome {
         };
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let outputs = stdout
-        .lines()
-        .filter_map(KernelOutput::parse)
-        .collect::<Vec<_>>();
-    RunOutcome {
-        outputs,
-        failure: None,
+    match transport {
+        KernelTransport::LineDelimited => RunOutcome {
+            outputs: stdout
+                .lines()
+                .filter_map(KernelOutput::parse)
+                .collect::<Vec<_>>(),
+            failure: None,
+        },
+        KernelTransport::MathedModule => match parse_mathed_reply(&stdout) {
+            Ok(outputs) => RunOutcome {
+                outputs,
+                failure: None,
+            },
+            Err(error) => RunOutcome {
+                outputs: Vec::new(),
+                failure: Some(error),
+            },
+        },
+    }
+}
+
+/// Parse the one-JSON-object reply of the `mathed_kernel` module transport.
+fn parse_mathed_reply(stdout: &str) -> Result<Vec<KernelOutput>, String> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("kernel reply is not JSON: {error}"))?;
+    parse_mathed_outputs(&value)
+}
+
+fn parse_mathed_outputs(value: &serde_json::Value) -> Result<Vec<KernelOutput>, String> {
+    let outputs = value
+        .get("outputs")
+        .ok_or_else(|| "kernel reply has no `outputs` array".to_string())?;
+    let outputs = outputs
+        .as_array()
+        .ok_or_else(|| "kernel reply `outputs` is not an array".to_string())?;
+    outputs.iter().map(parse_mathed_output).collect()
+}
+
+fn parse_mathed_output(value: &serde_json::Value) -> Result<KernelOutput, String> {
+    let kind = value
+        .get("output_type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "kernel output has no `output_type`".to_string())?;
+    match kind {
+        "stream" => {
+            let text = value
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "kernel stream output has no string `text`".to_string())?;
+            Ok(KernelOutput::Stream {
+                text: text.to_string(),
+            })
+        }
+        "execute_result" | "display_data" => {
+            let text = mathed_result_text(value)?;
+            Ok(KernelOutput::Result { text })
+        }
+        "error" => {
+            let ename = value
+                .get("ename")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("KernelFailed");
+            let evalue = value
+                .get("evalue")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            Ok(KernelOutput::Error {
+                message: if evalue.is_empty() {
+                    ename.to_string()
+                } else {
+                    format!("{ename}: {evalue}")
+                },
+            })
+        }
+        other => Err(format!("unknown kernel output_type {other:?}")),
+    }
+}
+
+fn mathed_result_text(value: &serde_json::Value) -> Result<String, String> {
+    match value.get("data") {
+        Some(serde_json::Value::String(text)) => Ok(text.clone()),
+        Some(serde_json::Value::Object(data)) => {
+            if let Some(text) = data.get("text/plain").and_then(serde_json::Value::as_str) {
+                return Ok(text.to_string());
+            }
+            let mut fallback = None;
+            for (mime, payload) in data {
+                if mime == "text/plain" {
+                    continue;
+                }
+                if let Some(text) = payload.as_str() {
+                    fallback = Some(text.to_string());
+                    break;
+                }
+            }
+            fallback.ok_or_else(|| "kernel result output has no string payload".to_string())
+        }
+        Some(_) => Err("kernel result `data` has unexpected type".to_string()),
+        None => Err("kernel result output has no `data`".to_string()),
+    }
+}
+
+/// Encode one Jupyter stdio frame: a 20-byte header of five big-endian
+/// u32 fields (payload length, then four zeros), followed by the JSON payload.
+pub fn encode_jupyter_frame(message: &serde_json::Value) -> Vec<u8> {
+    let payload = message.to_string().into_bytes();
+    let mut frame = Vec::with_capacity(JUPYTER_HEADER_BYTES + payload.len());
+    let length = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(&[0u8; JUPYTER_HEADER_BYTES - 4]);
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+/// Decode every Jupyter frame in `bytes`. A zero-length payload ends the
+/// exchange cleanly. A truncated header or payload, or a non-JSON payload,
+/// is an error and never a silent drop.
+pub fn decode_jupyter_frames(bytes: &[u8]) -> Result<Vec<serde_json::Value>, String> {
+    let mut messages = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if rest.len() < JUPYTER_HEADER_BYTES {
+            return Err(format!(
+                "truncated frame header: {} bytes left, need {JUPYTER_HEADER_BYTES}",
+                rest.len()
+            ));
+        }
+        let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        rest = &rest[JUPYTER_HEADER_BYTES..];
+        if length == 0 {
+            break;
+        }
+        if rest.len() < length {
+            return Err(format!(
+                "truncated frame payload: {length} bytes announced, {} available",
+                rest.len()
+            ));
+        }
+        let payload = &rest[..length];
+        rest = &rest[length..];
+        let message = serde_json::from_slice::<serde_json::Value>(payload)
+            .map_err(|error| format!("frame payload is not JSON: {error}"))?;
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+/// Decode complete Jupyter frames and return the incomplete tail untouched.
+pub fn decode_jupyter_partial(bytes: &[u8]) -> Result<(Vec<serde_json::Value>, Vec<u8>), String> {
+    let mut messages = Vec::new();
+    let mut rest = bytes;
+    loop {
+        if rest.len() < JUPYTER_HEADER_BYTES {
+            break;
+        }
+        let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        if length == 0 {
+            rest = &rest[JUPYTER_HEADER_BYTES..];
+            break;
+        }
+        if rest.len() < JUPYTER_HEADER_BYTES + length {
+            break;
+        }
+        let payload = &rest[JUPYTER_HEADER_BYTES..JUPYTER_HEADER_BYTES + length];
+        let message = serde_json::from_slice::<serde_json::Value>(payload)
+            .map_err(|error| format!("frame payload is not JSON: {error}"))?;
+        messages.push(message);
+        rest = &rest[JUPYTER_HEADER_BYTES + length..];
+    }
+    Ok((messages, rest.to_vec()))
+}
+
+/// Normalize Jupyter messages or bare output objects into derived kernel outputs.
+/// Both `header.msg_type` envelopes and `content.output_type` objects are accepted.
+pub fn jupyter_outputs_from_messages(messages: &[serde_json::Value]) -> Vec<KernelOutput> {
+    let mut outputs = Vec::new();
+    for message in messages {
+        let content = message.get("content").unwrap_or(message);
+        let kind = content
+            .get("output_type")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                message
+                    .get("header")
+                    .and_then(|header| header.get("msg_type"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .or_else(|| message.get("msg_type").and_then(serde_json::Value::as_str));
+        match kind {
+            Some("stream") => {
+                let text = content
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    outputs.push(KernelOutput::Stream {
+                        text: text.to_string(),
+                    });
+                }
+            }
+            Some("execute_result") | Some("display_data") => {
+                if let Some(data) = content.get("data") {
+                    match data {
+                        serde_json::Value::Object(map) => {
+                            let mut emitted = false;
+                            if let Some(text) =
+                                map.get("text/plain").and_then(serde_json::Value::as_str)
+                            {
+                                outputs.push(KernelOutput::Result {
+                                    text: text.to_string(),
+                                });
+                                emitted = true;
+                            }
+                            for (mime, payload) in map {
+                                if mime == "text/plain" {
+                                    continue;
+                                }
+                                if let Some(text) = payload.as_str() {
+                                    outputs.push(KernelOutput::Result {
+                                        text: text.to_string(),
+                                    });
+                                    emitted = true;
+                                }
+                            }
+                            if !emitted {
+                                outputs.push(KernelOutput::Result {
+                                    text: data.to_string(),
+                                });
+                            }
+                        }
+                        serde_json::Value::String(text) => {
+                            outputs.push(KernelOutput::Result { text: text.clone() })
+                        }
+                        other => outputs.push(KernelOutput::Result {
+                            text: other.to_string(),
+                        }),
+                    }
+                }
+            }
+            Some("error") => {
+                let ename = content
+                    .get("ename")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("KernelFailed");
+                let evalue = content
+                    .get("evalue")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                outputs.push(KernelOutput::Error {
+                    message: if evalue.is_empty() {
+                        ename.to_string()
+                    } else {
+                        format!("{ename}: {evalue}")
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+    outputs
+}
+
+fn resolve_transport(env_value: Option<OsString>) -> KernelTransport {
+    match env_value.as_deref().and_then(OsStr::to_str).map(str::trim) {
+        Some("mathed_kernel" | "mathed-kernel" | "module") => KernelTransport::MathedModule,
+        _ => KernelTransport::LineDelimited,
     }
 }
 
@@ -315,7 +620,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    fn fake_kernel(body: &str) -> PathBuf {
+    fn fake_script(body: &str) -> PathBuf {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let base = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -328,11 +633,14 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create kernel test directory");
         let path = dir.join("kernel");
-        std::fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\n{body}\n"))
-            .expect("write fake kernel");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake kernel");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("make fake kernel executable");
         path
+    }
+
+    fn fake_kernel(body: &str) -> PathBuf {
+        fake_script(&format!("cat >/dev/null\n{body}"))
     }
 
     fn cleanup(path: &Path) {
@@ -409,6 +717,156 @@ mod tests {
         assert!(!bridge.is_available());
         let error = bridge.submit(0, "code", None).expect_err("no binary");
         assert!(error.contains(KERNEL_BIN_VAR));
+    }
+
+    #[test]
+    fn mathed_module_transport_sends_module_language_and_code() {
+        let path = fake_script(
+            "cat > \"$(dirname \"$0\")/request.json\"\n\
+             echo '{\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"hi\"},{\"output_type\":\"execute_result\",\"mime\":\"text/plain\",\"data\":\"2\"},{\"output_type\":\"error\",\"ename\":\"Bad\",\"evalue\":\"boom\",\"traceback\":[]}]}'",
+        );
+        let mut bridge = KernelBridge::with_binary_and_transport(
+            Some(path.clone()),
+            KernelTransport::MathedModule,
+        );
+        assert_eq!(bridge.transport(), KernelTransport::MathedModule);
+        bridge.submit(4, "1+1", None).expect("submit");
+        let changed = wait_for(&mut bridge);
+        assert_eq!(changed, vec![4]);
+        assert_eq!(
+            bridge.outputs().get(&4).map(String::as_str),
+            Some("stream: hi\nresult: 2\nerror: Bad: boom")
+        );
+        let request_path = path.with_file_name("request.json");
+        let request: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&request_path).expect("read module request"),
+        )
+        .expect("module request is JSON");
+        assert_eq!(request["module"], "mathed_kernel");
+        assert_eq!(request["language"], "mathed");
+        assert_eq!(request["code"], "1+1");
+        assert!(request.get("block_end").is_none());
+
+        bridge.submit(8, "x=1", Some("python")).expect("submit");
+        wait_for(&mut bridge);
+        let request: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&request_path).expect("read module request"),
+        )
+        .expect("module request is JSON");
+        assert_eq!(request["language"], "python");
+        assert_eq!(request["code"], "x=1");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn mathed_module_replies_fail_closed_when_malformed() {
+        let path = fake_script("cat >/dev/null\necho 'not json'");
+        let mut bridge = KernelBridge::with_binary_and_transport(
+            Some(path.clone()),
+            KernelTransport::MathedModule,
+        );
+        bridge.submit(3, "x", None).expect("submit");
+        let changed = wait_for(&mut bridge);
+        assert!(changed.is_empty());
+        assert!(
+            bridge
+                .last_error()
+                .is_some_and(|error| error.contains("not JSON")),
+            "unexpected error: {:?}",
+            bridge.last_error()
+        );
+        assert!(bridge.outputs().is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn jupyter_stdio_frames_round_trip_and_normalize_outputs() {
+        let messages = vec![
+            serde_json::json!({
+                "msg_type": "stream",
+                "content": {
+                    "output_type": "stream",
+                    "name": "stdout",
+                    "text": "hi"
+                }
+            }),
+            serde_json::json!({
+                "msg_type": "execute_result",
+                "content": {
+                    "output_type": "execute_result",
+                    "data": { "text/plain": "42" }
+                }
+            }),
+            serde_json::json!({
+                "header": { "msg_type": "error" },
+                "content": { "ename": "Bad", "evalue": "boom" }
+            }),
+        ];
+        let mut wire = Vec::new();
+        for message in &messages {
+            wire.extend_from_slice(&encode_jupyter_frame(message));
+        }
+        let decoded = decode_jupyter_frames(&wire).expect("frames decode");
+        assert_eq!(decoded, messages);
+        assert_eq!(
+            jupyter_outputs_from_messages(&decoded),
+            vec![
+                KernelOutput::Stream {
+                    text: "hi".to_string()
+                },
+                KernelOutput::Result {
+                    text: "42".to_string()
+                },
+                KernelOutput::Error {
+                    message: "Bad: boom".to_string()
+                },
+            ]
+        );
+
+        let mut pending = Vec::new();
+        let mut partial = Vec::new();
+        for chunk in wire.chunks(7) {
+            pending.extend_from_slice(chunk);
+            let (got, rest) = decode_jupyter_partial(&pending).expect("partial decode");
+            partial.extend(got);
+            pending = rest;
+        }
+        assert!(pending.is_empty(), "no dangling tail after the full feed");
+        assert_eq!(partial.len(), messages.len());
+
+        assert!(decode_jupyter_frames(&wire[..10]).is_err());
+        let mut oversized = encode_jupyter_frame(&messages[0]);
+        oversized[0] = 0xFF;
+        assert!(decode_jupyter_frames(&oversized).is_err());
+        let mut garbage = encode_jupyter_frame(&messages[0]);
+        garbage.truncate(JUPYTER_HEADER_BYTES);
+        garbage.extend_from_slice(b"not json at all");
+        assert!(decode_jupyter_frames(&garbage).is_err());
+    }
+
+    #[test]
+    fn jupyter_messages_without_output_type_normalize_by_msg_type() {
+        let outputs = jupyter_outputs_from_messages(&[
+            serde_json::json!({
+                "header": { "msg_type": "stream" },
+                "content": { "name": "stdout", "text": "hi" }
+            }),
+            serde_json::json!({
+                "msg_type": "display_data",
+                "content": { "data": { "image/png": "iVBORw0KGgo=" } }
+            }),
+        ]);
+        assert_eq!(
+            outputs,
+            vec![
+                KernelOutput::Stream {
+                    text: "hi".to_string()
+                },
+                KernelOutput::Result {
+                    text: "iVBORw0KGgo=".to_string()
+                },
+            ]
+        );
     }
 
     #[test]
