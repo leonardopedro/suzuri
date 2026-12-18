@@ -26,6 +26,7 @@ The fork's own changes are small and additive:
 | Area | Files |
 | --- | --- |
 | Live preview (the feature) | `crates/markdown_live_preview/` |
+| Mermaid's `layered` layout, the stand-in for ELK, whose EPL-2.0 port a GPL build cannot ship (#227). `test_mermaid_layered_layout_is_available` fails if a merge drops it | `crates/mermaid_render/Cargo.toml` (one feature) |
 | LaTeX math rendering for live preview | `crates/math_render/` |
 | PDF viewer (adopted from zed#51040) | `crates/pdf_viewer/` |
 | Live Typst/LaTeX preview | `crates/typeset_preview/` |
@@ -43,7 +44,9 @@ The fork's own changes are small and additive:
 | Preview button for `.typ`/`.tex` | `crates/zed/src/zed/quick_action_bar/preview.rs` |
 | Document menu (formatting, citations, export; see "Document menu") and File → Export; new Suzuri items go in the fork-owned file, not `app_menus.rs` | `crates/zed/src/zed/app_menus/document_menu.rs`, `crates/zed/src/zed/app_menus.rs` (three tagged hunks) |
 | Jupyter notebooks enabled by default (temporary; see below) | `crates/feature_flags/src/flags.rs`, `crates/repl/src/notebook/notebook_ui.rs`, `crates/repl/src/repl_editor.rs` |
+| Notebook undo and redo for moving, inserting and deleting cells (see "Jupyter notebooks") | `crates/repl/src/notebook/notebook_ui/cell_history.rs`, `crates/repl/src/notebook/notebook_ui.rs` (one tagged line in each of the five cell operations, the capture listeners in `render`, the field), `disk_sync.rs` (history cleared on reload), `assets/keymaps/default-*.json` (command-mode bindings) |
 | Notebook markdown cells rendered by live preview, so they show math and the rest of what a note shows (see "Jupyter notebooks") | `crates/repl/src/notebook/cell.rs`, `crates/repl/Cargo.toml`, `crates/markdown_live_preview/src/markdown_live_preview.rs` (`reveal_source_only_while_focused`) |
+| Notebook cell list scrollbar, following the editor's `scrollbar.show` (see "Jupyter notebooks") | `crates/repl/src/notebook/notebook_ui.rs` (`cell_list`, and `measure_all` in `new`) |
 | In-app updates from GitHub releases (see "Cutting a release") | `crates/suzuri_update/`, `crates/auto_update/src/auto_update.rs` (`init`, `get_release_asset`, `release_notes_url`, the macOS and Linux installers), `crates/auto_update_ui/src/auto_update_ui.rs` (app name), `crates/release_channel/src/lib.rs` (`poll_for_updates`) |
 | Files changed on disk while open: autosave looks at the file before writing, a notification offers Reload from Disk or Overwrite when there are unsaved edits, and notebooks follow their file (upstream's never noticed a change, and were dirty from the moment they opened, so closing one overwrote it) | `crates/suzuri_disk_changes/`, `crates/editor/src/items.rs` (`save`), `crates/repl/src/notebook/notebook_ui/disk_sync.rs`, `crates/repl/src/notebook/notebook_ui.rs` (tagged hunks), `crates/repl/src/notebook/cell.rs` (`CodeCell::new`), `crates/repl/Cargo.toml` |
 | Crash recovery: panic logging and quarantining the file blamed for a launch crash (see "Crash recovery") | `crates/suzuri_recovery/`, `crates/zed/src/main.rs` (panic hook, init), `crates/editor/src/items.rs` (skip on restore), `crates/markdown_live_preview/src/markdown_live_preview.rs` (`register_editor`) |
@@ -87,12 +90,12 @@ macOS with `Too many open files (os error 24)`.
 Other checks CI runs: `./script/prettier`, `./script/check-todos`, `./script/check-keymaps`.
 `docs/` is upstream Zed's mdBook (vendor; must pass Prettier at 80 cols:
 `cd docs && npx prettier --write src/`). **Suzuri's own user docs are not in this repo.**
-They live in [suzuri-docs](https://github.com/harrywang/suzuri-docs) (cloned at
-`../suzuri-docs`), MDX pages under `content/docs/` (`writing/`, `typesetting/`, `reading/`,
-`reference/keybindings.mdx`, `reference/settings.mdx`). A user-facing fork feature
-documents there, with its own PR in that repo.
-The suzuri.ai site ([suzuri.ai](https://github.com/harrywang/suzuri.ai), cloned at
-`../suzuri.ai`) shows screenshots of the app. Take them from the vaults in
+They live in the suzuri.ai site repo ([suzuri.ai](https://github.com/harrywang/suzuri.ai),
+cloned at `../suzuri.ai`) under `docs/`, MDX pages in `docs/content/docs/` (`writing/`,
+`typesetting/`, `reading/`, `reference/keybindings.mdx`, `reference/settings.mdx`). The
+separate suzuri-docs repo is archived and read-only. A user-facing fork feature documents
+there, with its own PR in that repo.
+The same site shows screenshots of the app. Take them from the vaults in
 `../suzuri-testbed/screenshots/` with its `open.sh` and `capture.sh`, never from a
 personal folder, so a retake after a UI change matches the rest; its README lists the traps.
 Visual regression tests: `cargo run -p zed --bin zed-visual-test-runner --features visual-tests`
@@ -309,7 +312,7 @@ the local copy once a merge brings the patch back as vendor code, and clear the 
 | --- | --- | --- |
 | Notebook save destroyed rich outputs (`display_data` images, HTML tables, JSON) and rewrote `execute_result` as `display_data`; cell source also gained a trailing newline, churning every cell | `crates/repl/src/notebook/cell.rs`, `crates/repl/src/outputs.rs` | [zed#63064](https://github.com/zed-industries/zed/pull/63064) |
 | Kernel picker offered an `ipykernel` install for externally managed interpreters, where no installer can succeed, and the failure toast showed uv's trailing `hint:` instead of the reason | `crates/repl/src/kernels/mod.rs`, `crates/repl/src/repl_editor.rs`, `crates/repl/src/components/kernel_options.rs` | [zed#63086](https://github.com/zed-industries/zed/pull/63086) (closed by us to fit the three-PR cap; to resubmit) |
-| Kernel picker showed a stale Python environment list: it was scanned once when the notebook opened, so a `.venv` created afterwards never appeared until the tab was reopened. The picker now rescans on open and updates in place | `crates/repl/src/components/kernel_options.rs`, `crates/repl/src/notebook/notebook_ui.rs`, `crates/zed/src/zed/quick_action_bar/repl_menu.rs` | [zed#64170](https://github.com/zed-industries/zed/pull/64170) (closed by us to fit the three-PR cap; to resubmit) |
+| Kernel picker showed a stale Python environment list: it was scanned once when the notebook opened, so a `.venv` created afterwards never appeared until the tab was reopened. The picker now rescans on open and updates in place. Since the 2026-12-08 merge the store observer lives inside upstream's lazily built picker ([zed#67825](https://github.com/zed-industries/zed/pull/67825)), so the local copy is no longer the PR's diff: rebuild a resubmission on #67825 | `crates/repl/src/components/kernel_options.rs`, `crates/repl/src/notebook/notebook_ui.rs`, `crates/zed/src/zed/quick_action_bar/repl_menu.rs` | [zed#64170](https://github.com/zed-industries/zed/pull/64170) (closed by us to fit the three-PR cap; to resubmit) |
 | Kernel picker buried the project's own `.venv` among global interpreters (sorted by ipykernel presence, then name). Environments inside the worktree now sort first. The cherry-pick's test fixture gained `can_install_ipykernel` to compile against the #63086 carry; take upstream's version when either lands | `crates/repl/src/kernels/mod.rs`, `crates/repl/src/components/kernel_options.rs` | [zed#64187](https://github.com/zed-industries/zed/pull/64187) (closed by us to fit the three-PR cap; to resubmit) |
 | Notebook and REPL image outputs (matplotlib charts) kept their pixel width, capped only by `repl.max_columns`, so a pane narrower than the image clipped it on the right instead of scaling it down. Carried as suzuri#74, the same diff squash-merged | `crates/repl/src/outputs/image.rs` | [zed#64349](https://github.com/zed-industries/zed/pull/64349) |
 | Running a notebook cell while its kernel was still starting failed with "the kernel is still starting" and the request was dropped, so the cell never ran even once the kernel came up. The notebook now queues the request behind the launch task, a second copy of what `Session::execute` already does. **The PR was closed** (per-contributor PR limit), and the copy is exactly the duplication the redesign below removes, so it stays fork-local until then | `crates/repl/src/notebook/notebook_ui.rs` | [zed#64274](https://github.com/zed-industries/zed/pull/64274) (closed) |
@@ -346,6 +349,14 @@ editor itself was never forked. Items 2 and 3 are worth upstreaming as a PR; unt
 land, they are the only part of this that needs conflict resolution, and
 `notebook_ui.rs` is actively developed upstream, so expect to redo hunk 3 occasionally.
 
+**Cell undo and redo (permanent, not part of the bridge above).** Moving, inserting
+and deleting cells can be undone (`notebook_ui/cell_history.rs`). Each cell operation
+calls `begin_cells_change` on its first line, and the notebook takes undo and redo from
+the cell editors with capture-phase listeners in `render`
+(`suzuri_capture_listeners_run_before_the_focused_child` pins that ordering). A new
+upstream operation that adds, removes or reorders cells needs the same one-line call,
+or it cannot be undone.
+
 **Markdown cells render through live preview (permanent, not part of the bridge above).**
 Upstream draws a rendered markdown cell with the `markdown` crate, which has no math,
 and swaps in the cell's editor only while editing. In Suzuri the cell's editor is both
@@ -360,6 +371,14 @@ An unfocused cell also joins each paragraph's soft line breaks for display (a
 concealment drawn as a space, `MarkerSet::soft_breaks`), so a hard-wrapped notebook
 reflows as it does in Jupyter; the source is never rewritten, and the lines return while
 the cell is being edited. Notes do not do this.
+
+**Notebook UX is built in the fork (permanent).** Upstream's notebook editor moves
+slowly, so Suzuri fills its gaps itself instead of waiting on Zed (#236): the logic
+goes in fork-owned modules beside `notebook_ui.rs` (as `notebook_ui/disk_sync.rs`
+does), with thin `SUZURI:` hunks in `notebook_ui.rs`. The cell list's scrollbar is
+one such hunk. [zed#65469](https://github.com/zed-industries/zed/pull/65469) proposes
+the same scrollbar upstream; if a merge brings it in, take upstream's version and
+drop ours.
 
 ## Document menu
 
@@ -401,7 +420,7 @@ The chain is spread across crates and the compiler only catches part of it:
    missing field is a compile error here.
 4. `assets/settings/default.json` — the default value plus its user-facing comment.
 5. `crates/settings_ui/src/page_data.rs` if it should appear in the settings UI, and
-   `content/docs/reference/settings.mdx` in suzuri-docs if it should be documented.
+   `docs/content/docs/reference/settings.mdx` in `../suzuri.ai` if it should be documented.
 
 ## Cutting a release
 
@@ -417,7 +436,7 @@ To release:
 1. Bump `SUZURI_VERSION` in `crates/suzuri_update/src/suzuri_update.rs`.
 2. Tag `suzuri-v<that same version>` and push the tag.
 3. Once the release publishes, run `/update-log` in `../suzuri.ai`, and check that every
-   user-facing feature since the previous tag has a page in `../suzuri-docs`.
+   user-facing feature since the previous tag has a page in `../suzuri.ai/docs`.
 
 The two must agree: `SUZURI_VERSION` is what a running build compares against the
 newest GitHub release, so a tag ahead of the constant ships a build that never
@@ -456,6 +475,15 @@ dir. Two installer details are fork-owned: the DMG mounts at an explicit
 folder is `suzuri.app`. All hunks are tagged `SUZURI:`. The macOS install rsyncs
 over the running bundle with no rollback, exactly as Zed does; the DMGs are
 Developer ID signed and notarized, so the result passes Gatekeeper.
+
+**Single instance.** Upstream skips the single-instance check on the Dev channel, so a
+shipped Suzuri on Windows and Linux opened a second process for every file opened from
+the desktop (#229). The `SUZURI:` hunk in `crates/zed/src/main.rs` runs it when
+`ZED_BUNDLE` is set, except on macOS, where Launch Services already routes opens and a
+test bundle must be able to run beside the installed app. The Windows installer's Dev
+`$appMutex` in `script/bundle-windows.ps1` is the runtime name,
+`Zed-Editor-Dev-Instance-Mutex`. Upstream's names for the other channels do not match
+their runtime names, so do not copy theirs back in a merge.
 
 ## Crash recovery
 

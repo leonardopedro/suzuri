@@ -1120,6 +1120,7 @@
     "context": "ProjectPanel && not_editing",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-y": "project_panel::QuickLook",
       "space": "project_panel::Open",
     },
   },
@@ -1802,6 +1803,10 @@
   {
     "context": "NotebookEditor && notebook_mode == command",
     "bindings": {
+      // SUZURI: begin. Undo and redo for moving, inserting and deleting cells.
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      // SUZURI: end
       "enter": "notebook::EnterEditMode",
       "d d": "notebook::DeleteCell",
       "backspace": "notebook::DeleteCell",

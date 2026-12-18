@@ -1281,9 +1281,7 @@ impl TerminalElement {
                             let (has_selection, menu_placement) =
                                 terminal.read_with(cx, |terminal, cx| {
                                     let has_selection = terminal
-                                        .last_content
-                                        .selection_text
-                                        .as_ref()
+                                        .selection_text()
                                         .map_or(true, |text| !text.is_empty());
                                     let placement = Self::selection_context_menu_placement(
                                         terminal,

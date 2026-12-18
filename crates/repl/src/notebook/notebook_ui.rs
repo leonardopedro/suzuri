@@ -31,6 +31,8 @@ use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
 
 // SUZURI: an open notebook follows its file on disk and reports conflicts with it.
 mod disk_sync;
+// SUZURI: undo and redo for moving, inserting and deleting cells.
+mod cell_history;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -114,6 +116,7 @@ pub struct NotebookEditor {
     kernel_picker_handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
     // SUZURI: begin. See `disk_sync`.
     synced_contents: disk_sync::SyncedContents,
+    cell_history: cell_history::CellHistory,
     // SUZURI: end
 }
 
@@ -215,7 +218,10 @@ impl NotebookEditor {
         let cell_count = cell_order.len();
 
         let this = cx.entity();
-        let cell_list = ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.));
+        // SUZURI: measure every cell up front so the scrollbar's thumb matches the whole
+        // notebook rather than the cells laid out so far.
+        let cell_list =
+            ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.)).measure_all();
 
         let mut editor = Self {
             project,
@@ -237,6 +243,7 @@ impl NotebookEditor {
             kernel_picker_handle: PopoverMenuHandle::default(),
             // SUZURI: begin. See `disk_sync`.
             synced_contents: disk_sync::SyncedContents::new(notebook_item.read(cx)),
+            cell_history: Default::default(),
         };
         editor.watch_buffer(window, cx);
         // SUZURI: end
@@ -956,6 +963,8 @@ impl NotebookEditor {
     }
 
     fn move_cell_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         println!("Move cell up triggered");
         if self.selected_cell_index > 0 {
             self.cell_order
@@ -966,6 +975,8 @@ impl NotebookEditor {
     }
 
     fn move_cell_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         println!("Move cell down triggered");
         if !self.cell_order.is_empty() && self.selected_cell_index < self.cell_order.len() - 1 {
             self.cell_order
@@ -976,6 +987,8 @@ impl NotebookEditor {
     }
 
     fn delete_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         if self.cell_order.is_empty() {
             return;
         }
@@ -1010,6 +1023,8 @@ impl NotebookEditor {
     }
 
     fn add_markdown_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         let new_cell_id: CellId = Uuid::new_v4().into();
         let languages = self.languages.clone();
         let metadata: nbformat::v4::CellMetadata =
@@ -1059,6 +1074,8 @@ impl NotebookEditor {
     }
 
     fn add_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         let new_cell_id: CellId = Uuid::new_v4().into();
         let languages = self.languages.clone();
         let notebook_language = self.notebook_language.clone();
@@ -1564,16 +1581,30 @@ impl NotebookEditor {
             )
     }
 
-    fn cell_list(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn cell_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        list(self.cell_list.clone(), move |index, window, cx| {
-            view.update(cx, |this, cx| {
-                let cell_id = &this.cell_order[index];
-                let cell = this.cell_map.get(cell_id).unwrap();
-                this.render_cell(index, cell, window, cx).into_any_element()
-            })
-        })
-        .size_full()
+        // SUZURI: begin. A vertical scrollbar that follows the editor's `scrollbar.show` setting.
+        use ui::WithScrollbar as _;
+        div()
+            .size_full()
+            .child(
+                list(self.cell_list.clone(), move |index, window, cx| {
+                    view.update(cx, |this, cx| {
+                        let cell_id = &this.cell_order[index];
+                        let cell = this.cell_map.get(cell_id).unwrap();
+                        this.render_cell(index, cell, window, cx).into_any_element()
+                    })
+                })
+                .size_full(),
+            )
+            .custom_scrollbars(
+                ui::Scrollbars::for_settings::<editor::EditorSettingsScrollbarProxy>()
+                    .show_along(ui::ScrollAxes::Vertical)
+                    .tracked_scroll_handle(&self.cell_list),
+                window,
+                cx,
+            )
+        // SUZURI: end
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1675,6 +1706,14 @@ impl Render for NotebookEditor {
             .size_full()
             .key_context(key_context)
             .track_focus(&self.focus_handle)
+            // SUZURI: begin. See `cell_history`.
+            .capture_action(cx.listener(|this, _: &editor::actions::Undo, window, cx| {
+                this.capture_history_action(cell_history::HistoryDirection::Undo, window, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &editor::actions::Redo, window, cx| {
+                this.capture_history_action(cell_history::HistoryDirection::Redo, window, cx)
+            }))
+            // SUZURI: end
             .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
                 this.open_notebook(&OpenNotebook, window, cx)
             }))
