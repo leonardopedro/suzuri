@@ -2878,7 +2878,7 @@ mod tests {
                 let content = terminal.last_content();
                 let view = terminal_view.read(cx);
                 (
-                    content.selection_text.clone(),
+                    terminal.selection_text().map(str::to_owned),
                     view.last_selection_handles.start,
                     view.last_selection_handles.end,
                     content.terminal_bounds.cell_width,
@@ -2913,9 +2913,12 @@ mod tests {
         });
 
         let (selection_after_end_drag, updated_start_handle) = cx.update(|_window, cx| {
-            let content = terminal.read(cx).last_content();
+            let terminal = terminal.read(cx);
             let view = terminal_view.read(cx);
-            (content.selection_text.clone(), view.last_selection_handles.start)
+            (
+                terminal.selection_text().map(str::to_owned),
+                view.last_selection_handles.start,
+            )
         });
         assert_eq!(selection_after_end_drag.as_deref(), Some("beta gamma"));
 
@@ -2936,8 +2939,9 @@ mod tests {
             let _ = window.draw(cx);
         });
 
-        let selection_after_start_drag =
-            cx.update(|_window, cx| terminal.read(cx).last_content().selection_text.clone());
+        let selection_after_start_drag = cx.update(|_window, cx| {
+            terminal.read(cx).selection_text().map(str::to_owned)
+        });
         assert_eq!(selection_after_start_drag.as_deref(), Some("alpha beta gamma"));
     }
 
@@ -4295,6 +4299,7 @@ mod tests {
             MathedSettings::override_global(
                 MathedSettings {
                     completion_style: CompletionStyle::Unicode,
+                    ..Default::default()
                 },
                 cx,
             );
@@ -4350,6 +4355,7 @@ mod tests {
             MathedSettings::override_global(
                 MathedSettings {
                     completion_style: CompletionStyle::Unicode,
+                    ..Default::default()
                 },
                 cx,
             );
@@ -4391,6 +4397,7 @@ mod tests {
             MathedSettings::override_global(
                 MathedSettings {
                     completion_style: CompletionStyle::Unicode,
+                    ..Default::default()
                 },
                 cx,
             );

@@ -256,6 +256,19 @@ pub fn parse_bibliography(source: &str) -> Vec<BibEntry> {
     parse_bib(source)
 }
 
+/// Every entry key in a hayagriva YAML bibliography source, for headless
+/// citation resolution. A source that fails to parse yields no keys, matching
+/// [`parse_bibliography`].
+pub fn parse_yaml_bibliography_keys(source: &str) -> Vec<String> {
+    match hayagriva::io::from_yaml_str(source) {
+        Ok(library) => library.keys().map(str::to_string).collect(),
+        Err(error) => {
+            log::warn!("citations: hayagriva could not read the YAML bibliography: {error:?}");
+            Vec::new()
+        }
+    }
+}
+
 /// Every `@key` citation in a markdown source, with its byte range including
 /// the `@`, for headless citation resolution.
 pub fn citation_keys_in(source: &str) -> Vec<(std::ops::Range<usize>, SharedString)> {
@@ -995,6 +1008,18 @@ mod bibliography_tests {
     fn malformed_bib_parses_to_nothing() {
         assert_eq!(parse_bib("@article{unclosed,"), Vec::new());
         assert_eq!(parse_bib(""), Vec::new());
+    }
+
+    #[test]
+    fn parses_yaml_bibliography_keys() {
+        let keys = parse_yaml_bibliography_keys(
+            "crazy-rich:\n  type: Book\n  title: Crazy Rich Asians\n  author: Kwan, Kevin\n  date: 2014\n",
+        );
+        assert_eq!(keys, vec!["crazy-rich".to_string()]);
+        assert_eq!(
+            parse_yaml_bibliography_keys("not: [valid, yaml: :::"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

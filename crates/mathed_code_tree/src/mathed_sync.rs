@@ -6,7 +6,7 @@
 //! the same CRDT container.
 
 use std::fmt;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use loro::awareness::EphemeralStore;
 use loro::cursor::{Cursor, Side};
 use loro::{
-    ExpandType, ExportMode, LoroDoc, LoroMapValue, LoroText, LoroValue, StyleConfig, UndoManager,
+    ExpandType, ExportMode, ID, LoroDoc, LoroMapValue, LoroText, LoroValue, StyleConfig, UndoManager,
     VersionVector,
 };
 
@@ -91,6 +91,9 @@ impl MathDoc {
         doc.config_default_text_style(Some(StyleConfig {
             expand: ExpandType::None,
         }));
+        // One commit per buffer transaction so history entries stay distinct
+        // instead of merging inside Loro's default time window.
+        doc.set_change_merge_interval(-1);
         let text = doc.get_text(TEXT_ID);
         let mirror = text.to_string();
         let mut undo = UndoManager::new(&doc);
@@ -260,6 +263,14 @@ impl MathDoc {
         self.doc.commit();
     }
 
+    /// Commit the pending edit with a local-only origin tag so event
+    /// subscribers can attribute it to the editing replica.
+    pub fn commit_with_origin(&mut self, origin: &str) {
+        self.doc.set_next_commit_origin(origin);
+        self.doc.set_next_commit_message(origin);
+        self.doc.commit();
+    }
+
     pub fn can_undo(&self) -> bool {
         self.undo.can_undo()
     }
@@ -401,6 +412,122 @@ impl MathDoc {
         Ok(())
     }
 
+    /// List the retained oplog commits, oldest first. Only the newest
+    /// [`HISTORY_LIMIT`] commits are returned.
+    pub fn history(&self) -> Result<Vec<HistoryEntry>, DocError> {
+        let changes = self.history_changes()?;
+        let start = changes.len().saturating_sub(HISTORY_LIMIT);
+        let last = changes.len().saturating_sub(1);
+        Ok(changes[start..]
+            .iter()
+            .enumerate()
+            .map(|(offset, change)| HistoryEntry {
+                seq: change.seq,
+                version: change.version.clone(),
+                timestamp: change.timestamp,
+                owner: change.owner.clone(),
+                is_current: start + offset == last,
+            })
+            .collect())
+    }
+
+    /// Read-only preview of one retained version. The live document is not
+    /// changed.
+    pub fn preview_version(&self, version: &[u8]) -> Result<HistoryPreview, HistoryStatus> {
+        let unavailable = |reason: String| HistoryStatus::Unavailable { reason };
+        let changes = self
+            .history_changes()
+            .map_err(|error| unavailable(error.to_string()))?;
+        let change = changes
+            .iter()
+            .find(|change| change.version == version)
+            .ok_or_else(|| unavailable("the requested version is not in this history".to_owned()))?;
+        if change.seq + HISTORY_LIMIT as u64 <= changes.len() as u64 {
+            return Err(unavailable(
+                "the requested version is older than the retained history".to_owned(),
+            ));
+        }
+        let decoded = VersionVector::decode(version)
+            .map_err(|error| unavailable(format!("invalid version token: {error}")))?;
+        let frontiers = self.doc.vv_to_frontiers(&decoded);
+        let fork = self
+            .doc
+            .fork_at(&frontiers)
+            .map_err(|error| unavailable(format!("retained version could not be read: {error}")))?;
+        let fork = MathDoc::from_doc(fork);
+        let text = fork.text().to_owned();
+        let mut marks = fork.segment_marks();
+        marks.sort_by(|a, b| (a.0.start, a.0.end, &a.1).cmp(&(b.0.start, b.0.end, &b.1)));
+        let content_digest = content_digest(&text, &marks);
+        Ok(HistoryPreview {
+            seq: change.seq,
+            version: change.version.clone(),
+            owner: change.owner.clone(),
+            timestamp: change.timestamp,
+            text,
+            marks,
+            content_digest,
+        })
+    }
+
+    /// Restore the document to `version` as a new forward commit. The returned
+    /// delta is the single text replacement against the pre-restore text.
+    pub fn restore_version(&mut self, version: &[u8]) -> Result<Option<ByteDelta>, DocError> {
+        let decoded = VersionVector::decode(version)
+            .map_err(|error| DocError::BadVersion(error.to_string()))?;
+        let frontiers = self.doc.vv_to_frontiers(&decoded);
+        let before = self.mirror.clone();
+        self.doc.set_next_commit_origin("history-restore");
+        self.doc.set_next_commit_message("history-restore");
+        self.doc
+            .revert_to(&frontiers)
+            .map_err(|error| DocError::Loro(error.to_string()))?;
+        self.doc.commit();
+        self.mirror = self.text.to_string();
+        self.validate_mirror();
+        let delta = diff_delta(&before, &self.mirror);
+        if delta.is_some() {
+            self.revision += 1;
+        }
+        Ok(delta)
+    }
+
+    fn history_changes(&self) -> Result<Vec<HistoryChange>, DocError> {
+        self.doc.commit();
+        let frontiers = self.doc.oplog_frontiers();
+        let ids: Vec<ID> = frontiers.iter().collect();
+        let mut metas = Vec::new();
+        if !ids.is_empty() {
+            self.doc
+                .travel_change_ancestors(&ids, &mut |meta| {
+                    metas.push(meta);
+                    ControlFlow::Continue(())
+                })
+                .map_err(|error| DocError::Loro(error.to_string()))?;
+        }
+        metas.reverse();
+        let mut version = VersionVector::default();
+        let mut changes = Vec::with_capacity(metas.len());
+        for (index, meta) in metas.into_iter().enumerate() {
+            let last_counter = meta.id.counter + meta.len as i32 - 1;
+            version.set_last(ID {
+                peer: meta.id.peer,
+                counter: last_counter,
+            });
+            changes.push(HistoryChange {
+                seq: index as u64 + 1,
+                version: version.encode(),
+                timestamp: meta.timestamp,
+                owner: meta
+                    .message
+                    .as_ref()
+                    .map(|message| message.to_string())
+                    .unwrap_or_else(|| "local".to_owned()),
+            });
+        }
+        Ok(changes)
+    }
+
     /// Ingest an external disk edit as one prefix/suffix-trimmed byte delta.
     pub fn sync_external_text(&mut self, disk_text: &str) -> Result<Option<ByteDelta>, DocError> {
         let Some(diff) = diff_delta(self.text(), disk_text) else {
@@ -424,7 +551,9 @@ impl MathDoc {
     fn validate_mirror(&self) {}
 }
 
-fn diff_delta(before: &str, after: &str) -> Option<ByteDelta> {
+/// The smallest single replacement that turns `before` into `after`.
+/// Returns `None` when the text is unchanged.
+pub fn diff_delta(before: &str, after: &str) -> Option<ByteDelta> {
     if before == after {
         return None;
     }
@@ -466,6 +595,389 @@ fn byte_to_unicode_range(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 
+/// How many newest oplog commits a history listing retains.
+pub const HISTORY_LIMIT: usize = 30;
+
+/// One oplog commit in the bounded history window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// 1-based index of the commit in the whole oplog.
+    pub seq: u64,
+    /// Opaque version token understood by [`MathDoc::preview_version`] and
+    /// [`MathDoc::restore_version`].
+    pub version: Vec<u8>,
+    /// Unix seconds when the commit was written.
+    pub timestamp: i64,
+    /// The commit origin, or `local` when no origin was recorded.
+    pub owner: String,
+    pub is_current: bool,
+}
+
+/// Why a history preview is unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryStatus {
+    Available,
+    Unavailable { reason: String },
+}
+
+/// Read-only view of one retained oplog version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPreview {
+    pub seq: u64,
+    pub version: Vec<u8>,
+    pub owner: String,
+    pub timestamp: i64,
+    pub text: String,
+    /// Segment marks as `(byte range, key)`, sorted by range.
+    pub marks: Vec<(Range<usize>, String)>,
+    /// Digest of the text plus marks, so a marks-only change is visible.
+    pub content_digest: String,
+}
+
+struct HistoryChange {
+    seq: u64,
+    version: Vec<u8>,
+    timestamp: i64,
+    owner: String,
+}
+
+fn content_digest(text: &str, marks: &[(Range<usize>, String)]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(text.as_bytes());
+    for (range, key) in marks {
+        hasher.update(&(range.start as u64).to_le_bytes());
+        hasher.update(&(range.end as u64).to_le_bytes());
+        hasher.update(key.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Which side of a Zed collaboration session owns the Loro bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeRole {
+    /// The worktree owner. Only the host writes to Loro and the sidecar.
+    Host,
+    /// A remote session peer. Guests never run the bridge on remote buffers.
+    Guest,
+}
+
+/// Where a buffer transaction came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferEditOrigin {
+    /// An edit made in the host's own buffer.
+    Local,
+    /// An edit that reached the host as a Zed operation from this guest
+    /// replica ID.
+    GuestReplica(u16),
+    /// The synthetic buffer edit produced by importing a Loro delta.
+    LoroImport,
+}
+
+impl BufferEditOrigin {
+    pub fn commit_origin(self) -> String {
+        match self {
+            Self::Local => "host-local".to_owned(),
+            Self::GuestReplica(replica_id) => format!("guest-replica-{replica_id}"),
+            Self::LoroImport => "loro-import".to_owned(),
+        }
+    }
+}
+
+/// One buffer transaction to apply to Loro, or one buffer edit produced from
+/// Loro.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferEdit {
+    pub origin: BufferEditOrigin,
+    pub delta: ByteDelta,
+}
+
+/// Result of one bridge operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferBridgeStep {
+    /// The bridge is off or is running on a guest.
+    Inactive,
+    /// A Loro import echo was ignored on the buffer-to-Loro path.
+    EchoIgnored,
+    /// A self-emitted or no-op Loro delta was ignored.
+    ImportIgnored,
+    /// A buffer transaction was committed into Loro.
+    Committed {
+        origin: BufferEditOrigin,
+        delta: ByteDelta,
+        version: Vec<u8>,
+    },
+    /// One incoming Loro delta became one host buffer transaction.
+    Imported {
+        edit: BufferEdit,
+        version: Vec<u8>,
+    },
+}
+
+enum SidecarLocation {
+    AppData {
+        data_dir: PathBuf,
+        document_path: PathBuf,
+    },
+    Vault {
+        vault_root: PathBuf,
+        relative_path: PathBuf,
+    },
+}
+
+/// Host-only bridge between a live Zed buffer and Loro.
+///
+/// Echo suppression is two-way: buffer transactions tagged [`BufferEditOrigin::LoroImport`]
+/// are ignored before touching Loro, and self-emitted deltas are ignored before
+/// touching the buffer. Committing buffer transactions uses the editing
+/// replica's ID as the Loro origin tag.
+pub struct BufferBridge {
+    role: BridgeRole,
+    sidecar: Option<SidecarLocation>,
+    doc: Option<MathDoc>,
+    external_edit: Option<ByteDelta>,
+    self_emitted: Vec<Vec<u8>>,
+}
+
+impl BufferBridge {
+    /// Open the bridge for one document. Guests and `off` mode touch neither
+    /// the sidecar nor the document.
+    pub fn open(
+        role: BridgeRole,
+        sync_enabled: bool,
+        data_dir: &Path,
+        document_path: &Path,
+        disk_text: &str,
+    ) -> Result<Self, DocError> {
+        if role != BridgeRole::Host || !sync_enabled {
+            return Ok(Self {
+                role,
+                sidecar: None,
+                doc: None,
+                external_edit: None,
+                self_emitted: Vec::new(),
+            });
+        }
+        let session = open_sidecar_document(data_dir, document_path, disk_text)?;
+        Ok(Self {
+            role,
+            sidecar: Some(SidecarLocation::AppData {
+                data_dir: data_dir.to_path_buf(),
+                document_path: document_path.to_path_buf(),
+            }),
+            doc: Some(session.doc),
+            external_edit: session.external_edit,
+            self_emitted: Vec::new(),
+        })
+    }
+
+    /// Open the bridge with the Phase 2 vault sidecar under
+    /// `<vault_root>/.suzuri/loro/`. Guests and `off` mode touch neither the
+    /// sidecar nor the document.
+    pub fn open_vault(
+        role: BridgeRole,
+        sync_enabled: bool,
+        vault_root: &Path,
+        relative_path: &Path,
+        disk_text: &str,
+    ) -> Result<Self, DocError> {
+        if role != BridgeRole::Host || !sync_enabled {
+            return Ok(Self {
+                role,
+                sidecar: None,
+                doc: None,
+                external_edit: None,
+                self_emitted: Vec::new(),
+            });
+        }
+        let session = open_vault_sidecar_document(vault_root, relative_path, disk_text)?;
+        Ok(Self {
+            role,
+            sidecar: Some(SidecarLocation::Vault {
+                vault_root: vault_root.to_path_buf(),
+                relative_path: relative_path.to_path_buf(),
+            }),
+            doc: Some(session.doc),
+            external_edit: session.external_edit,
+            self_emitted: Vec::new(),
+        })
+    }
+
+    pub fn role(&self) -> BridgeRole {
+        self.role
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.doc.is_some()
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        self.doc.as_ref().map(MathDoc::text)
+    }
+
+    pub fn external_edit(&self) -> Option<&ByteDelta> {
+        self.external_edit.as_ref()
+    }
+
+    fn save(&self) -> Result<(), DocError> {
+        let Some(location) = &self.sidecar else {
+            return Ok(());
+        };
+        let Some(doc) = &self.doc else {
+            return Ok(());
+        };
+        match location {
+            SidecarLocation::AppData {
+                data_dir,
+                document_path,
+            } => {
+                save_sidecar(data_dir, document_path, doc)?;
+            }
+            SidecarLocation::Vault {
+                vault_root,
+                relative_path,
+            } => {
+                save_vault_sidecar(vault_root, relative_path, doc)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remember_export(&mut self, bytes: &[u8]) {
+        const MAX_SELF_DELTAS: usize = 32;
+        self.self_emitted.push(bytes.to_vec());
+        if self.self_emitted.len() > MAX_SELF_DELTAS {
+            self.self_emitted.remove(0);
+        }
+    }
+
+    fn take_self_emitted(&mut self, delta: &[u8]) -> bool {
+        match self
+            .self_emitted
+            .iter()
+            .position(|candidate| candidate.as_slice() == delta)
+        {
+            Some(index) => {
+                self.self_emitted.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Apply one buffer transaction to Loro on the host. The editing replica
+    /// becomes the commit origin; a Loro import echo is ignored.
+    pub fn apply_buffer_edit(&mut self, edit: BufferEdit) -> Result<BufferBridgeStep, DocError> {
+        if !self.is_active() {
+            return Ok(BufferBridgeStep::Inactive);
+        }
+        if edit.origin == BufferEditOrigin::LoroImport {
+            return Ok(BufferBridgeStep::EchoIgnored);
+        }
+        let origin = edit.origin;
+        let Some(doc) = self.doc.as_mut() else {
+            return Ok(BufferBridgeStep::Inactive);
+        };
+        doc.replace(edit.delta.range.clone(), &edit.delta.inserted)?;
+        doc.commit_with_origin(&origin.commit_origin());
+        let version = doc.version_vector();
+        self.save()?;
+        Ok(BufferBridgeStep::Committed {
+            origin,
+            delta: edit.delta,
+            version,
+        })
+    }
+
+    /// Import one Loro delta on the host. A self-emitted or no-op delta is
+    /// ignored; otherwise it returns exactly one buffer transaction.
+    pub fn import_loro_delta(&mut self, delta: &[u8]) -> Result<BufferBridgeStep, DocError> {
+        if !self.is_active() {
+            return Ok(BufferBridgeStep::Inactive);
+        }
+        if self.take_self_emitted(delta) {
+            return Ok(BufferBridgeStep::ImportIgnored);
+        }
+        let Some(doc) = self.doc.as_mut() else {
+            return Ok(BufferBridgeStep::Inactive);
+        };
+        let before = doc.text().to_owned();
+        doc.import_delta(delta)?;
+        let after = doc.text().to_owned();
+        let Some(diff) = diff_delta(&before, &after) else {
+            return Ok(BufferBridgeStep::ImportIgnored);
+        };
+        let version = doc.version_vector();
+        self.save()?;
+        Ok(BufferBridgeStep::Imported {
+            edit: BufferEdit {
+                origin: BufferEditOrigin::LoroImport,
+                delta: diff,
+            },
+            version,
+        })
+    }
+
+    /// List the retained oplog commits of this document, oldest first.
+    pub fn history(&self) -> Result<Vec<HistoryEntry>, DocError> {
+        match self.doc.as_ref() {
+            Some(doc) => doc.history(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Read-only preview of one retained version.
+    pub fn preview_version(&self, version: &[u8]) -> Result<HistoryPreview, HistoryStatus> {
+        match self.doc.as_ref() {
+            Some(doc) => doc.preview_version(version),
+            None => Err(HistoryStatus::Unavailable {
+                reason: "mathed sync is inactive".to_owned(),
+            }),
+        }
+    }
+
+    /// Restore the host document to `version` as a new forward commit and
+    /// save the sidecar. Returns the one buffer replacement to apply.
+    pub fn restore_version(&mut self, version: &[u8]) -> Result<Option<ByteDelta>, DocError> {
+        if !self.is_active() {
+            return Ok(None);
+        }
+        let Some(doc) = self.doc.as_mut() else {
+            return Ok(None);
+        };
+        let delta = doc.restore_version(version)?;
+        if delta.is_none() {
+            return Ok(None);
+        }
+        self.save()?;
+        Ok(delta)
+    }
+
+    /// Export operations since `version` and remember the bytes so an echo of
+    /// this export is ignored.
+    pub fn export_delta_since(
+        &mut self,
+        version: &[u8],
+    ) -> Result<Option<Vec<u8>>, DocError> {
+        let Some(doc) = self.doc.as_ref() else {
+            return Ok(None);
+        };
+        let bytes = doc.export_delta_since(version)?;
+        self.remember_export(&bytes);
+        Ok(Some(bytes))
+    }
+
+    /// Export every operation and remember the bytes so an echo is ignored.
+    pub fn export_delta(&mut self) -> Result<Option<Vec<u8>>, DocError> {
+        let Some(doc) = self.doc.as_ref() else {
+            return Ok(None);
+        };
+        let bytes = doc.export_delta()?;
+        self.remember_export(&bytes);
+        Ok(Some(bytes))
+    }
+}
+
 /// `<data_dir>/mathed/loro/<blake3(path)>.loro`.
 pub fn sidecar_path(data_dir: &Path, document_path: &Path) -> PathBuf {
     let hash = blake3::hash(document_path.as_os_str().as_encoded_bytes());
@@ -475,12 +987,18 @@ pub fn sidecar_path(data_dir: &Path, document_path: &Path) -> PathBuf {
         .join(format!("{}.loro", hash.to_hex()))
 }
 
-pub fn save_sidecar(
-    data_dir: &Path,
-    document_path: &Path,
-    doc: &MathDoc,
-) -> Result<PathBuf, DocError> {
-    let path = sidecar_path(data_dir, document_path);
+/// Phase 2 vault sidecar: `<vault_root>/.suzuri/loro/<blake3(relative_path)>.loro`.
+/// The hash uses the vault-relative path so the sidecar stays valid when the
+/// vault moves to another checkout.
+pub fn vault_sidecar_path(vault_root: &Path, relative_path: &Path) -> PathBuf {
+    let hash = blake3::hash(relative_path.as_os_str().as_encoded_bytes());
+    vault_root
+        .join(".suzuri")
+        .join("loro")
+        .join(format!("{}.loro", hash.to_hex()))
+}
+
+fn save_snapshot_at(path: &Path, doc: &MathDoc) -> Result<(), DocError> {
     let parent = path
         .parent()
         .ok_or_else(|| DocError::Io(format!("no parent directory for {}", path.display())))?;
@@ -490,14 +1008,13 @@ pub fn save_sidecar(
     let temporary = path.with_extension("loro.tmp");
     std::fs::write(&temporary, bytes)
         .map_err(|error| DocError::Io(format!("{}: {error}", temporary.display())))?;
-    std::fs::rename(&temporary, &path)
+    std::fs::rename(&temporary, path)
         .map_err(|error| DocError::Io(format!("{}: {error}", path.display())))?;
-    Ok(path)
+    Ok(())
 }
 
-pub fn load_sidecar(data_dir: &Path, document_path: &Path) -> Result<Option<MathDoc>, DocError> {
-    let path = sidecar_path(data_dir, document_path);
-    let bytes = match std::fs::read(&path) {
+fn load_snapshot_at(path: &Path) -> Result<Option<MathDoc>, DocError> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(DocError::Io(format!("{}: {error}", path.display()))),
@@ -509,6 +1026,72 @@ pub fn load_sidecar(data_dir: &Path, document_path: &Path) -> Result<Option<Math
         }
         Err(error) => Err(error),
     }
+}
+
+pub fn save_sidecar(
+    data_dir: &Path,
+    document_path: &Path,
+    doc: &MathDoc,
+) -> Result<PathBuf, DocError> {
+    let path = sidecar_path(data_dir, document_path);
+    save_snapshot_at(&path, doc)?;
+    Ok(path)
+}
+
+pub fn load_sidecar(data_dir: &Path, document_path: &Path) -> Result<Option<MathDoc>, DocError> {
+    load_snapshot_at(&sidecar_path(data_dir, document_path))
+}
+
+/// Find the vault root of `document_path` by walking its ancestors. A vault is
+/// a directory that contains `.suzuri` or `.git`.
+pub fn find_vault_root(document_path: &Path) -> Option<PathBuf> {
+    let parent = document_path.parent()?;
+    parent.ancestors().find_map(|ancestor| {
+        let suzuri = ancestor.join(".suzuri").is_dir();
+        let git = ancestor.join(".git").exists();
+        (suzuri || git).then(|| ancestor.to_path_buf())
+    })
+}
+
+pub fn save_vault_sidecar(
+    vault_root: &Path,
+    relative_path: &Path,
+    doc: &MathDoc,
+) -> Result<PathBuf, DocError> {
+    let path = vault_sidecar_path(vault_root, relative_path);
+    save_snapshot_at(&path, doc)?;
+    Ok(path)
+}
+
+pub fn load_vault_sidecar(
+    vault_root: &Path,
+    relative_path: &Path,
+) -> Result<Option<MathDoc>, DocError> {
+    load_snapshot_at(&vault_sidecar_path(vault_root, relative_path))
+}
+
+/// Merge two Loro histories that share a common ancestor. Importing one
+/// snapshot into the other keeps both histories and converges the text.
+pub fn merge_histories(ours: &[u8], theirs: &[u8]) -> Result<MathDoc, DocError> {
+    let mut merged = MathDoc::from_snapshot(ours)?;
+    merged.import_delta(theirs)?;
+    Ok(merged)
+}
+
+/// Three-way merge for the git merge driver. Both side edits are applied to
+/// the same base snapshot so they become concurrent Loro operations and
+/// combine without a conflict when they touch different bytes.
+pub fn merge_three_way(base: &str, ours: &str, theirs: &str) -> Result<MathDoc, DocError> {
+    let base_doc = MathDoc::with_text(base)?;
+    let base_snapshot = base_doc.snapshot()?;
+    let mut ours_doc = MathDoc::from_snapshot(&base_snapshot)?;
+    ours_doc.sync_external_text(ours)?;
+    let mut theirs_doc = MathDoc::from_snapshot(&base_snapshot)?;
+    theirs_doc.sync_external_text(theirs)?;
+    let mut merged = MathDoc::from_snapshot(&base_snapshot)?;
+    merged.import_delta(&theirs_doc.export_delta()?)?;
+    merged.import_delta(&ours_doc.export_delta()?)?;
+    Ok(merged)
 }
 
 pub struct SidecarSession {
@@ -531,6 +1114,24 @@ pub fn open_sidecar_document(
         None => (MathDoc::with_text(disk_text)?, None),
     };
     save_sidecar(data_dir, document_path, &doc)?;
+    Ok(SidecarSession { doc, external_edit })
+}
+
+/// Open from the vault sidecar, or create one from `disk_text`, and save it
+/// back under `<vault_root>/.suzuri/loro/`.
+pub fn open_vault_sidecar_document(
+    vault_root: &Path,
+    relative_path: &Path,
+    disk_text: &str,
+) -> Result<SidecarSession, DocError> {
+    let (doc, external_edit) = match load_vault_sidecar(vault_root, relative_path)? {
+        Some(mut doc) => {
+            let external_edit = doc.sync_external_text(disk_text)?;
+            (doc, external_edit)
+        }
+        None => (MathDoc::with_text(disk_text)?, None),
+    };
+    save_vault_sidecar(vault_root, relative_path, &doc)?;
     Ok(SidecarSession { doc, external_edit })
 }
 
@@ -1413,5 +2014,545 @@ mod sidecar_tests {
         assert_eq!(doc.text(), "a 🙏 b");
         assert_eq!(delta.range, 2..6);
         assert_eq!(delta.inserted, "🙏");
+    }
+
+    #[test]
+    fn vault_sidecar_path_uses_vault_relative_path() {
+        let root = Path::new("/vault");
+        let relative = Path::new("notes/math.md");
+        let path = vault_sidecar_path(root, relative);
+        assert_eq!(path, vault_sidecar_path(root, relative));
+        assert!(path.starts_with(root.join(".suzuri").join("loro")));
+        assert_eq!(path.extension().and_then(|value| value.to_str()), Some("loro"));
+        assert_ne!(
+            path,
+            vault_sidecar_path(root, Path::new("notes/other.md"))
+        );
+    }
+
+    #[test]
+    fn vault_sidecar_round_trip() {
+        let dir = scratch_dir("vault");
+        let relative = Path::new("notes/math.md");
+        let doc = MathDoc::with_text("alpha").expect("doc");
+        let path = save_vault_sidecar(&dir, relative, &doc).expect("save");
+        assert!(path.is_file());
+        let loaded = load_vault_sidecar(&dir, relative)
+            .expect("load")
+            .expect("sidecar exists");
+        assert_eq!(loaded.text(), "alpha");
+        assert!(
+            load_vault_sidecar(&dir, Path::new("notes/missing.md"))
+                .expect("missing")
+                .is_none()
+        );
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+
+    #[test]
+    fn find_vault_root_walks_up_to_git_or_suzuri() {
+        let dir = scratch_dir("find-vault");
+        let root = dir.join("vault");
+        let note = root.join("notes/math.md");
+        std::fs::create_dir_all(note.parent().expect("notes dir")).expect("create notes");
+        assert!(find_vault_root(&note).is_none());
+
+        std::fs::create_dir_all(root.join(".git")).expect("create .git");
+        assert_eq!(find_vault_root(&note), Some(root.clone()));
+
+        std::fs::remove_dir_all(root.join(".git")).expect("remove .git");
+        std::fs::create_dir_all(root.join(".suzuri")).expect("create .suzuri");
+        assert_eq!(find_vault_root(&note), Some(root));
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+
+    #[test]
+    fn vault_bridge_writes_under_vault() {
+        let dir = scratch_dir("vault-bridge");
+        let vault_root = dir.join("vault");
+        std::fs::create_dir_all(vault_root.join(".suzuri")).expect("create .suzuri");
+        let relative = Path::new("notes/math.md");
+        let mut bridge = BufferBridge::open_vault(
+            BridgeRole::Host,
+            true,
+            &vault_root,
+            relative,
+            "alpha",
+        )
+        .expect("open vault bridge");
+        bridge
+            .apply_buffer_edit(BufferEdit {
+                origin: BufferEditOrigin::Local,
+                delta: ByteDelta {
+                    range: 5..5,
+                    inserted: " beta".to_owned(),
+                },
+            })
+            .expect("commit edit");
+        let stored = load_vault_sidecar(&vault_root, relative)
+            .expect("load vault sidecar")
+            .expect("vault sidecar exists");
+        assert_eq!(stored.text(), "alpha beta");
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+
+    #[test]
+    fn three_way_merge_combines_disjoint_edits() {
+        let merged = merge_three_way("alpha beta gamma", "ALPHA beta gamma", "alpha beta GAMMA")
+            .expect("merge");
+        assert_eq!(merged.text(), "ALPHA beta GAMMA");
+    }
+
+    #[test]
+    fn merge_histories_keeps_both_branch_operations() {
+        let base = MathDoc::with_text("one two three").expect("base");
+        let base_snapshot = base.snapshot().expect("snapshot");
+        let mut ours = MathDoc::from_snapshot(&base_snapshot).expect("ours");
+        ours.replace(0..3, "ONE").expect("ours edit");
+        ours.commit();
+        let mut theirs = MathDoc::from_snapshot(&base_snapshot).expect("theirs");
+        theirs.replace(8..13, "THREE").expect("theirs edit");
+        theirs.commit();
+        let merged = merge_histories(
+            &ours.snapshot().expect("ours snapshot"),
+            &theirs.snapshot().expect("theirs snapshot"),
+        )
+        .expect("merge");
+        assert_eq!(merged.text(), "ONE two THREE");
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "suzuri_mathed_bridge_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn host_bridge_attributes_guest_replica_origin() {
+        let dir = scratch_dir("origin");
+        let data_dir = dir.join("data");
+        let document = dir.join("note.md");
+        let mut bridge = BufferBridge::open(BridgeRole::Host, true, &data_dir, &document, "base")
+            .expect("open bridge");
+        assert!(bridge.is_active());
+        assert_eq!(bridge.role(), BridgeRole::Host);
+
+        let origins = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&origins);
+        let _subscription = bridge
+            .doc
+            .as_ref()
+            .expect("doc")
+            .doc
+            .subscribe_root(Arc::new(move |event| {
+                captured
+                    .lock()
+                    .expect("origins lock")
+                    .push(event.origin.to_string());
+            }));
+
+        let step = bridge
+            .apply_buffer_edit(BufferEdit {
+                origin: BufferEditOrigin::GuestReplica(7),
+                delta: ByteDelta {
+                    range: 4..4,
+                    inserted: "!".to_owned(),
+                },
+            })
+            .expect("apply guest edit");
+        assert!(matches!(
+            step,
+            BufferBridgeStep::Committed {
+                origin: BufferEditOrigin::GuestReplica(7),
+                ..
+            }
+        ));
+        assert_eq!(bridge.text(), Some("base!"));
+        assert!(
+            origins
+                .lock()
+                .expect("origins lock")
+                .iter()
+                .any(|origin| origin == "guest-replica-7"),
+            "guest replica ID must be the Loro commit origin"
+        );
+
+        let stored = load_sidecar(&data_dir, &document)
+            .expect("load sidecar")
+            .expect("sidecar exists");
+        assert_eq!(stored.text(), "base!");
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+
+    #[test]
+    fn guest_bridge_never_writes_sidecar() {
+        let dir = scratch_dir("guest");
+        let data_dir = dir.join("data");
+        let document = dir.join("note.md");
+        let mut bridge =
+            BufferBridge::open(BridgeRole::Guest, true, &data_dir, &document, "base")
+                .expect("open guest bridge");
+        assert!(!bridge.is_active());
+        assert_eq!(bridge.role(), BridgeRole::Guest);
+        assert!(!sidecar_path(&data_dir, &document).exists());
+
+        let step = bridge
+            .apply_buffer_edit(BufferEdit {
+                origin: BufferEditOrigin::Local,
+                delta: ByteDelta {
+                    range: 4..4,
+                    inserted: "!".to_owned(),
+                },
+            })
+            .expect("guest edit");
+        assert_eq!(step, BufferBridgeStep::Inactive);
+        assert!(bridge.export_delta().expect("export").is_none());
+        assert!(!sidecar_path(&data_dir, &document).exists());
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+
+    #[test]
+    fn off_mode_writes_no_sidecar() {
+        let dir = scratch_dir("off");
+        let data_dir = dir.join("data");
+        let document = dir.join("note.md");
+        let mut bridge = BufferBridge::open(BridgeRole::Host, false, &data_dir, &document, "base")
+            .expect("open disabled bridge");
+        assert!(!bridge.is_active());
+        let step = bridge
+            .apply_buffer_edit(BufferEdit {
+                origin: BufferEditOrigin::Local,
+                delta: ByteDelta {
+                    range: 4..4,
+                    inserted: "!".to_owned(),
+                },
+            })
+            .expect("disabled edit");
+        assert_eq!(step, BufferBridgeStep::Inactive);
+        assert!(!sidecar_path(&data_dir, &document).exists());
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+
+    #[test]
+    fn loro_import_echo_is_ignored_on_buffer_to_loro_path() {
+        let dir = scratch_dir("buffer_echo");
+        let data_dir = dir.join("data");
+        let document = dir.join("note.md");
+        let mut bridge = BufferBridge::open(BridgeRole::Host, true, &data_dir, &document, "alpha")
+            .expect("open bridge");
+        let revision = bridge.doc.as_ref().expect("doc").revision();
+        let step = bridge
+            .apply_buffer_edit(BufferEdit {
+                origin: BufferEditOrigin::LoroImport,
+                delta: ByteDelta {
+                    range: 5..5,
+                    inserted: "!".to_owned(),
+                },
+            })
+            .expect("echo edit");
+        assert_eq!(step, BufferBridgeStep::EchoIgnored);
+        let doc = bridge.doc.as_ref().expect("doc");
+        assert_eq!(doc.text(), "alpha");
+        assert_eq!(doc.revision(), revision);
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+
+    #[test]
+    fn incoming_delta_is_one_buffer_edit_and_self_delta_is_ignored() {
+        let dir = scratch_dir("import");
+        let data_dir = dir.join("data");
+        let document = dir.join("note.md");
+        let mut bridge = BufferBridge::open(BridgeRole::Host, true, &data_dir, &document, "shared")
+            .expect("open bridge");
+        let seed = bridge
+            .export_delta()
+            .expect("export seed")
+            .expect("active export");
+        let mut remote = MathDoc::new();
+        remote.import_delta(&seed).expect("remote seed");
+        remote.insert(6, " + remote").expect("remote edit");
+        let remote_delta = remote.export_delta().expect("remote export");
+
+        let step = bridge
+            .import_loro_delta(&remote_delta)
+            .expect("import remote delta");
+        let (edit, _version) = match step {
+            BufferBridgeStep::Imported { edit, version } => (edit, version),
+            other => panic!("expected one buffer edit, got {other:?}"),
+        };
+        assert_eq!(edit.origin, BufferEditOrigin::LoroImport);
+        assert_eq!(edit.delta.range, 6..6);
+        assert_eq!(edit.delta.inserted, " + remote");
+        assert_eq!(bridge.text(), Some("shared + remote"));
+        let stored = load_sidecar(&data_dir, &document)
+            .expect("load sidecar")
+            .expect("sidecar exists");
+        assert_eq!(stored.text(), "shared + remote");
+
+        let echoed = bridge.import_loro_delta(&remote_delta).expect("re-import");
+        assert_eq!(echoed, BufferBridgeStep::ImportIgnored);
+
+        let applied = bridge
+            .apply_buffer_edit(edit)
+            .expect("apply imported edit as echo");
+        assert_eq!(applied, BufferBridgeStep::EchoIgnored);
+        assert_eq!(bridge.text(), Some("shared + remote"));
+
+        let self_delta = bridge
+            .export_delta()
+            .expect("export self")
+            .expect("active export");
+        let self_import = bridge
+            .import_loro_delta(&self_delta)
+            .expect("import self delta");
+        assert_eq!(self_import, BufferBridgeStep::ImportIgnored);
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+
+    #[test]
+    fn bridge_history_restores_sidecar_and_returns_one_edit() {
+        let dir = scratch_dir("history");
+        let data_dir = dir.join("data");
+        let document = dir.join("note.md");
+        let mut bridge = BufferBridge::open(BridgeRole::Host, true, &data_dir, &document, "base")
+            .expect("open bridge");
+        bridge
+            .apply_buffer_edit(BufferEdit {
+                origin: BufferEditOrigin::Local,
+                delta: ByteDelta {
+                    range: 4..4,
+                    inserted: "!".to_owned(),
+                },
+            })
+            .expect("commit edit");
+        let history = bridge.history().expect("history");
+        assert_eq!(history.len(), 2);
+        let first = history[0].version.clone();
+
+        let preview = bridge.preview_version(&first).expect("preview first");
+        assert_eq!(preview.text, "base");
+        assert_eq!(bridge.text(), Some("base!"));
+
+        let restored = bridge
+            .restore_version(&first)
+            .expect("restore")
+            .expect("restore delta");
+        assert_eq!(restored.range, 4..5);
+        assert_eq!(restored.inserted, "");
+        assert_eq!(bridge.text(), Some("base"));
+        let stored = load_sidecar(&data_dir, &document)
+            .expect("load sidecar")
+            .expect("sidecar exists");
+        assert_eq!(stored.text(), "base");
+        let history = bridge.history().expect("history after restore");
+        let last = history.last().expect("latest commit");
+        assert_eq!(last.owner, "history-restore");
+        assert!(last.is_current);
+
+        let mut inactive =
+            BufferBridge::open(BridgeRole::Host, false, &data_dir, &document, "base")
+                .expect("open disabled bridge");
+        assert!(inactive.history().expect("inactive history").is_empty());
+        assert!(matches!(
+            inactive.preview_version(&first),
+            Err(HistoryStatus::Unavailable { .. })
+        ));
+        assert!(inactive.restore_version(&first).expect("inactive restore").is_none());
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn history_lists_commits_and_preview_is_read_only() {
+        let mut doc = MathDoc::with_text("one").expect("doc");
+        doc.insert(3, " two").expect("insert");
+        doc.commit_with_origin("host-local");
+        doc.insert(7, " three").expect("insert");
+        doc.commit_with_origin("guest-replica-7");
+
+        let history = doc.history().expect("history");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].seq, 1);
+        assert_eq!(history[0].owner, "local");
+        assert_eq!(history[1].owner, "host-local");
+        assert_eq!(history[2].owner, "guest-replica-7");
+        assert!(history[2].is_current);
+        assert!(!history[0].is_current);
+
+        let preview = doc
+            .preview_version(&history[0].version)
+            .expect("preview oldest");
+        assert_eq!(preview.seq, 1);
+        assert_eq!(preview.text, "one");
+        assert_eq!(doc.text(), "one two three", "preview must not touch the live doc");
+        assert_eq!(
+            preview.version.as_slice(),
+            history[0].version.as_slice()
+        );
+
+        assert!(matches!(
+            doc.preview_version(b"not a version vector"),
+            Err(HistoryStatus::Unavailable { .. })
+        ));
+        let other = MathDoc::with_text("other").expect("other");
+        let other_history = other.history().expect("other history");
+        assert!(matches!(
+            doc.preview_version(&other_history[0].version),
+            Err(HistoryStatus::Unavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn restore_version_is_a_forward_commit_and_keeps_history() {
+        let mut doc = MathDoc::with_text("a").expect("doc");
+        doc.insert(1, " b").expect("insert");
+        doc.commit_with_origin("host-local");
+        let target = doc.history().expect("history")[1].version.clone();
+        doc.insert(3, " c").expect("insert");
+        doc.commit_with_origin("host-local");
+        assert_eq!(doc.text(), "a b c");
+
+        let delta = doc
+            .restore_version(&target)
+            .expect("restore")
+            .expect("delta");
+        assert_eq!(delta.range, 3..5);
+        assert_eq!(delta.inserted, "");
+        assert_eq!(doc.text(), "a b");
+
+        let history = doc.history().expect("history after restore");
+        assert_eq!(history.len(), 4);
+        assert_eq!(history.last().expect("last").owner, "history-restore");
+        assert!(history.last().expect("last").is_current);
+        let after_restore_text = doc
+            .preview_version(&history[2].version)
+            .expect("old newer version stays previewable");
+        assert_eq!(after_restore_text.text, "a b c");
+
+        let current = doc.version_vector();
+        assert!(doc.restore_version(&current).expect("no-op restore").is_none());
+        assert_eq!(doc.text(), "a b");
+        assert_eq!(doc.history().expect("history after no-op").len(), 4);
+    }
+
+    #[test]
+    fn marks_only_change_is_visible_in_preview_digest() {
+        let mut doc = MathDoc::with_text("hello").expect("doc");
+        let before = doc.history().expect("history")[0].version.clone();
+        let before_digest = doc
+            .preview_version(&before)
+            .expect("preview before")
+            .content_digest;
+
+        doc.mark_segment(0..5, "prop:bold", "v").expect("mark");
+        doc.commit_with_origin("host-local");
+        let after = doc.history().expect("history")[1].version.clone();
+        let preview = doc.preview_version(&after).expect("preview after");
+        assert_eq!(preview.text, "hello");
+        assert_eq!(preview.marks, vec![(0..5, "prop:bold".to_owned())]);
+        assert_ne!(preview.content_digest, before_digest);
+    }
+
+    #[test]
+    fn history_window_keeps_newest_commits_and_hides_older() {
+        let mut doc = MathDoc::with_text("0").expect("doc");
+        let oldest = doc.history().expect("history")[0].version.clone();
+        for index in 1..=HISTORY_LIMIT {
+            doc.insert(doc.len(), &index.to_string()).expect("insert");
+            doc.commit();
+        }
+        let history = doc.history().expect("history");
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history[0].seq, 2);
+        assert!(history.last().expect("last").is_current);
+        assert!(matches!(
+            doc.preview_version(&oldest),
+            Err(HistoryStatus::Unavailable { .. })
+        ));
+    }
+}
+
+#[cfg(test)]
+mod emthin_wire_tests {
+    use super::*;
+
+    const TAG_DELTA: u8 = 2;
+    const TAG_PRESENCE: u8 = 4;
+
+    fn encode_frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let length = body.len() + 1;
+        let mut frame = Vec::with_capacity(4 + length);
+        frame.extend_from_slice(&(length as u32).to_be_bytes());
+        frame.push(tag);
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    fn decode_frame(frame: &[u8]) -> (u8, &[u8]) {
+        assert!(frame.len() >= 5, "frame too short");
+        let length = u32::from_be_bytes(frame[..4].try_into().expect("length bytes")) as usize;
+        assert_eq!(length + 4, frame.len(), "frame length must match body");
+        (frame[4], &frame[5..])
+    }
+
+    #[test]
+    fn emthin_collab_delta_frame_carries_this_delta() {
+        let mut source = MathDoc::with_text("shared").expect("source");
+        let base = source.version_vector();
+        let mut peer = MathDoc::new();
+        peer.import_delta(&source.export_delta().expect("seed"))
+            .expect("seed import");
+        source.insert(6, " + delta").expect("source edit");
+        let delta = source
+            .export_delta_since(&base)
+            .expect("delta since base");
+
+        let mut body = Vec::with_capacity(8 + delta.len());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&delta);
+        let frame = encode_frame(TAG_DELTA, &body);
+        let (tag, decoded_body) = decode_frame(&frame);
+        assert_eq!(tag, TAG_DELTA);
+        assert!(decoded_body.len() >= 8);
+        let seq = u64::from_be_bytes(decoded_body[..8].try_into().expect("seq bytes"));
+        assert_eq!(seq, 1);
+        peer.import_delta(&decoded_body[8..])
+            .expect("emthin delta import");
+        assert_eq!(peer.text(), source.text());
+    }
+
+    #[test]
+    fn emthin_collab_presence_frame_carries_this_presence_blob() {
+        let alice = PresenceStore::new("peer-a", "Alice", 60_000);
+        alice.set_cursor(Some(9));
+        let blob = alice.encode();
+        let frame = encode_frame(TAG_PRESENCE, &blob);
+        let (tag, decoded_body) = decode_frame(&frame);
+        assert_eq!(tag, TAG_PRESENCE);
+        assert_eq!(decoded_body, blob.as_slice());
+
+        let bob = PresenceStore::new("peer-b", "Bob", 60_000);
+        bob.apply(decoded_body).expect("presence apply");
+        let peers = bob.peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].peer, "peer-a");
+        assert_eq!(peers[0].name, "Alice");
+        assert_eq!(peers[0].cursor, Some(9));
     }
 }

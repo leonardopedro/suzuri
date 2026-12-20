@@ -17,6 +17,11 @@ name = "mathed-preview"
 path = "src/mathed_preview.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "mathed-merge"
+path = "src/mathed_merge.rs"
+required-features = ["mathed-sync"]
+
 [features]
 cli = ["dep:citations", "dep:math_render", "dep:resvg", "dep:usvg"]
 mathed-sync = ["dep:blake3", "dep:loro", "dep:serde"]

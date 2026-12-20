@@ -1714,6 +1714,8 @@ pub enum LoroSyncMode {
     Off,
     /// Keep a Loro sidecar under the app data directory.
     On,
+    /// Keep a Loro sidecar in the vault under `.suzuri/loro/`.
+    Vault,
 }
 
 /// How ASCII math runs complete inside math fences.

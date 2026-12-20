@@ -324,36 +324,52 @@ jobs:
     needs: check-version
     runs-on: ubuntu-latest
     # A release build of the whole editor for a new target. Hosted runners have
-    # twice the disk of a laptop but not twice the patience.
+    # twice the disk of a laptop but not twice the patience. The image digest
+    # pins the Android SDK 36, build-tools 36.0.0 and NDK 27.3.13750724 so a
+    # release does not change when the runner image updates.
+    container:
+      image: ghcr.io/cirruslabs/android-sdk:36-ndk@sha256:dea0b3ff418657460823682cdc0e1b8af63596645f13f816be2838f7ba41b3cd
     timeout-minutes: 350
     env:
       # Nothing consumes Android symbols, and they are most of what a debug
       # build adds to the library.
-      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      ANDROID_NDK_HOME: /opt/android-sdk-linux/ndk/27.3.13750724
+      ANDROID_BUILD_TOOLS: "36.0.0"
     steps:
       - uses: actions/checkout@v5
 
-      - name: Free disk space
+      - name: Install host build dependencies and Rust
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
+          ./script/linux
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-linux-android
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      # The runner image ships the SDK and several NDKs; the newest NDK is the
-      # one whose clang wrappers match the platform the manifest targets.
+      # The pinned image supplies the SDK and NDK; the job still checks both so
+      # a digest typo fails before the long Rust build starts.
       - name: Configure the Android toolchain
         run: |
-          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          ndk="${ANDROID_NDK_HOME:-}"
           if [ -z "${ndk}" ] || [ ! -d "${ndk}" ]; then
-            echo "::error::No Android NDK on this runner image."
+            echo "::error::No Android NDK at ${ndk:-<unset>} in the build container."
             exit 1
           fi
           bin="${ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          workspace="$PWD"
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
           {
             echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${bin}/aarch64-linux-android26-clang"
             echo "CC_aarch64_linux_android=${bin}/aarch64-linux-android26-clang"
             echo "CXX_aarch64_linux_android=${bin}/aarch64-linux-android26-clang++"
             echo "AR_aarch64_linux_android=${bin}/llvm-ar"
             echo "NDK_LLVM_STRIP=${bin}/llvm-strip"
+            echo "CFLAGS_aarch64_linux_android=-ffile-prefix-map=${workspace}=/src -ffile-prefix-map=${cargo_home}=/cargo"
+            echo "CXXFLAGS_aarch64_linux_android=-ffile-prefix-map=${workspace}=/src -ffile-prefix-map=${cargo_home}=/cargo"
+            echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)"
+            echo "RUSTFLAGS=-C symbol-mangling-version=v0 --cfg tokio_unstable -C link-arg=-Wl,--icf=all --remap-path-prefix=${workspace}=/src --remap-path-prefix=${cargo_home}=/cargo --remap-path-prefix=${rustup_home}=/rustup"
           } >> "$GITHUB_ENV"
           echo "Using NDK at ${ndk}"
 
@@ -362,7 +378,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: bundle-android
+          key: bundle-android-container
           cache-on-failure: true
 
       # Cargo replaces the rustflags from .cargo/config.toml with RUSTFLAGS
@@ -377,10 +393,29 @@ jobs:
           # unwind tables and landing pads are pure weight. Aborting on panic
           # drops them, along with the landing-pad code they anchor.
           CARGO_PROFILE_RELEASE_PANIC: abort
-          RUSTFLAGS: >-
-            -C symbol-mangling-version=v0 --cfg tokio_unstable
-            -C link-arg=-Wl,--icf=all
-        run: cargo build --release -p suzuri_android --target aarch64-linux-android
+        run: |
+          set -o pipefail
+          /usr/bin/time -v cargo build --locked --release -p suzuri_android \
+            --target aarch64-linux-android 2>&1 | tee target/android-build.log
+
+      - name: Check build resource envelope
+        run: |
+          target_bytes=$(du -sb target | cut -f1)
+          rss_kb=$(awk '/Maximum resident set size/ { value = $NF } END { print value }' target/android-build.log)
+          echo "target/ is ${target_bytes} bytes"
+          echo "peak RSS is ${rss_kb} KiB"
+          if [ -z "${rss_kb}" ]; then
+            echo "::error::Could not read peak RSS from target/android-build.log."
+            exit 1
+          fi
+          if [ "${target_bytes}" -ge $((6 * 1024 * 1024 * 1024)) ]; then
+            echo "::error::target/ exceeds the 6 GiB release envelope."
+            exit 1
+          fi
+          if [ "${rss_kb}" -ge $((16 * 1024 * 1024)) ]; then
+            echo "::error::peak RSS exceeds the 16 GiB release envelope."
+            exit 1
+          fi
 
       - name: Download CBDT emoji font
         run: |

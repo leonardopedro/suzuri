@@ -2411,6 +2411,45 @@ async fn test_labeled_math_and_figure_get_margin_tags(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_display_math_tag_attribute_becomes_margin_tag(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+
+        $$y = 2 \\tag{3}$$
+
+        $$z = 3 \\tag*{A}$$
+
+        $$\\begin{aligned} x &= 1 \\tag{1} \\\\ y &= 2 \\end{aligned}$$
+    "});
+    cx.executor().run_until_parked();
+    let math: Vec<(String, Option<String>)> = cx.update_editor(|editor, _, cx| {
+        let markers = extract_markers(editor, cx).expect("Markdown markers");
+        markers
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockRenderKind::Math { source, tag } => {
+                    Some((source.trim().to_string(), tag.as_ref().map(|tag| tag.to_string())))
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(
+        math,
+        vec![
+            ("y = 2".to_string(), Some("(3)".to_string())),
+            ("z = 3".to_string(), Some("A".to_string())),
+            (
+                "\\begin{aligned} x &= 1 \\tag{1} \\\\ y &= 2 \\end{aligned}".to_string(),
+                None
+            ),
+        ]
+    );
+}
+
+#[gpui::test]
 async fn test_table_structure_extraction(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
     cx.set_state(indoc::indoc! {"
@@ -3526,6 +3565,72 @@ async fn test_display_math_renders_as_block(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_prepared_math_cache_fills_in_background(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let source = SharedString::from("\\frac{a}{b}");
+    let color = gpui::black();
+    let font_size = 20.0;
+    cx.update(|_, cx| {
+        assert!(
+            prepared_math(&source, MathStyle::Display, font_size, color, cx).is_none(),
+            "the first request must not block on compile"
+        );
+    });
+    cx.executor().run_until_parked();
+    cx.update(|_, cx| {
+        let key = PreparedMathKey::new(source.clone(), MathStyle::Display, font_size, color);
+        let cache = cx.global::<MathCache>();
+        let Some(PreparedMathEntry::Ready(prepared)) = cache.prepared.get(&key) else {
+            panic!("prepared math should be cached after the background compile");
+        };
+        assert!(!prepared.quads.is_empty(), "fraction bar should be cached");
+        assert_eq!(
+            prepared.baseline_offset(font_size),
+            gpui::px(prepared.height_em * font_size)
+        );
+        let first = prepared_math(&source, MathStyle::Display, font_size, color, cx)
+            .expect("a ready entry should be returned");
+        let second = prepared_math(&source, MathStyle::Display, font_size, color, cx)
+            .expect("a cache hit should be returned");
+        assert!(Arc::ptr_eq(&first, &second), "prepared math should be reused");
+    });
+}
+
+#[gpui::test]
+async fn test_inline_math_baseline_matches_text_ascent(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let font_size = gpui::px(16.0);
+    let color = gpui::black();
+    cx.update(|_, cx| {
+        let math_em = font_size * MATH_FONT_SCALE;
+        let theme = MathTheme {
+            text_color: color,
+            font_size: f32::from(math_em),
+        };
+        let prepared = PreparedMath::prepare(
+            r"\frac{a}{b}",
+            MathStyle::Inline,
+            &theme,
+            cx.text_system(),
+        )
+        .expect("fraction should prepare");
+        let layout = InlineMathLayout::from_prepared(&prepared, font_size, cx);
+        let line_height = font_size * theme_settings::ThemeSettings::get_global(cx).line_height();
+        let font_id = cx.text_system().resolve_font(&note_font(cx));
+        let ascent = cx.text_system().ascent(font_id, font_size);
+        let descent = cx.text_system().descent(font_id, font_size).abs();
+        let text_baseline = (line_height - ascent - descent) / 2.0 + ascent;
+        let formula_baseline = (line_height - layout.element_height()) / 2.0
+            + layout.pad_top
+            + prepared.baseline_offset(f32::from(math_em));
+        assert!(
+            (formula_baseline - text_baseline).abs() < gpui::px(0.01),
+            "formula baseline {formula_baseline:?} should match text baseline {text_baseline:?}"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_failed_display_math_keeps_the_renderer_message(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
 
@@ -3697,9 +3802,13 @@ async fn test_bracket_math_delimiters_do_not_style_intervening_prose(cx: &mut Te
     assert!(preview.contains("⋯, the network can complete the drawing reliably. Then"));
     assert_eq!(applied_block_count(&mut cx), 1);
     cx.update(|_, cx| {
-        assert!(cx.global::<MathCache>().entries.iter().any(|(key, entry)| {
-            key.style == MathStyle::Display && matches!(entry, MathEntry::Ready { .. })
+        assert!(cx.global::<MathCache>().prepared.iter().any(|(key, entry)| {
+            key.style == MathStyle::Display && matches!(entry, PreparedMathEntry::Ready(_))
         }));
+        assert!(
+            cx.global::<MathCache>().entries.is_empty(),
+            "a formula that prepared must not also render SVG"
+        );
     });
 
     let styled_text = |cx: &mut EditorTestContext, matches: fn(HighlightStyle) -> bool| {
@@ -4990,6 +5099,97 @@ async fn test_mathed_unicode_completion_previews_without_mutating(cx: &mut TestA
         provider.completion_response(&buffer, position, cx)
     });
     assert!(outside.is_none(), "plain prose stays ASCII");
+}
+
+#[gpui::test]
+async fn test_mathed_unicode_completion_underlines_the_math_run(cx: &mut TestAppContext) {
+    use multi_buffer::ToOffset as _;
+
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[("Note.md", "math $ x -> $ prose ->")],
+        "Note.md",
+    )
+    .await;
+    set_mathed_completion_style(cx, settings::CompletionStyle::Unicode);
+
+    let place_caret = |offset: usize, cx: &mut gpui::VisualTestContext| {
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([MultiBufferOffset(offset)..MultiBufferOffset(offset)])
+            });
+        });
+        cx.run_until_parked();
+    };
+    let underline_text = |cx: &mut gpui::VisualTestContext| -> Option<String> {
+        editor.update(cx, |editor, cx| {
+            let (_, ranges) = editor.text_highlights(HighlightKey::MathedGlyphPreview, cx)?;
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            Some(
+                ranges
+                    .iter()
+                    .map(|range| {
+                        let start = range.start.to_offset(&snapshot).0;
+                        let end = range.end.to_offset(&snapshot).0;
+                        "math $ x -> $ prose ->"[start..end].to_string()
+                    })
+                    .collect::<String>(),
+            )
+        })
+    };
+
+    place_caret("math $ x ->".len(), cx);
+    assert_eq!(underline_text(cx).as_deref(), Some("->"));
+
+    place_caret("math $ x -> $ prose ->".len(), cx);
+    assert_eq!(underline_text(cx), None, "prose gets no glyph underline");
+}
+
+#[gpui::test]
+async fn test_mathed_unicode_completion_menu_commits_the_glyph(cx: &mut TestAppContext) {
+    use editor::actions::{ConfirmCompletion, ShowCompletions};
+    use multi_buffer::MultiBufferOffset;
+
+    let source = "math $ x -> $ and $\\sum";
+    let (editor, _fs, cx) = markdown_vault_test_context(cx, &[("Note.md", source)], "Note.md").await;
+    set_mathed_completion_style(cx, settings::CompletionStyle::Unicode);
+    cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+
+    let mut caret = "math $ x ->".len();
+    for expected in ["math $ x → $ and $\\sum", "math $ x → $ and $∑"] {
+        let expected: &str = expected;
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([
+                    MultiBufferOffset(caret)..MultiBufferOffset(caret)
+                ]);
+            });
+            editor.show_completions(&ShowCompletions, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            editor.read_with(cx, |editor, _| editor.has_visible_completions_menu()),
+            "the glyph completion menu opens"
+        );
+        let task = editor
+            .update_in(cx, |editor, window, cx| {
+                editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+            })
+            .expect("completion menu is open");
+        task.await.expect("apply completion");
+        cx.run_until_parked();
+        let text = editor.read_with(cx, |editor, cx| {
+            editor
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("single buffer")
+                .read(cx)
+                .text()
+        });
+        assert_eq!(text, expected);
+        caret = expected.len();
+    }
 }
 
 #[gpui::test]
@@ -8703,9 +8903,9 @@ async fn test_table_cell_math_is_rendered(cx: &mut TestAppContext) {
             .try_global::<MathCache>()
             .map(|cache| {
                 cache
-                    .entries
+                    .prepared
                     .iter()
-                    .filter(|(_, entry)| matches!(entry, MathEntry::Ready { .. }))
+                    .filter(|(_, entry)| matches!(entry, PreparedMathEntry::Ready(_)))
                     .map(|(key, _)| key.source.to_string())
                     .collect::<Vec<_>>()
             })
@@ -8746,6 +8946,42 @@ async fn test_table_cell_math_is_rendered(cx: &mut TestAppContext) {
     assert!(
         formula.right() <= label.left(),
         "the label must follow the formula, got formula={formula:?} label={label:?}"
+    );
+}
+
+#[gpui::test]
+async fn test_math_row_growth_uses_prepared_math_without_svg_entry(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r"
+        ˇplain line
+        * $\frac{dy}{dx}$: derivative
+    "});
+    cx.executor().run_until_parked();
+    cx.update(|_, cx| {
+        let cache = cx.global_mut::<MathCache>();
+        assert!(
+            cache
+                .prepared
+                .values()
+                .any(|entry| matches!(entry, PreparedMathEntry::Ready(_))),
+            "prepared math should be ready"
+        );
+        cache.entries.clear();
+    });
+    cx.update_editor(|editor, _, cx| apply_math_line_styles(editor, cx));
+    let heights = cx.update_editor(|editor, _, cx| {
+        let display = editor.display_snapshot(cx);
+        (0..2)
+            .map(|row| {
+                display
+                    .line_style_for_row(editor::display_map::DisplayRow(row))
+                    .map(|style| style.line_height)
+            })
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        heights[0].is_none() && heights[1].is_some_and(|height| height > 1.0),
+        "the fraction row should grow from prepared math alone: {heights:?}"
     );
 }
 
@@ -8822,10 +9058,10 @@ async fn test_table_with_math_pipes_renders_and_edits(cx: &mut TestAppContext) {
         assert!(table.rows.iter().all(|row| row.len() == 5));
         for formula in [r"\langle\max|m_h|\rangle", r"\langle|b_v|\rangle", "|β|"] {
             assert!(
-                cx.global::<MathCache>().entries.iter().any(|(key, entry)| {
-                    key.source.as_ref() == formula && matches!(entry, MathEntry::Ready { .. })
+                cx.global::<MathCache>().prepared.iter().any(|(key, entry)| {
+                    key.source.as_ref() == formula && matches!(entry, PreparedMathEntry::Ready(_))
                 }),
-                "missing rendered formula {formula}"
+                "missing prepared formula {formula}"
             );
         }
         table.rows[0][3].clone()
@@ -9396,6 +9632,19 @@ fn figure_fences_parse_their_declaration() {
 }
 
 #[test]
+fn a_mathed_bash_task_runs_the_expanded_script() {
+    let trees = mathed_code_tree::expand(
+        r"\def{name}{Suzuri}\exec{echo \var{name}}",
+        &mathed_code_tree::ExpandContext::default(),
+    )
+    .expect("an expanded tree");
+    let task = mathed_bash_task(&trees.bash_script());
+    assert!(task.command.is_some());
+    assert_eq!(task.args, vec!["-c".to_string(), "echo Suzuri\n".to_string()]);
+    assert_eq!(task.label, "Math Script");
+}
+
+#[test]
 fn a_pty_figure_runs_its_command_through_a_shell() {
     let task = pty_figure_task("top -d 1 | head");
     assert!(task.command.is_some());
@@ -9546,6 +9795,60 @@ async fn a_ready_formal_verdict_becomes_a_derived_block(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn test_mathed_markdown_tree_routes_into_live_preview(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state("ˇBefore\n\n> \\def{name}{Suzuri}\\var{name}\n\nAfter");
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        assert!(
+            snapshot.text().contains("\\def{name}"),
+            "source must stay unchanged"
+        );
+        let addon = editor.addon::<LivePreviewAddon>().unwrap();
+        let sources: Vec<String> = addon
+            .markdown_blocks
+            .values()
+            .map(|(source, _, _)| source.clone())
+            .collect();
+        assert!(
+            sources.iter().any(|source| source.trim() == "> Suzuri"),
+            "{sources:?}"
+        );
+    });
+
+    cx.set_state("ˇBefore\n\n> \\def{name}{Suzuri}\n\n> \\var{name}\n\nAfter");
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, _| {
+        let addon = editor.addon::<LivePreviewAddon>().unwrap();
+        let sources: Vec<String> = addon
+            .markdown_blocks
+            .values()
+            .map(|(source, _, _)| source.clone())
+            .collect();
+        assert!(
+            sources.iter().any(|source| source.trim() == "> Suzuri"),
+            "a definition in another block must resolve: {sources:?}"
+        );
+    });
+
+    cx.set_state("ˇBefore\n\n> \\var{missing}\n\nAfter");
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, _| {
+        let addon = editor.addon::<LivePreviewAddon>().unwrap();
+        let sources: Vec<String> = addon
+            .markdown_blocks
+            .values()
+            .map(|(source, _, _)| source.clone())
+            .collect();
+        assert!(
+            sources.iter().any(|source| source.trim() == "> \\var{missing}"),
+            "{sources:?}"
+        );
+    });
+}
+
+#[gpui::test]
 async fn a_kernel_result_becomes_a_derived_block(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -9608,4 +9911,516 @@ async fn a_kernel_result_becomes_a_derived_block(cx: &mut TestAppContext) {
         log::debug!("could not remove kernel preview test directory: {error}");
     }
     assert!(applied, "kernel output block was not applied");
+}
+
+fn enable_loro_sync(cx: &mut EditorTestContext) {
+    cx.cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.mathed = Some(settings::MathedSettingsContent {
+                    loro_sync: Some(settings::LoroSyncMode::On),
+                    ..Default::default()
+                });
+            });
+        });
+    });
+}
+
+fn live_buffer_document_path(cx: &mut EditorTestContext) -> std::path::PathBuf {
+    cx.update_editor(|editor, _, cx| {
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer");
+        let buffer = buffer.read(cx);
+        let file = buffer.file().expect("buffer file");
+        let local = file.as_local().expect("local file");
+        language::LocalFile::abs_path(local, cx)
+    })
+}
+
+#[gpui::test]
+async fn test_buffer_switch_rebinds_loro_bridge(cx: &mut TestAppContext) {
+    let (editor, project, cx) = markdown_vault_test_context_with_project(
+        cx,
+        &[("Note.md", "base"), ("Other.md", "other")],
+        "Note.md",
+    )
+    .await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    editor.update(cx, |editor, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.mathed = Some(settings::MathedSettingsContent {
+                    loro_sync: Some(settings::LoroSyncMode::On),
+                    ..Default::default()
+                });
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    let first_buffer = editor.read_with(cx, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer")
+    });
+    first_buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..4, "!".to_string())], None, cx);
+    });
+    cx.run_until_parked();
+    let first_document = std::path::PathBuf::from("/vault/Note.md");
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &first_document)
+        .expect("load sidecar")
+        .expect("sidecar for first path must exist");
+    assert_eq!(stored.text(), "base!");
+
+    let other = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/vault/Other.md", cx)
+        })
+        .await
+        .expect("open other note");
+    let other_max = other.read_with(cx, |buffer, _| buffer.max_point());
+    let multi_buffer = editor.read_with(cx, |editor, _| editor.buffer().clone());
+    multi_buffer.update(cx, |multibuffer, cx| {
+        multibuffer.set_excerpts_for_path(
+            multi_buffer::PathKey::sorted(0),
+            other.clone(),
+            vec![text::Point::zero()..other_max],
+            0,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    first_buffer.update(cx, |buffer, cx| {
+        buffer.edit([(5..5, "?".to_string())], None, cx);
+    });
+    cx.run_until_parked();
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &first_document)
+        .expect("load sidecar")
+        .expect("first sidecar exists");
+    assert_eq!(stored.text(), "base!", "old buffer must stop writing its sidecar");
+
+    other.update(cx, |buffer, cx| {
+        buffer.edit([(5..5, "+".to_string())], None, cx);
+    });
+    cx.run_until_parked();
+    let other_document = std::path::PathBuf::from("/vault/Other.md");
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &other_document)
+        .expect("load other sidecar")
+        .expect("sidecar for switched path must exist");
+    assert_eq!(stored.text(), "other+");
+}
+
+#[gpui::test]
+async fn test_live_buffer_edits_write_the_loro_sidecar(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    cx.update_editor(|editor, _, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    enable_loro_sync(&mut cx);
+    let document = live_buffer_document_path(&mut cx);
+
+    cx.set_state("baseˇ");
+    cx.executor().run_until_parked();
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(4..4, "!".to_string())], None, cx);
+    });
+    cx.executor().run_until_parked();
+
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &document)
+        .expect("load sidecar")
+        .expect("sidecar must exist");
+    assert_eq!(stored.text(), "base!");
+    assert_eq!(stored.text(), cx.buffer_text());
+}
+
+#[gpui::test]
+async fn test_live_buffer_edits_write_no_sidecar_when_off(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    cx.update_editor(|editor, _, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    let document = live_buffer_document_path(&mut cx);
+
+    cx.set_state("baseˇ");
+    cx.executor().run_until_parked();
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(4..4, "!".to_string())], None, cx);
+    });
+    cx.executor().run_until_parked();
+
+    assert!(!mathed_code_tree::sidecar_path(data_dir.path(), &document).exists());
+}
+
+#[gpui::test]
+async fn test_live_remote_buffer_edit_reaches_the_loro_sidecar(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) =
+        markdown_vault_test_context(cx, &[("Note.md", "base")], "Note.md").await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    editor.update(cx, |editor, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.mathed = Some(settings::MathedSettingsContent {
+                    loro_sync: Some(settings::LoroSyncMode::On),
+                    ..Default::default()
+                });
+            });
+        });
+    });
+    let host_buffer = editor.read_with(cx, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer")
+    });
+
+    let guest_ops = Arc::new(Mutex::new(Vec::new()));
+    let guest = cx.update(|_, cx| {
+        cx.new(|cx| {
+            language::Buffer::remote(
+                language::BufferId::from(cx.entity_id().as_non_zero_u64()),
+                clock::ReplicaId::new(7),
+                language::Capability::ReadWrite,
+                "base",
+                cx,
+            )
+        })
+    });
+    cx.update(|_, cx| {
+        let guest_ops = Arc::clone(&guest_ops);
+        cx.subscribe(&guest, move |_, event: &language::BufferEvent, _| {
+            if let language::BufferEvent::Operation {
+                operation,
+                is_local: true,
+            } = event
+            {
+                guest_ops.lock().unwrap().push(operation.clone());
+            }
+        })
+        .detach();
+    });
+    cx.update(|_, cx| {
+        guest.update(cx, |buffer, cx| {
+            buffer.edit([(4..4, "!".to_string())], None, cx);
+        });
+    });
+    let ops = std::mem::take(&mut *guest_ops.lock().unwrap());
+    assert_eq!(ops.len(), 1, "guest edit must emit one operation");
+    cx.update(|_, cx| {
+        host_buffer.update(cx, |buffer, cx| {
+            buffer.apply_ops(ops, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let document = std::path::PathBuf::from("/vault/Note.md");
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &document)
+        .expect("load sidecar")
+        .expect("sidecar must exist");
+    assert_eq!(stored.text(), "base!");
+    assert_eq!(
+        stored.text(),
+        host_buffer.read_with(cx, |buffer, _| buffer.text())
+    );
+}
+
+#[gpui::test]
+async fn test_incoming_loro_delta_lands_as_one_echo_suppressed_buffer_edit(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = markdown_test_context(cx).await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    cx.update_editor(|editor, _, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    enable_loro_sync(&mut cx);
+    let document = live_buffer_document_path(&mut cx);
+    cx.set_state("baseˇ");
+    cx.executor().run_until_parked();
+
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &document)
+        .expect("load sidecar")
+        .expect("sidecar exists");
+    let snapshot = stored.snapshot().expect("snapshot bytes");
+    let mut peer = mathed_code_tree::MathDoc::from_snapshot(&snapshot).expect("peer doc");
+    let version = peer.version_vector();
+    peer.insert(4, "!").expect("peer insert");
+    peer.commit();
+    let delta = peer.export_delta_since(&version).expect("peer delta");
+
+    let host_buffer = cx.update_editor(|editor, _, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer")
+    });
+    let edits = Arc::new(Mutex::new(0usize));
+    cx.cx.update(|_, cx| {
+        let edits = Arc::clone(&edits);
+        cx.subscribe(&host_buffer, move |_, event: &language::BufferEvent, _| {
+            if matches!(event, language::BufferEvent::Edited { .. }) {
+                *edits.lock().unwrap() += 1;
+            }
+        })
+        .detach();
+    });
+
+    let editor = cx.editor.clone();
+    let step = cx
+        .cx
+        .update(|_, cx| crate::mathed_bridge::import_loro_delta(&editor, &delta, cx));
+    cx.executor().run_until_parked();
+
+    assert!(matches!(
+        step,
+        Ok(mathed_code_tree::BufferBridgeStep::Imported { .. })
+    ));
+    assert_eq!(
+        *edits.lock().unwrap(),
+        1,
+        "incoming delta must land as one buffer edit"
+    );
+    assert_eq!(cx.buffer_text(), "base!");
+    let after = mathed_code_tree::load_sidecar(data_dir.path(), &document)
+        .expect("load sidecar")
+        .expect("sidecar exists");
+    assert_eq!(after.text(), "base!", "the import echo must not commit twice");
+}
+
+#[gpui::test]
+async fn test_restore_loro_version_updates_buffer_and_sidecar(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = markdown_test_context(cx).await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    cx.update_editor(|editor, _, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    enable_loro_sync(&mut cx);
+    let document = live_buffer_document_path(&mut cx);
+    cx.set_state("baseˇ");
+    cx.executor().run_until_parked();
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(4..4, "!".to_string())], None, cx);
+    });
+    cx.executor().run_until_parked();
+
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &document)
+        .expect("load sidecar")
+        .expect("sidecar exists");
+    let files = stored.history().expect("history");
+    assert_eq!(files.len(), 2);
+    let first = files[0].version.clone();
+
+    let editor = cx.editor.clone();
+    let preview = cx
+        .cx
+        .update(|_, cx| crate::mathed_bridge::preview_version(&editor, &first, cx))
+        .expect("preview first");
+    assert_eq!(preview.text, "base");
+    assert_eq!(cx.buffer_text(), "base!");
+    let entries = cx
+        .cx
+        .update(|_, cx| crate::mathed_bridge::history_entries(&editor, cx))
+        .expect("history entries");
+    assert_eq!(entries.len(), 2);
+
+    let restored = cx
+        .cx
+        .update(|_, cx| crate::mathed_bridge::restore_version(&editor, &first, cx));
+    cx.executor().run_until_parked();
+    assert!(matches!(restored, Ok(Some(_))));
+    assert_eq!(cx.buffer_text(), "base");
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &document)
+        .expect("load sidecar")
+        .expect("sidecar exists");
+    assert_eq!(stored.text(), "base");
+    let history = stored.history().expect("history after restore");
+    assert_eq!(history.last().expect("last").owner, "history-restore");
+    assert!(history.last().expect("last").is_current);
+}
+
+async fn markdown_vault_test_context_with_project<'a>(
+    cx: &'a mut TestAppContext,
+    files: &[(&'static str, &'static str)],
+    open: &str,
+) -> (
+    Entity<Editor>,
+    Entity<project::Project>,
+    &'a mut gpui::VisualTestContext,
+) {
+    use project::Fs as _;
+
+    init_test(cx);
+    let fs = project::FakeFs::new(cx.executor());
+    fs.create_dir("/vault".as_ref())
+        .await
+        .expect("failed to create the vault");
+    for (path, content) in files {
+        fs.insert_file(format!("/vault/{path}"), content.as_bytes().to_vec())
+            .await;
+    }
+    let project = project::Project::test(fs.clone(), ["/vault".as_ref()], cx).await;
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(language::markdown_lang());
+    registry.add(markdown_inline_lang());
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(format!("/vault/{open}"), cx)
+        })
+        .await
+        .expect("failed to open the note");
+    cx.executor().run_until_parked();
+    let (editor, cx) = cx.add_window_view({
+        let project = project.clone();
+        |window, cx| Editor::for_buffer(buffer, Some(project), window, cx)
+    });
+    cx.run_until_parked();
+    (editor, project, cx)
+}
+
+#[gpui::test]
+async fn test_save_as_rebinds_loro_bridge_to_new_path(cx: &mut TestAppContext) {
+    let (editor, project, cx) = markdown_vault_test_context_with_project(
+        cx,
+        &[("Note.md", "base"), ("renamed.md", "base")],
+        "Note.md",
+    )
+    .await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    editor.update(cx, |editor, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.mathed = Some(settings::MathedSettingsContent {
+                    loro_sync: Some(settings::LoroSyncMode::On),
+                    ..Default::default()
+                });
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    let host_buffer = editor.read_with(cx, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer")
+    });
+    let renamed = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/vault/renamed.md", cx)
+        })
+        .await
+        .expect("open renamed note");
+    let new_file = renamed
+        .read_with(cx, |buffer, _| buffer.file().cloned())
+        .expect("renamed file handle");
+    host_buffer.update(cx, |buffer, cx| {
+        buffer.file_updated(new_file, cx);
+    });
+    cx.run_until_parked();
+    host_buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..4, "!".to_string())], None, cx);
+    });
+    cx.run_until_parked();
+
+    let new_document = std::path::PathBuf::from("/vault/renamed.md");
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &new_document)
+        .expect("load sidecar")
+        .expect("sidecar for new path must exist");
+    assert_eq!(stored.text(), "base!");
+    let old_document = std::path::PathBuf::from("/vault/Note.md");
+    let old = mathed_code_tree::load_sidecar(data_dir.path(), &old_document)
+        .expect("load old sidecar")
+        .expect("old sidecar exists");
+    assert_eq!(old.text(), "base", "old sidecar must stop receiving edits");
+}
+
+#[gpui::test]
+async fn test_vault_sidecar_mode_writes_under_vault(cx: &mut TestAppContext) {
+    use project::Fs as _;
+
+    init_test(cx);
+    let vault = tempfile::tempdir().expect("temp vault");
+    std::fs::create_dir_all(vault.path().join(".suzuri")).expect("create .suzuri");
+    let note_path = vault.path().join("Note.md");
+    let fs = project::FakeFs::new(cx.executor());
+    fs.create_dir(vault.path())
+        .await
+        .expect("create fake vault");
+    fs.insert_file(note_path.clone(), b"base".to_vec())
+        .await;
+    let project = project::Project::test(fs, [vault.path()], cx).await;
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(language::markdown_lang());
+    registry.add(markdown_inline_lang());
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(&note_path, cx)
+        })
+        .await
+        .expect("open note");
+    cx.executor().run_until_parked();
+    let (editor, cx) = cx.add_window_view({
+        let project = project.clone();
+        |window, cx| Editor::for_buffer(buffer, Some(project), window, cx)
+    });
+    cx.run_until_parked();
+
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    editor.update(cx, |editor, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.mathed = Some(settings::MathedSettingsContent {
+                    loro_sync: Some(settings::LoroSyncMode::Vault),
+                    ..Default::default()
+                });
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    let host_buffer = editor.read_with(cx, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer")
+    });
+    host_buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..4, "!".to_string())], None, cx);
+    });
+    cx.run_until_parked();
+
+    let stored = mathed_code_tree::load_vault_sidecar(vault.path(), "Note.md".as_ref())
+        .expect("load vault sidecar")
+        .expect("vault sidecar must exist");
+    assert_eq!(stored.text(), "base!");
+    assert!(
+        !mathed_code_tree::sidecar_path(data_dir.path(), &note_path).exists(),
+        "vault mode must not write the app-data sidecar"
+    );
 }

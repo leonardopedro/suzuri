@@ -36,7 +36,7 @@ use gpui::{
 };
 use language::LanguageName;
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
-use math_render::{MathStyle, MathTheme};
+use math_render::{MathElement, MathStyle, MathTheme, PreparedMath};
 use multi_buffer::{
     Anchor, MultiBufferOffset, MultiBufferRow, MultiBufferSnapshot, ToOffset as _, ToPoint as _,
 };
@@ -53,7 +53,11 @@ actions!(
     markdown,
     [
         /// Toggles Obsidian-style live preview rendering in the current markdown buffer.
-        ToggleLivePreview
+        ToggleLivePreview,
+        /// Shows the retained version history for the current markdown note.
+        ShowMathedHistory,
+        /// Expands the note's `\exec` blocks and runs the script in a terminal.
+        RunMathedBash
     ]
 );
 
@@ -64,7 +68,9 @@ struct LivePreviewFoldTag;
 const MARKDOWN: &str = "Markdown";
 const MARKDOWN_INLINE: &str = "Markdown-Inline";
 
+mod mathed_bridge;
 mod mathed_completion;
+mod mathed_history;
 mod mathed_semantics;
 
 pub use citations::{Bibliography, CitationCompletionProvider, CitationSemanticsProvider};
@@ -297,6 +303,8 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         return;
     }
 
+    mathed_bridge::register(editor, cx);
+
     // A file blamed for the previous launch's panic opens with live preview
     // off, since this crate's rendering is the likeliest home of a
     // file-specific panic; `ToggleLivePreview` turns it back on for a retry.
@@ -311,6 +319,15 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         .is_some_and(|path| suzuri_recovery::should_disable_live_preview(&path, cx));
 
     let mut subscriptions = Vec::new();
+    subscriptions.push(mathed_history::register(editor, cx));
+    let weak_editor = cx.weak_entity();
+    subscriptions.push(
+        editor.register_action::<RunMathedBash>(move |_, window, cx| {
+            weak_editor
+                .update(cx, |editor, cx| run_mathed_bash(editor, window, cx))
+                .log_err();
+        }),
+    );
     subscriptions.push(
         cx.subscribe_self(|editor, event: &EditorEvent, cx| match event {
             EditorEvent::Reparsed(_) => recompute(editor, cx),
@@ -333,6 +350,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
                     addon.focused = true;
                 }
                 apply_decorations(editor, cx);
+                mathed_completion::update_glyph_preview_underline(editor, cx);
             }
             EditorEvent::Focused | EditorEvent::Blurred => {
                 let focused = matches!(event, EditorEvent::Focused);
@@ -1775,6 +1793,7 @@ fn recompute(editor: &mut Editor, cx: &mut Context<Editor>) {
     apply_emphasis_highlights(editor, markers.as_deref(), cx);
     apply_heading_line_styles(editor, markers.as_deref(), cx);
     apply_decorations(editor, cx);
+    mathed_completion::update_glyph_preview_underline(editor, cx);
     mathed_semantics::update_diagnostics(editor, cx);
 }
 
@@ -2073,20 +2092,37 @@ fn apply_math_line_styles(editor: &mut Editor, cx: &mut Context<Editor>) {
     // size serves the minimap too, which shares this display map.
     let font_size = theme_settings.buffer_font_size(cx);
     let line_height = font_size * theme_settings.line_height();
+    let math_em = font_size * MATH_FONT_SCALE;
+    let text_color = cx.theme().colors().editor_foreground;
     let mut desired: BTreeMap<usize, Vec<Range<Anchor>>> = BTreeMap::new();
     if let Some(cache) = cx.try_global::<MathCache>() {
         for (range, key) in &addon.concealed_math {
-            let Some(MathEntry::Ready {
-                baseline_fraction,
-                width_em,
-                height_em,
-                ..
-            }) = cache.entries.get(key)
-            else {
-                continue;
+            let prepared_key = PreparedMathKey::new(
+                key.source.clone(),
+                key.style,
+                f32::from(math_em),
+                text_color,
+            );
+            let layout = match cache.prepared.get(&prepared_key) {
+                Some(PreparedMathEntry::Ready(prepared)) => {
+                    InlineMathLayout::from_prepared(prepared, font_size, cx)
+                }
+                _ => match cache.entries.get(key) {
+                    Some(MathEntry::Ready {
+                        baseline_fraction,
+                        width_em,
+                        height_em,
+                        ..
+                    }) => InlineMathLayout::new(
+                        *baseline_fraction,
+                        *width_em,
+                        *height_em,
+                        font_size,
+                        cx,
+                    ),
+                    _ => continue,
+                },
             };
-            let layout =
-                InlineMathLayout::new(*baseline_fraction, *width_em, *height_em, font_size, cx);
             let rows = (layout.element_height() + font_size * MATH_ROW_CLEARANCE_EM) / line_height;
             if !rows.is_finite() || rows <= 1.0 {
                 continue;
@@ -2444,7 +2480,6 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 source: source.clone(),
                 style: *style,
             };
-            request_math_render(key.clone(), cx);
             concealed_math.push((marker.range.clone(), key));
         }
         concealments.push(Concealment {
@@ -2699,6 +2734,10 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
 
     let mut blocks_to_insert = Vec::new();
     let mut pending_applied = Vec::new();
+    // A block widget renders its own slice, so definitions from other blocks
+    // are shared through directives collected from the whole document.
+    let document_text = snapshot.text();
+    let document_definitions = mathed_code_tree::definition_directives(&document_text).ok();
     // The language registry lets rendered code blocks (and code spans in
     // tables/quotes) get syntax highlighting.
     let language_registry = editor
@@ -2720,17 +2759,18 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 continue;
             }
             BlockRenderKind::Markdown => {
+                let expanded = expand_markdown_source(&source, document_definitions.as_deref());
                 let key = (
                     marker.range.start.to_offset(&snapshot).0,
                     marker.range.end.to_offset(&snapshot).0,
                 );
                 if !markdown_blocks
                     .get(&key)
-                    .is_some_and(|(cached_source, _, _)| cached_source == &source)
+                    .is_some_and(|(cached_source, _, _)| cached_source == &expanded)
                 {
                     let markdown = cx.new(|cx| {
                         Markdown::new_with_options(
-                            SharedString::from(source.clone()),
+                            SharedString::from(expanded.clone()),
                             language_registry.clone(),
                             None,
                             markdown::MarkdownOptions {
@@ -2744,7 +2784,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     let subscription = cx.observe(&markdown, |editor, _, cx| {
                         apply_decorations(editor, cx);
                     });
-                    markdown_blocks.insert(key, (source.clone(), markdown, subscription));
+                    markdown_blocks.insert(key, (expanded, markdown, subscription));
                 }
                 let Some((_, markdown, _)) = markdown_blocks.get(&key) else {
                     continue;
@@ -2806,7 +2846,6 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                                     source: SharedString::from(source.to_string()),
                                     style: MathStyle::Inline,
                                 };
-                                request_math_render(key.clone(), cx);
                                 CellPiece::Math(key)
                             }
                         })
@@ -2928,7 +2967,10 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                         quarto_callout_body(&source, *title_from_heading)
                     }
                 };
-                let body_source = wikilink_link_text(&body_source).into_owned();
+                let body_source = expand_markdown_source(
+                    &wikilink_link_text(&body_source),
+                    document_definitions.as_deref(),
+                );
                 let body = (!collapsed && !body_source.trim().is_empty()).then(|| {
                     cx.new(|cx| {
                         Markdown::new_with_options(
@@ -2958,13 +3000,6 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 )
             }
             BlockRenderKind::Math { source, tag } => {
-                request_math_render(
-                    MathKey {
-                        source: SharedString::from(source.clone()),
-                        style: MathStyle::Display,
-                    },
-                    cx,
-                );
                 render_math_block(
                     weak_editor.clone(),
                     marker.range.clone(),
@@ -3579,6 +3614,38 @@ enum MathEntry {
     Failed { message: SharedString },
 }
 
+/// Key for a cached GPU paint entry, including size and color because paths
+/// are pre-built in pixels at the target em size.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PreparedMathKey {
+    source: SharedString,
+    style: MathStyle,
+    font_size_bits: u32,
+    color_bits: [u32; 4],
+}
+
+impl PreparedMathKey {
+    fn new(source: SharedString, style: MathStyle, font_size: f32, color: Hsla) -> Self {
+        Self {
+            source,
+            style,
+            font_size_bits: font_size.to_bits(),
+            color_bits: [
+                color.h.to_bits(),
+                color.s.to_bits(),
+                color.l.to_bits(),
+                color.a.to_bits(),
+            ],
+        }
+    }
+}
+
+enum PreparedMathEntry {
+    Pending,
+    Ready(Arc<PreparedMath>),
+    Failed,
+}
+
 /// Rasterized formulas, keyed by content.
 ///
 /// This is a global rather than per-editor state because rendering depends
@@ -3587,9 +3654,81 @@ enum MathEntry {
 #[derive(Default)]
 struct MathCache {
     entries: HashMap<MathKey, MathEntry>,
+    prepared: HashMap<PreparedMathKey, PreparedMathEntry>,
 }
 
 impl gpui::Global for MathCache {}
+
+/// Returns the cached GPU paint entry for a formula, starting its background
+/// compile on first request. Until it lands, callers can draw the SVG entry.
+fn prepared_math(
+    source: &SharedString,
+    style: MathStyle,
+    font_size: f32,
+    color: Hsla,
+    cx: &mut App,
+) -> Option<Arc<PreparedMath>> {
+    let key = PreparedMathKey::new(source.clone(), style, font_size, color);
+    let cached = cx.try_global::<MathCache>().and_then(|cache| {
+        cache.prepared.get(&key).map(|entry| match entry {
+            PreparedMathEntry::Ready(prepared) => Some(prepared.clone()),
+            PreparedMathEntry::Pending | PreparedMathEntry::Failed => None,
+        })
+    });
+    if let Some(cached) = cached {
+        return cached;
+    }
+    if cx
+        .try_global::<MathCache>()
+        .is_some_and(|cache| cache.prepared.contains_key(&key))
+    {
+        return None;
+    }
+    cx.default_global::<MathCache>()
+        .prepared
+        .insert(key.clone(), PreparedMathEntry::Pending);
+    let source_for_spawn = source.clone();
+    let source_for_fallback = source.clone();
+    let text_system = cx.text_system().clone();
+    cx.spawn(async move |cx| {
+        let theme = MathTheme {
+            text_color: color,
+            font_size,
+        };
+        let prepared = cx
+            .background_spawn(async move {
+                PreparedMath::prepare(&source_for_spawn, style, &theme, &text_system)
+            })
+            .await;
+        cx.update(move |cx| {
+            match prepared {
+                Ok(prepared) => {
+                    cx.global_mut::<MathCache>()
+                        .prepared
+                        .insert(key, PreparedMathEntry::Ready(Arc::new(prepared)));
+                }
+                Err(error) => {
+                    log::debug!("prepared math did not compile: {error:#}");
+                    cx.global_mut::<MathCache>()
+                        .prepared
+                        .insert(key, PreparedMathEntry::Failed);
+                    // SVG is the fallback for a formula the GPUI path cannot
+                    // compile, so it is only requested when preparation fails.
+                    request_math_render(
+                        MathKey {
+                            source: source_for_fallback,
+                            style,
+                        },
+                        cx,
+                    );
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+    None
+}
 
 /// Em size, in SVG user units, the formula's outlines are laid out in.
 ///
@@ -3798,6 +3937,28 @@ impl InlineMathLayout {
         font_size: Pixels,
         cx: &App,
     ) -> Self {
+        let math_em = font_size * MATH_FONT_SCALE;
+        let height = math_em * height_em;
+        let width = math_em * width_em;
+        let baseline_offset = height * (1.0 - baseline_fraction);
+        Self::from_parts(width, height, baseline_offset, font_size, cx)
+    }
+
+    fn from_prepared(prepared: &PreparedMath, font_size: Pixels, cx: &App) -> Self {
+        let math_em = font_size * MATH_FONT_SCALE;
+        let height = math_em * prepared.total_height_em();
+        let width = math_em * prepared.width_em;
+        let baseline_offset = prepared.baseline_offset(f32::from(math_em));
+        Self::from_parts(width, height, baseline_offset, font_size, cx)
+    }
+
+    fn from_parts(
+        width: Pixels,
+        height: Pixels,
+        baseline_offset: Pixels,
+        font_size: Pixels,
+        cx: &App,
+    ) -> Self {
         let theme_settings = theme_settings::ThemeSettings::get_global(cx);
         let line_height = font_size * theme_settings.line_height();
         let text_system = cx.text_system();
@@ -3811,17 +3972,13 @@ impl InlineMathLayout {
         let descent = text_system.descent(font_id, font_size).abs();
         let text_baseline = (line_height - ascent - descent) / 2.0 + ascent;
 
-        let math_em = font_size * MATH_FONT_SCALE;
-        let height = math_em * height_em;
-        let width = math_em * width_em;
         // The editor centers inline elements in the line (element top lands at
         // `(line_height - height) / 2`), while text baselines sit at
         // `baseline_offset`. Shift the image by the difference so the
         // formula's baseline lands exactly on the text's. Text is centered in
         // the line too, so the shift does not depend on the line's height and
         // stays right on a row grown by `apply_math_line_styles`.
-        let formula_ascent = height * (1.0 - baseline_fraction);
-        let shift = text_baseline - (line_height - height) / 2.0 - formula_ascent;
+        let shift = text_baseline - (line_height - height) / 2.0 - baseline_offset;
         // The centering offsets a padded element by half its padding, so
         // doubling the needed shift as one-sided padding moves the image by
         // exactly `shift` without relying on inset positioning.
@@ -3999,6 +4156,22 @@ fn fold_placeholder(marker: &InlineMarker, editor: WeakEntity<Editor>) -> FoldPl
                         source: source.clone(),
                         style,
                     };
+                    let math_em = font_size * MATH_FONT_SCALE;
+                    let prepared =
+                        prepared_math(&key.source, key.style, f32::from(math_em), text_color, cx);
+                    if let Some(prepared) = prepared {
+                        let layout = InlineMathLayout::from_prepared(&prepared, font_size, cx);
+                        return div()
+                            .h(layout.element_height())
+                            .w(layout.width)
+                            .pt(layout.pad_top)
+                            .pb(layout.pad_bottom)
+                            .child(
+                                MathElement::new(prepared, f32::from(math_em), text_color)
+                                    .into_any_element(),
+                            )
+                            .into_any_element();
+                    }
                     match cx
                         .try_global::<MathCache>()
                         .and_then(|cache| cache.entries.get(&key))
@@ -4026,7 +4199,8 @@ fn fold_placeholder(marker: &InlineMarker, editor: WeakEntity<Editor>) -> FoldPl
                                         .data(document)
                                         .text_color(text_color)
                                         .h(layout.height)
-                                        .w(layout.width),
+                                        .w(layout.width)
+                                        .into_any_element(),
                                 )
                                 .into_any_element()
                         }
@@ -4336,6 +4510,26 @@ fn indent_bytes(line: &str, columns: u32) -> usize {
         bytes += character.len_utf8();
     }
     bytes
+}
+
+/// Expands a mathed code tree in a rendered Markdown block. A source that
+/// cannot expand stays raw, so a malformed directive never hides text.
+fn expand_markdown_source(source: &str, document_definitions: Option<&str>) -> String {
+    if !source.contains('\\') && !source.contains('@') {
+        return source.to_string();
+    }
+    let combined;
+    let input = match document_definitions {
+        Some(directives) if !directives.is_empty() => {
+            combined = format!("{directives}{source}");
+            combined.as_str()
+        }
+        _ => source,
+    };
+    match mathed_code_tree::expand(input, &mathed_code_tree::ExpandContext::default()) {
+        Ok(trees) => trees.markdown_document().to_string(),
+        Err(_) => source.to_string(),
+    }
 }
 
 fn dedent_block_source(source: &str, columns: u32) -> String {
@@ -5835,6 +6029,25 @@ fn render_cell_pieces(
                     let key = key.clone();
                     let piece_id = SharedString::from(format!("{cell_id}-piece-{index}"));
                     at_editor_font_size(move |font_size, cx| {
+                        let text_color = cx.theme().colors().editor_foreground;
+                        let math_em = font_size * MATH_FONT_SCALE;
+                        let prepared =
+                            prepared_math(&key.source, key.style, f32::from(math_em), text_color, cx);
+                        if let Some(prepared) = prepared {
+                            let layout = InlineMathLayout::from_prepared(&prepared, font_size, cx);
+                            return div()
+                                .debug_selector(move || piece_id.to_string())
+                                .flex_none()
+                                .h(layout.element_height())
+                                .w(layout.width)
+                                .pt(layout.pad_top)
+                                .pb(layout.pad_bottom)
+                                .child(
+                                    MathElement::new(prepared, f32::from(math_em), text_color)
+                                        .into_any_element(),
+                                )
+                                .into_any_element();
+                        }
                         match cx
                             .try_global::<MathCache>()
                             .and_then(|cache| cache.entries.get(&key))
@@ -5866,9 +6079,10 @@ fn render_cell_pieces(
                                     .child(
                                         svg()
                                             .data(document)
-                                            .text_color(cx.theme().colors().editor_foreground)
+                                            .text_color(text_color)
                                             .h(layout.height)
-                                            .w(layout.width),
+                                            .w(layout.width)
+                                            .into_any_element(),
                                     )
                                     .into_any_element()
                             }
@@ -8782,6 +8996,68 @@ fn launch_pty_figure(
     .detach_and_log_err(cx);
 }
 
+/// Expands the note's `\exec` blocks and hands the resulting Bash script to
+/// the workspace terminal provider. A missing workspace or no `\exec` blocks
+/// is a no-op, and an expansion error is logged instead of running a partial
+/// script.
+fn run_mathed_bash(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
+    let text = {
+        let multibuffer = editor.buffer().read(cx);
+        let Some(buffer) = multibuffer.as_singleton() else {
+            return;
+        };
+        buffer.read(cx).snapshot().text()
+    };
+    if !text.contains("\\exec") {
+        return;
+    }
+    let trees = match mathed_code_tree::expand(&text, &mathed_code_tree::ExpandContext::default()) {
+        Ok(trees) => trees,
+        Err(error) => {
+            log::debug!("mathed bash not run: {error}");
+            return;
+        }
+    };
+    if trees.bash.is_empty() {
+        return;
+    }
+    let Some(workspace) = editor.workspace() else {
+        return;
+    };
+    let task = mathed_bash_task(&trees.bash_script());
+    let spawn = workspace.update(cx, |workspace, cx| {
+        workspace.spawn_in_terminal(task, window, cx)
+    });
+    cx.spawn(async move |_, _| {
+        match spawn.await {
+            Some(Ok(status)) if !status.success() => {
+                log::debug!("mathed bash script exited with {status}")
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => log::debug!("mathed bash script failed to start: {error}"),
+            None => log::debug!("mathed bash script was not started"),
+        }
+    })
+    .detach();
+}
+
+/// Builds the terminal task for a mathed Bash script. The script goes through
+/// a shell so it may contain several `\exec` blocks.
+fn mathed_bash_task(script: &str) -> SpawnInTerminal {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
+    SpawnInTerminal {
+        id: TaskId("mathed-bash".to_string()),
+        label: "Math Script".to_string(),
+        full_label: script.lines().next().unwrap_or_default().to_string(),
+        command: Some(shell),
+        args: vec!["-c".to_string(), script.to_string()],
+        command_label: "mathed bash script".to_string(),
+        reveal: RevealStrategy::Always,
+        show_summary: true,
+        ..Default::default()
+    }
+}
+
 /// Runs a figure's command with the app's environment, which carries the
 /// Wayland socket and the active profile's `PATH` on the device.
 fn spawn_figure_client(command: &str, cx: &App) -> std::io::Result<()> {
@@ -8963,39 +9239,81 @@ fn render_math_block(
             style: MathStyle::Display,
         };
 
-        let content = match cx
+        let math_em = font_size * MATH_FONT_SCALE;
+        let natural_prepared =
+            prepared_math(&source, MathStyle::Display, f32::from(math_em), text_color, cx);
+        let (ready, failed) = cx
             .try_global::<MathCache>()
-            .and_then(|cache| cache.entries.get(&key))
-        {
-            Some(MathEntry::Ready {
-                svg: document,
-                width_em,
-                height_em,
-                ..
-            }) => {
-                let math_em = font_size * MATH_FONT_SCALE;
+            .map_or((None, None), |cache| match cache.entries.get(&key) {
+                Some(MathEntry::Ready {
+                    svg: document,
+                    width_em,
+                    height_em,
+                    ..
+                }) => (Some((document.clone(), *width_em, *height_em)), None),
+                Some(MathEntry::Failed { message }) => (None, Some(message.clone())),
+                _ => (None, None),
+            });
+        let metrics = natural_prepared
+            .as_deref()
+            .map(|prepared| (prepared.width_em, prepared.total_height_em()))
+            .or_else(|| ready.as_ref().map(|(_, width, height)| (*width, *height)));
+        let content = match metrics {
+            Some((width_em, height_em)) => {
                 let size = fit_display_math(
-                    gpui::size(math_em * *width_em, math_em * *height_em),
+                    gpui::size(math_em * width_em, math_em * height_em),
                     text_width - horizontal_padding * 2.0,
                 );
-                svg()
-                    .data(document)
-                    .text_color(text_color)
-                    .h(size.height)
-                    .w(size.width)
+                let actual_em = if width_em > 0.0 && size.width < math_em * width_em {
+                    f32::from(size.width) / width_em
+                } else {
+                    f32::from(math_em)
+                };
+                let prepared = if (actual_em - f32::from(math_em)).abs() < f32::EPSILON {
+                    natural_prepared
+                } else {
+                    prepared_math(&source, MathStyle::Display, actual_em, text_color, cx)
+                };
+                match (prepared, ready) {
+                    (Some(prepared), _) => {
+                        MathElement::new(prepared, actual_em, text_color).into_any_element()
+                    }
+                    (None, Some((document, _, _))) => svg()
+                        .data(&document)
+                        .text_color(text_color)
+                        .h(size.height)
+                        .w(size.width)
+                        .into_any_element(),
+                    (None, None) if below => Empty.into_any_element(),
+                    (None, None) => {
+                        let failed_entry = failed.map(|message| MathEntry::Failed { message });
+                        div()
+                            .max_w_full()
+                            .child(math_source_fallback(
+                                block_cx.block_id,
+                                source.clone(),
+                                failed_entry.as_ref(),
+                                font_size,
+                                cx,
+                            ))
+                            .into_any_element()
+                    }
+                }
+            }
+            None if below => Empty.into_any_element(),
+            None => {
+                let failed_entry = failed.map(|message| MathEntry::Failed { message });
+                div()
+                    .max_w_full()
+                    .child(math_source_fallback(
+                        block_cx.block_id,
+                        source.clone(),
+                        failed_entry.as_ref(),
+                        font_size,
+                        cx,
+                    ))
                     .into_any_element()
             }
-            _ if below => Empty.into_any_element(),
-            entry => div()
-                .max_w_full()
-                .child(math_source_fallback(
-                    block_cx.block_id,
-                    source.clone(),
-                    entry,
-                    font_size,
-                    cx,
-                ))
-                .into_any_element(),
         };
 
         div()
@@ -10272,13 +10590,14 @@ impl Extraction<'_> {
         if display && self.range_is_alone_on_its_lines(alone_range) {
             let (start_row, end_row) = self.node_rows(node);
             let height_estimate = (end_row - start_row + 1).max(2);
+            let (source, tag) = split_display_math_tag(source);
             self.push_block_rows(
                 start_row,
                 end_row,
                 height_estimate,
                 BlockRenderKind::Math {
                     source: source.to_string(),
-                    tag: None,
+                    tag: tag.map(SharedString::from),
                 },
             );
             return;
@@ -10396,13 +10715,14 @@ impl Extraction<'_> {
                 .to_point(self.snapshot)
                 .row;
             let end_row = MultiBufferOffset(construct.end).to_point(self.snapshot).row;
+            let (source, tag) = split_display_math_tag(source);
             self.push_block_rows(
                 start_row,
                 end_row,
                 (end_row - start_row + 1).max(2),
                 BlockRenderKind::Math {
                     source: source.to_string(),
-                    tag: None,
+                    tag: tag.map(SharedString::from),
                 },
             );
         } else {
@@ -12040,6 +12360,84 @@ fn is_references_heading(title: &str) -> bool {
         title.trim().to_ascii_lowercase().as_str(),
         "references" | "bibliography" | "works cited" | "reference list"
     )
+}
+
+/// Splits a trailing top-level `\tag{...}` or `\tag*{...}` out of a display
+/// formula so it can be drawn in the right margin instead of inline with the
+/// formula. A `\tag` inside an environment is left to RaTeX, which lays out
+/// row tags itself.
+fn split_display_math_tag(source: &str) -> (&str, Option<String>) {
+    let Some((tag_start, content_start, content_end, starred)) = trailing_math_tag(source) else {
+        return (source, None);
+    };
+    let body = source[..tag_start].trim_end();
+    if body.is_empty() {
+        return (source, None);
+    }
+    let content = source[content_start..content_end].trim();
+    if content.is_empty() {
+        return (body, None);
+    }
+    let tag = if starred || (content.starts_with('(') && content.ends_with(')')) {
+        content.to_string()
+    } else {
+        format!("({content})")
+    };
+    (body, Some(tag))
+}
+
+/// Byte offsets of the command, its brace content, and whether it is the
+/// star form, for a `\tag` that ends the formula.
+fn trailing_math_tag(source: &str) -> Option<(usize, usize, usize, bool)> {
+    let trimmed_end = source.trim_end().len();
+    let trimmed = &source[..trimmed_end];
+    let mut search_end = trimmed.len();
+    while let Some(index) = trimmed[..search_end].rfind("\\tag") {
+        if trimmed[..index].ends_with('\\') {
+            search_end = index;
+            continue;
+        }
+        let (starred, brace_offset) = match trimmed[index + "\\tag".len()..].strip_prefix('*') {
+            Some(_) => (true, index + "\\tag*".len()),
+            None => (false, index + "\\tag".len()),
+        };
+        if trimmed.as_bytes().get(brace_offset) != Some(&b'{') {
+            search_end = index;
+            continue;
+        }
+        let Some(close) = matching_brace(trimmed, brace_offset) else {
+            search_end = index;
+            continue;
+        };
+        if close + 1 != trimmed.len() {
+            return None;
+        }
+        return Some((index, brace_offset + 1, close, starred));
+    }
+    None
+}
+
+fn matching_brace(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (offset, character) in text.get(open..)?.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Adds numbered margin tags to labeled display math and figures, using the

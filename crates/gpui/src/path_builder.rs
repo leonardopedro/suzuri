@@ -398,6 +398,22 @@ impl Path {
         }
     }
 
+    /// Returns a copy of this path shifted by `offset`.
+    pub fn translated(mut self, offset: Point<Pixels>) -> Self {
+        if offset.x.0 == 0.0 && offset.y.0 == 0.0 {
+            return self;
+        }
+        let dx = offset.x.0;
+        let dy = offset.y.0;
+        for curve in Arc::make_mut(&mut self.curves).iter_mut() {
+            curve.p0.x += dx;
+            curve.p0.y += dy;
+            curve.p1.x += dx;
+            curve.p1.y += dy;
+        }
+        self
+    }
+
     pub(crate) fn even_odd(&self) -> bool {
         self.even_odd
     }

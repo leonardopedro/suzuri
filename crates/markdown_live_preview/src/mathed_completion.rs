@@ -3,14 +3,16 @@
 use std::rc::Rc;
 
 use citations::CitationCompletionProvider;
-use editor::{CompletionProvider, Editor};
-use gpui::{App, Context, Entity, Task, Window};
-use language::{Buffer, CodeLabel, LanguageName, ToOffset as _};
+use editor::{CompletionProvider, Editor, HighlightKey};
+use gpui::{App, Context, Entity, HighlightStyle, Task, UnderlineStyle, Window, px};
+use language::{Buffer, CodeLabel, LanguageName, LanguageServerId, ToOffset as _};
+use multi_buffer::{MultiBufferOffset, MultiBufferSnapshot, ToOffset as _};
 use project::{
     Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource, Project,
     lsp_store::CompletionDocumentation,
 };
 use settings::{CompletionStyle, MathedSettings, Settings as _};
+use theme::ActiveTheme as _;
 
 /// Serves LaTeX-command or ASCII-to-Unicode completions while the cursor is
 /// inside `$...$` in a markdown note; everything else delegates.
@@ -40,6 +42,7 @@ impl MathedCompletionProvider {
         let response = match MathedSettings::get_global(cx).completion_style {
             CompletionStyle::Unicode => {
                 let completion = mathed_code_tree::completion_at(&text, offset)?;
+                let typed = text[completion.replace.clone()].to_string();
                 let replace_range = buffer_ref.anchor_before(completion.replace.start)
                     ..buffer_ref.anchor_after(completion.replace.end);
                 CompletionResponse {
@@ -51,7 +54,19 @@ impl MathedCompletionProvider {
                             format!("Replaces `{}`", &text[completion.replace])
                                 .into(),
                         )),
-                        source: CompletionSource::Custom,
+                        // The menu filters against the typed ASCII run, not the glyph,
+                        // or the single completion matches no query and never opens.
+                        source: CompletionSource::Lsp {
+                            insert_range: None,
+                            server_id: LanguageServerId(usize::MAX),
+                            lsp_completion: Box::new(lsp::CompletionItem {
+                                label: typed.clone(),
+                                filter_text: Some(typed),
+                                ..lsp::CompletionItem::default()
+                            }),
+                            lsp_defaults: None,
+                            resolved: true,
+                        },
                         icon_path: None,
                         icon_color: None,
                         match_start: Some(replace_range.start),
@@ -313,6 +328,48 @@ impl CompletionProvider for CompositeCompletionProvider {
     fn show_snippets(&self) -> bool {
         self.stock.show_snippets()
     }
+}
+
+/// Underlines the math run that a Unicode completion can replace, so the
+/// editor shows the same IME-style preview that the terminal draws.
+pub(crate) fn update_glyph_preview_underline(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let key = HighlightKey::MathedGlyphPreview;
+    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+        editor.clear_highlights(key, cx);
+        return;
+    };
+    let buffer_ref = buffer.read(cx);
+    if !buffer_is_markdown(buffer_ref)
+        || MathedSettings::get_global(cx).completion_style != CompletionStyle::Unicode
+    {
+        editor.clear_highlights(key, cx);
+        return;
+    }
+    let multibuffer = editor.buffer().read(cx);
+    let snapshot: MultiBufferSnapshot = multibuffer.snapshot(cx);
+    let head = editor.selections.newest_anchor().head();
+    let offset = head.to_offset(&snapshot).0;
+    let text = buffer_ref.text();
+    let Some(completion) = mathed_code_tree::completion_at(&text, offset) else {
+        editor.clear_highlights(key, cx);
+        return;
+    };
+    let range = snapshot.anchor_before(MultiBufferOffset(completion.replace.start))
+        ..snapshot.anchor_after(MultiBufferOffset(completion.replace.end));
+    let color = cx.theme().colors().text_accent;
+    editor.highlight_text(
+        key,
+        vec![range],
+        HighlightStyle {
+            underline: Some(UnderlineStyle {
+                color: Some(color),
+                thickness: px(1.0),
+                wavy: false,
+            }),
+            ..Default::default()
+        },
+        cx,
+    );
 }
 
 pub(crate) fn buffer_is_markdown(buffer: &Buffer) -> bool {

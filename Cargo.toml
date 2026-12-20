@@ -918,6 +918,10 @@ pulldown-cmark = { version = "0.13.0", default-features = false }
 quick-xml = "0.41"
 quote = "1.0.9"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
+ab_glyph = "0.2"
+ratex-font = "0.1.14"
+ratex-font-loader = { version = "0.1.14", features = ["embed-fonts"] }
+ratex-katex-fonts = "0.1.14"
 ratex-layout = "0.1.14"
 ratex-parser = "0.1.14"
 ratex-svg = "0.1.14"

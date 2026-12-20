@@ -27,8 +27,9 @@ log.workspace = true
 language.workspace = true
 lsp.workspace = true
 markdown.workspace = true
-mathed_code_tree.workspace = true
+mathed_code_tree = { workspace = true, features = ["mathed-sync"] }
 math_render.workspace = true
+menu.workspace = true
 mermaid_render.workspace = true
 multi_buffer.workspace = true
 paths.workspace = true

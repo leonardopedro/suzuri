@@ -759,6 +759,14 @@ fn key_name(key_code: Keycode) -> Option<&'static str> {
         123 => NAMES[8],
         92 => "pageup",
         93 => "pagedown",
+        // AKEYCODE_F1..=AKEYCODE_F12
+        131..=142 => {
+            const FUNCTION_KEYS: &[&str] = &[
+                "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11",
+                "f12",
+            ];
+            FUNCTION_KEYS[(code - 131) as usize]
+        }
         _ => return None,
     };
     Some(key)

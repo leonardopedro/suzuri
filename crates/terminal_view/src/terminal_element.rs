@@ -2308,6 +2308,9 @@ impl Element for TerminalElement {
 
                 let mut markdown_overlays = Vec::new();
                 let mut math_completion_popup = None;
+                // The glyph preview is painted in the cursor's cell, so the
+                // block cursor would hide it if the two were both drawn.
+                let mut hide_cursor_for_glyph_preview = false;
                 if let Some(style) = &block_style {
                     markdown_overlays.extend(block_contents.into_iter().map(|(block, content)| {
                         let top = rows.top_offset(block.first_line as i32);
@@ -2461,6 +2464,7 @@ impl Element for TerminalElement {
                     });
 
                     if let Some(preview) = &glyph_preview {
+                        hide_cursor_for_glyph_preview = true;
                         let mut element = terminal_markdown::glyph_preview(preview, style);
                         let preview_size = element.layout_as_root(
                             size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
@@ -2508,7 +2512,11 @@ impl Element for TerminalElement {
                     block_element_rects,
                     markdown_overlays,
                     selection_lines,
-                    cursor,
+                    cursor: if hide_cursor_for_glyph_preview {
+                        None
+                    } else {
+                        cursor
+                    },
                     ime_cursor_bounds,
                     background_color,
                     dimensions,

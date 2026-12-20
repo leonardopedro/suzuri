@@ -216,6 +216,45 @@ mod tests {
             MathedSettings::from_settings(&settings::SettingsContent::default()).loro_sync,
             LoroSyncMode::Off
         );
+        let vault = <settings::SettingsContent as settings::RootUserSettings>::parse_json_with_comments(
+            r#"{"mathed": {"loro_sync": "vault"}}"#,
+        )
+        .expect("vault loro_sync must parse");
+        assert_eq!(
+            MathedSettings::from_settings(&vault).loro_sync,
+            LoroSyncMode::Vault
+        );
+    }
+
+    #[test]
+    fn mathed_loro_sync_off_writes_no_sidecar() {
+        let parsed = <settings::SettingsContent as settings::RootUserSettings>::parse_json_with_comments(
+            r#"{"mathed": {"loro_sync": "off"}}"#,
+        )
+        .expect("mathed settings must parse");
+        let enabled = MathedSettings::from_settings(&parsed).loro_sync == LoroSyncMode::On;
+        let dir = std::env::temp_dir().join(format!(
+            "suzuri_loro_sync_off_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let data_dir = dir.join("data");
+        let document = dir.join("note.md");
+        let bridge = mathed_code_tree::BufferBridge::open(
+            mathed_code_tree::BridgeRole::Host,
+            enabled,
+            &data_dir,
+            &document,
+            "base",
+        )
+        .expect("open bridge");
+        assert!(!bridge.is_active());
+        assert!(!mathed_code_tree::sidecar_path(&data_dir, &document).exists());
+        std::fs::remove_dir_all(&dir).expect("clean scratch");
     }
 
     #[gpui::test]

@@ -11504,6 +11504,7 @@ dependencies = [
  "markdown",
  "math_render",
  "mathed_code_tree",
+ "menu",
  "mermaid_render",
  "multi_buffer",
  "paths",
@@ -11628,9 +11629,14 @@ checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 name = "math_render"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "gpui",
+ "log",
  "mathed_code_tree",
+ "ratex-font",
+ "ratex-font-loader",
+ "ratex-katex-fonts",
  "ratex-layout",
  "ratex-parser",
  "ratex-svg",
@@ -19916,6 +19922,7 @@ dependencies = [
  "itertools 0.14.0",
  "libc",
  "log",
+ "mathed_code_tree",
  "parking_lot",
  "percent-encoding",
  "rand 0.9.4",

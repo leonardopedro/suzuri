@@ -20,9 +20,13 @@ pub use semantic::{
 };
 #[cfg(feature = "mathed-sync")]
 pub use mathed_sync::{
-    BlockRange, ByteDelta, ConflictRecord, ConflictTracker, DeltaPacket, DocAnchor, DocError,
-    Footprint, ImportOutcome, MathDoc, Presence, PresenceStore, SidecarSession, footprints_overlap,
-    load_sidecar, open_sidecar_document, overlapping_pairs, save_sidecar, sidecar_path,
+    BlockRange, BridgeRole, BufferBridge, BufferBridgeStep, BufferEdit, BufferEditOrigin,
+    ByteDelta, ConflictRecord, ConflictTracker, DeltaPacket, DocAnchor, DocError, Footprint,
+    HISTORY_LIMIT, HistoryEntry, HistoryPreview, HistoryStatus, ImportOutcome, MathDoc, Presence,
+    PresenceStore, SidecarSession, diff_delta, find_vault_root, footprints_overlap, load_sidecar,
+    load_vault_sidecar, merge_histories, merge_three_way, open_sidecar_document,
+    open_vault_sidecar_document, overlapping_pairs, save_sidecar, save_vault_sidecar,
+    sidecar_path, vault_sidecar_path,
 };
 #[cfg(feature = "mathed-sync")]
 pub use rfc1751::u64_to_rfc1751;
@@ -233,6 +237,25 @@ pub fn esc_jupyter(value: &str) -> String {
     }
     escaped.push('\'');
     escaped
+}
+
+/// Reconstructs every definition in `document` as a `\def{name}{body}`
+/// directive. A caller that renders one block of a document can prepend these
+/// directives so variables defined in other blocks still resolve.
+pub fn definition_directives(document: &str) -> Result<String, ExpandError> {
+    if let Some(at) = document.find('\0') {
+        return Err(ExpandError::NulByte { at });
+    }
+    let layout = MarkerLayout::scan(document)?;
+    let mut parser = Parser::default();
+    let mut scope = Vec::new();
+    parser.parse_items(document, 0, &layout, None, &mut scope)?;
+    reject_cycles(&parser.definitions, &parser.references)?;
+    let mut directives = String::new();
+    for definition in &parser.definitions {
+        directives.push_str(&definition.source);
+    }
+    Ok(directives)
 }
 
 pub fn expand(source: &str, context: &ExpandContext) -> Result<CodeTrees, ExpandError> {
@@ -811,6 +834,7 @@ struct MarkerLayout {
 struct Definition<'a> {
     name: String,
     body: Vec<Item<'a>>,
+    source: String,
 }
 
 #[derive(Default)]
@@ -965,6 +989,7 @@ impl<'a> Parser<'a> {
                 self.definitions.push(Definition {
                     name: name.clone(),
                     body: Vec::new(),
+                    source: format!("\\def{{{name}}}{{{body_text}}}"),
                 });
                 self.references.push(Vec::new());
                 scope.push((name, id));
@@ -1087,6 +1112,7 @@ impl<'a> Parser<'a> {
         self.definitions.push(Definition {
             name: name.to_string(),
             body: Vec::new(),
+            source: format!("\\def{{{name}}}{{{body_text}}}"),
         });
         self.references.push(Vec::new());
         scope.push((name.to_string(), id));
@@ -1814,5 +1840,39 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "expansion took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn definition_directives_resolve_variables_in_another_block() {
+        let document = concat!(
+            r"\def{name}{Suzuri}",
+            "\n\n> quote block\n\n",
+            r"After \var{name}",
+        );
+        let directives = definition_directives(document);
+        let Ok(directives) = directives else {
+            panic!("expected directives, got {directives:?}");
+        };
+        let block = format!("{directives}After \\var{{name}}");
+        let trees = expand(&block, &ExpandContext::default());
+        let Ok(trees) = trees else {
+            panic!("expected expansion, got {trees:?}");
+        };
+        assert_eq!(trees.markdown, "After Suzuri");
+
+        let marker = concat!(
+            "#a Suzuri #b \\def(#a,#b, name: \"title\")\n\n",
+            "#c #d \\var(#c,#d, name: \"title\")",
+        );
+        let directives = definition_directives(marker);
+        let Ok(directives) = directives else {
+            panic!("expected marker directives, got {directives:?}");
+        };
+        let block = format!("{directives}#c #d \\var(#c,#d, name: \"title\")");
+        let trees = expand(&block, &ExpandContext::default());
+        let Ok(trees) = trees else {
+            panic!("expected marker expansion, got {trees:?}");
+        };
+        assert_eq!(trees.markdown.trim(), "Suzuri");
     }
 }

@@ -21,9 +21,16 @@ CMD="${1:-}"
 case "$CMD" in
   boot)
     if command -v waydroid >/dev/null 2>&1; then
-      waydroid session start >&2
+      if ! waydroid status 2>/dev/null | grep -q "Session:.*RUNNING"; then
+        # waydroid session start stays in the foreground, so detach it
+        # before waiting for adb.
+        waydroid session start >/dev/null 2>&1 &
+      fi
     fi
     "$ADB" wait-for-device
+    until [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+      sleep 1
+    done
     echo "device ready" >&2
     ;;
 

@@ -1,8 +1,8 @@
 --- demo.md
 +++ demo.md
-@@ -17,3 +17,5 @@
- Cited via \cite(#bibstart, #bibend, "inline2021") and anchored at \ref(#anchor).
+@@ -28,3 +28,5 @@
+ #yamlend
  
- #anchor Anchor text.
+ Cited via \cite(#yamlstart, #yamlend, "crazy-rich").
 +
 +Missing \ref(#absent).

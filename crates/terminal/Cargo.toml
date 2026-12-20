@@ -52,6 +52,7 @@ windows.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+mathed_code_tree = { workspace = true, features = ["mathed-sync"] }
 rand.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 util_macros.workspace = true

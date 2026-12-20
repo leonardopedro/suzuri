@@ -309,6 +309,11 @@ impl TextSystem {
         Ok(())
     }
 
+    /// Resolve a character to a glyph in the given font.
+    pub fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+        self.platform_text_system.glyph_for_char(font_id, ch)
+    }
+
     /// Takes the receiver for missing-glyph reports.
     ///
     /// Only one receiver is available for each text system. Returns `None` when

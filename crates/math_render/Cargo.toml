@@ -13,8 +13,13 @@ path = "src/math_render.rs"
 doctest = false
 
 [dependencies]
+ab_glyph.workspace = true
 anyhow.workspace = true
 gpui.workspace = true
+log.workspace = true
+ratex-font.workspace = true
+ratex-font-loader.workspace = true
+ratex-katex-fonts.workspace = true
 ratex-layout.workspace = true
 ratex-parser.workspace = true
 ratex-svg = { workspace = true, features = ["embed-fonts"] }

@@ -19,7 +19,7 @@ mod zotero;
 
 pub use bibliography::{
     BibEntry, Bibliography, CitationCompletionProvider, CitationSemanticsProvider, citation_key_at,
-    citation_key_start, citation_keys_in, parse_bibliography,
+    citation_key_start, citation_keys_in, parse_bibliography, parse_yaml_bibliography_keys,
 };
 pub use cross_refs::{
     CrossRefIndex, CrossRefKind, CrossRefOccurrence, CrossRefTarget, build_index as build_cross_ref_index,

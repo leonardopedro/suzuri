@@ -354,9 +354,49 @@ fn scan_formulas(source: &str, skipped: &[Range<usize>]) -> Vec<FormulaSpan> {
         }
         match bytes[index] {
             b'\\' => {
-                index += 1;
-                if index < bytes.len() {
-                    index += char_len(bytes[index]);
+                let next = bytes.get(index + 1).copied();
+                match next {
+                    Some(b'[') => {
+                        let line = line_number(source, index);
+                        match find_bracket_close(bytes, index + 2) {
+                            Some(close) => {
+                                let body = &source[index + 2..close];
+                                formulas.push(FormulaSpan {
+                                    line,
+                                    style: "display",
+                                    body: strip_display_tag(body).to_string(),
+                                });
+                                index = close + 2;
+                            }
+                            None => {
+                                formulas.push(FormulaSpan {
+                                    line,
+                                    style: "display",
+                                    body: strip_display_tag(&source[index + 2..]).to_string(),
+                                });
+                                index = bytes.len();
+                            }
+                        }
+                    }
+                    Some(b'(') => {
+                        let line = line_number(source, index);
+                        if let Some(close) = find_bracket_inline_close(bytes, index + 2) {
+                            if close > index + 2 {
+                                formulas.push(FormulaSpan {
+                                    line,
+                                    style: "inline",
+                                    body: source[index + 2..close].to_string(),
+                                });
+                            }
+                            index = close + 2;
+                        } else {
+                            index += 2;
+                        }
+                    }
+                    Some(other) => {
+                        index += 1 + char_len(other);
+                    }
+                    None => index += 1,
                 }
             }
             b'`' => {
@@ -377,7 +417,7 @@ fn scan_formulas(source: &str, skipped: &[Range<usize>]) -> Vec<FormulaSpan> {
                         formulas.push(FormulaSpan {
                             line,
                             style: "display",
-                            body: source[index + 2..close].to_string(),
+                            body: strip_display_tag(&source[index + 2..close]).to_string(),
                         });
                         index = close + 2;
                     }
@@ -385,7 +425,7 @@ fn scan_formulas(source: &str, skipped: &[Range<usize>]) -> Vec<FormulaSpan> {
                         formulas.push(FormulaSpan {
                             line,
                             style: "display",
-                            body: source[index + 2..].to_string(),
+                            body: strip_display_tag(&source[index + 2..]).to_string(),
                         });
                         index = bytes.len();
                     }
@@ -463,6 +503,92 @@ fn find_inline_close(bytes: &[u8], from: usize) -> Option<usize> {
             b'\n' => return None,
             b'$' => return Some(index),
             _ => index += 1,
+        }
+    }
+    None
+}
+
+fn find_bracket_close(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut index = from;
+    while index + 1 < bytes.len() {
+        match bytes[index] {
+            b'\\' if bytes[index + 1] == b']' => return Some(index),
+            b'\\' => index += 2,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn find_bracket_inline_close(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut index = from;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if bytes.get(index + 1) == Some(&b')') => return Some(index),
+            b'\\' => index += 2,
+            b'\n' => return None,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Removes a trailing top-level `\\tag{...}` or `\\tag*{...}` from a display
+/// body, matching the live preview, which draws the tag in the right margin.
+fn strip_display_tag(source: &str) -> &str {
+    let trimmed = source.trim_end();
+    let Some(tag_start) = trailing_math_tag_start(trimmed) else {
+        return source;
+    };
+    let body = trimmed[..tag_start].trim_end();
+    if body.is_empty() { source } else { body }
+}
+
+fn trailing_math_tag_start(source: &str) -> Option<usize> {
+    let mut search_end = source.len();
+    while let Some(index) = source[..search_end].rfind("\\tag") {
+        if source[..index].ends_with('\\') {
+            search_end = index;
+            continue;
+        }
+        let brace_offset = match source[index + "\\tag".len()..].strip_prefix('*') {
+            Some(_) => index + "\\tag*".len(),
+            None => index + "\\tag".len(),
+        };
+        if source.as_bytes().get(brace_offset) != Some(&b'{') {
+            search_end = index;
+            continue;
+        }
+        let Some(close) = matching_brace(source, brace_offset) else {
+            search_end = index;
+            continue;
+        };
+        if close + 1 != source.len() {
+            return None;
+        }
+        return Some(index);
+    }
+    None
+}
+
+fn matching_brace(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (offset, character) in text.get(open..)?.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -644,14 +770,21 @@ fn semantic_report(
     let (mut bib_keys, bib_files) = load_bibliography(note, diagnostics);
     for statement in &references.bibliographies {
         let format = statement.format.as_deref().unwrap_or("bibtex");
-        if !matches!(format, "bibtex" | "biblatex") {
-            continue;
-        }
         let Some(body) = source.get(statement.body.clone()) else {
             continue;
         };
-        for entry in citations::parse_bibliography(body) {
-            bib_keys.insert(entry.key.to_string());
+        match format {
+            "bibtex" | "biblatex" => {
+                for entry in citations::parse_bibliography(body) {
+                    bib_keys.insert(entry.key.to_string());
+                }
+            }
+            "yaml" => {
+                for key in citations::parse_yaml_bibliography_keys(body) {
+                    bib_keys.insert(key);
+                }
+            }
+            _ => {}
         }
     }
     let mut resolved_cites = Vec::new();
@@ -912,4 +1045,57 @@ fn name_delta(first: &Value, second: &Value, field: &str) -> (Vec<Value>, Vec<Va
         .cloned()
         .collect();
     (added, removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spans(source: &str) -> Vec<(String, &'static str)> {
+        scan_formulas(source, &[])
+            .into_iter()
+            .map(|span| (span.body, span.style))
+            .collect()
+    }
+
+    #[test]
+    fn scans_bracket_delimiters() {
+        let source = "Inline \\(a+b\\) and display \\[\n\\frac{a}{b}\n\\] done";
+        let found = spans(source);
+        assert_eq!(
+            found,
+            vec![
+                ("a+b".to_string(), "inline"),
+                ("\n\\frac{a}{b}\n".to_string(), "display"),
+            ]
+        );
+    }
+
+    #[test]
+    fn strips_display_math_tag_from_body() {
+        let source = "$$ x = 1 \\tag{7} $$\n\\[ y = 2 \\tag*{A} \\]";
+        let found = spans(source);
+        assert_eq!(
+            found,
+            vec![
+                (" x = 1".to_string(), "display"),
+                (" y = 2".to_string(), "display"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_delimiters_inside_code() {
+        let source = "`$x$` and \\(`$y$`\\)";
+        let found = spans(source);
+        assert_eq!(found, vec![("`$y$`".to_string(), "inline")]);
+    }
+
+    #[test]
+    fn keeps_tag_inside_environment() {
+        let source = "$$ \\begin{aligned} a \\tag{1} \\end{aligned} $$";
+        let found = spans(source);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].0.contains("\\tag{1}"));
+    }
 }

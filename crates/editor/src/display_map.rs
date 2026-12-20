@@ -175,6 +175,7 @@ pub enum HighlightKey {
     InlineAssist,
     InputComposition,
     MarkdownLivePreview(usize),
+    MathedGlyphPreview,
     MatchingBracket,
     NavigationOverlay(NavigationOverlayKey),
     PendingInput,

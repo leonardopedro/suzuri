@@ -17,3 +17,14 @@ See [@eq:half] and [@smith2020] for the reference.
 Cited via \cite(#bibstart, #bibend, "inline2021") and anchored at \ref(#anchor).
 
 #anchor Anchor text.
+
+\bibliography(#yamlstart, #yamlend, yamlrefs, format: "yaml")
+#yamlstart
+crazy-rich:
+  type: Book
+  title: Crazy Rich Asians
+  author: Kwan, Kevin
+  date: 2014
+#yamlend
+
+Cited via \cite(#yamlstart, #yamlend, "crazy-rich").

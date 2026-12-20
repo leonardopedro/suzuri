@@ -114,6 +114,32 @@ impl QuickActionBar {
             _ => None,
         };
 
+        let history_button = match &preview_target {
+            PreviewTarget::Markdown(editor) if MarkdownPreviewView::is_markdown_file(editor, cx) => {
+                let editor = editor.clone();
+                Some(
+                    IconButton::new("show-mathed-history", IconName::Clock)
+                        .icon_size(IconSize::Small)
+                        .style(ButtonStyle::Subtle)
+                        .tooltip(move |_window, cx| {
+                            Tooltip::for_action(
+                                "Version History",
+                                &markdown_live_preview::ShowMathedHistory,
+                                cx,
+                            )
+                        })
+                        .on_click(move |_, window, cx| {
+                            editor.read(cx).focus_handle(cx).dispatch_action(
+                                &markdown_live_preview::ShowMathedHistory,
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+            }
+            _ => None,
+        };
+
         let button = IconButton::new(button_id, IconName::Eye)
             .icon_size(IconSize::Small)
             .style(ButtonStyle::Subtle)
@@ -192,6 +218,7 @@ impl QuickActionBar {
 
         Some(
             h_flex()
+                .children(history_button)
                 .children(source_mode_button)
                 .child(button)
                 .into_any_element(),
