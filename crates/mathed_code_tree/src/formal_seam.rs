@@ -4,6 +4,33 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+/// One parsed australVM `<module>.verdict.axioms` ledger (EX2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerdictLedger {
+    pub module: String,
+    pub outcome: String,
+    pub solver: String,
+    pub prover: Option<String>,
+    pub edges: Vec<(String, String)>,
+    pub axioms: Vec<(String, String)>,
+}
+
+impl VerdictLedger {
+    pub fn is_admitted(&self) -> bool {
+        matches!(self.outcome.as_str(), "proved" | "admitted")
+    }
+
+    pub fn verdict(&self) -> FormalVerdict {
+        FormalVerdict::Ledger {
+            module: self.module.clone(),
+            outcome: self.outcome.clone(),
+            solver: self.solver.clone(),
+            edges: self.edges.len(),
+            axioms: self.axioms.len(),
+        }
+    }
+}
+
 /// Environment variable that pins the `logos` binary.
 pub const LOGOS_BIN_VAR: &str = "SUZURI_LOGOS_BIN";
 const DEFAULT_LOGOS_BIN: &str = "logos";
@@ -14,20 +41,184 @@ const UNF_HASH_HEX_DIGITS: usize = 64;
 pub enum FormalVerdict {
     Verified { readback: String, unf_hash: String },
     NotConfluent { readback: String },
+    Ledger {
+        module: String,
+        outcome: String,
+        solver: String,
+        edges: usize,
+        axioms: usize,
+    },
     Failed(String),
 }
 
 impl FormalVerdict {
     pub fn is_verified(&self) -> bool {
-        matches!(self, FormalVerdict::Verified { .. })
+        match self {
+            FormalVerdict::Verified { .. } => true,
+            FormalVerdict::Ledger { outcome, .. } => {
+                matches!(outcome.as_str(), "proved" | "admitted")
+            }
+            _ => false,
+        }
     }
 
     pub fn mark(&self) -> &'static str {
         match self {
             FormalVerdict::Verified { .. } => "✓",
             FormalVerdict::NotConfluent { .. } => "!",
+            FormalVerdict::Ledger { outcome, .. } if self.is_verified() => "✓",
+            FormalVerdict::Ledger { .. } => "✗",
             FormalVerdict::Failed(_) => "✗",
         }
+    }
+}
+
+const LEDGER_FIELDS: &[&str] = &[
+    "schema",
+    "module",
+    "outcome",
+    "solver",
+    "prover",
+    "why3_cli",
+    "why3_version",
+    "prover_version",
+    "trusted_edges_digest",
+    "trusted_edges_count",
+    "profile",
+    "hardware_gate",
+    "lane",
+    "hardware_goals",
+    "certificate_sha256",
+    "machine_profile",
+    "machine_profile_sha256",
+    "machine_profile_provenance",
+    "host_profile",
+    "host_profile_sha256",
+    "host_profile_provenance",
+];
+
+/// Parses a `<module>.verdict.axioms` ledger fail-closed. Unknown fields, a
+/// wrong schema, a missing module/outcome/solver or malformed `edge`/`axiom`
+/// rows are refused instead of shown as verified.
+pub fn parse_verdict_ledger(text: &str) -> Result<VerdictLedger, String> {
+    let mut schema: Option<String> = None;
+    let mut module: Option<String> = None;
+    let mut outcome: Option<String> = None;
+    let mut solver: Option<String> = None;
+    let mut prover: Option<String> = None;
+    let mut edges = Vec::new();
+    let mut axioms = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        let lineno = index + 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("ledger:{lineno}: line is not `key = value`"));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key == "edge" {
+            let Some((id, kind)) = value.split_once('|') else {
+                return Err(format!("ledger:{lineno}: edge row has no `id | kind`"));
+            };
+            let id = id.trim();
+            let kind = kind.trim();
+            if id.is_empty() || kind.is_empty() {
+                return Err(format!("ledger:{lineno}: edge row is incomplete"));
+            }
+            edges.push((id.to_string(), kind.to_string()));
+        } else if key == "axiom" {
+            let Some((name, origin)) = value.split_once('|') else {
+                return Err(format!("ledger:{lineno}: axiom row has no `name | origin=`"));
+            };
+            let name = name.trim();
+            let origin = origin.trim();
+            let Some(origin) = origin.strip_prefix("origin=") else {
+                return Err(format!("ledger:{lineno}: axiom row has no origin"));
+            };
+            if name.is_empty() || origin.trim().is_empty() {
+                return Err(format!("ledger:{lineno}: axiom row is incomplete"));
+            }
+            axioms.push((name.to_string(), origin.trim().to_string()));
+        } else if LEDGER_FIELDS.contains(&key) {
+            match key {
+                "schema" => schema = Some(value.to_string()),
+                "module" => module = Some(value.to_string()),
+                "outcome" => outcome = Some(value.to_string()),
+                "solver" => solver = Some(value.to_string()),
+                "prover" => prover = Some(value.to_string()),
+                _ => {}
+            }
+        } else {
+            return Err(format!("ledger:{lineno}: unknown field `{key}`"));
+        }
+    }
+    if schema.as_deref() != Some("1") {
+        return Err("ledger schema is not 1".to_string());
+    }
+    let module = module.filter(|value| !value.is_empty()).ok_or_else(|| {
+        "ledger names no module".to_string()
+    })?;
+    let outcome = outcome
+        .filter(|value| {
+            matches!(
+                value.as_str(),
+                "proved" | "admitted" | "refused" | "unknown" | "no-engine"
+            )
+        })
+        .ok_or_else(|| "ledger has no known outcome".to_string())?;
+    let solver = solver
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "ledger names no solver".to_string())?;
+    Ok(VerdictLedger {
+        module,
+        outcome,
+        solver,
+        prover,
+        edges,
+        axioms,
+    })
+}
+
+/// Resolves `proof:` metadata to a ledger beside the document. A bare module
+/// name maps to `<module>.verdict.axioms`; a path ending in `.verdict.axioms`
+/// (or containing a separator) is used as written, relative to `base_dir`.
+pub fn resolve_verdict_ledger(base_dir: Option<&Path>, proof_id: &str) -> Option<PathBuf> {
+    let proof_id = proof_id.trim();
+    if proof_id.is_empty() {
+        return None;
+    }
+    let candidate = if proof_id.ends_with(".verdict.axioms")
+        || proof_id.contains('/')
+        || proof_id.contains('\\')
+    {
+        let path = Path::new(proof_id);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_dir?.join(path)
+        }
+    } else {
+        base_dir?.join(format!("{proof_id}.verdict.axioms"))
+    };
+    candidate.is_file().then_some(candidate)
+}
+
+/// Reads one ledger file. A missing file is a silent no-op; an unreadable or
+/// malformed file fails closed as a visible `Failed` verdict.
+pub fn verify_verdict_ledger(path: &Path) -> Option<FormalVerdict> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(match parse_verdict_ledger(&text) {
+            Ok(ledger) => ledger.verdict(),
+            Err(reason) => FormalVerdict::Failed(reason),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(FormalVerdict::Failed(format!(
+            "could not read {}: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -71,6 +262,18 @@ impl FormalVerifier {
 
     pub fn calls(&self) -> usize {
         self.calls
+    }
+
+    /// Loads one australVM verdict ledger through the same seam. A missing
+    /// ledger is a no-op; malformed content fails closed.
+    pub fn verify_ledger_path(&mut self, path: &Path) -> Option<FormalVerdict> {
+        let key = format!("ledger:{}", path.display());
+        if let Some(cached) = self.cache.get(&key) {
+            return Some(cached.clone());
+        }
+        let verdict = verify_verdict_ledger(path)?;
+        self.cache.insert(key, verdict.clone());
+        Some(verdict)
     }
 
     /// Changes the kernel binary and drops verdicts from the previous binary.
@@ -322,6 +525,60 @@ mod tests {
             "!"
         );
         assert_eq!(FormalVerdict::Failed("bad".to_string()).mark(), "✗");
+    }
+
+    #[test]
+    fn parses_a_verdict_ledger_and_fails_closed_on_drift() {
+        let text = "# ledger\nschema = 1\nmodule = Demo\noutcome = proved\nsolver = why3\nprover = alt-ergo\nedge = ul5.pass_emission | pass_emission\naxiom = liquid.contract.f.requires | origin=proved\n";
+        let ledger = parse_verdict_ledger(text).expect("valid ledger");
+        assert_eq!(ledger.module, "Demo");
+        assert!(ledger.is_admitted());
+        assert_eq!(
+            ledger.verdict(),
+            FormalVerdict::Ledger {
+                module: "Demo".to_string(),
+                outcome: "proved".to_string(),
+                solver: "why3".to_string(),
+                edges: 1,
+                axioms: 1,
+            }
+        );
+        assert!(matches!(
+            parse_verdict_ledger("schema = 1\nmodule = Demo\noutcome = guessed\nsolver = why3\n"),
+            Err(reason) if reason.contains("outcome")
+        ));
+        assert!(matches!(
+            parse_verdict_ledger("schema = 1\nmodule = Demo\noutcome = proved\nsolver = why3\nunknown = x\n"),
+            Err(reason) if reason.contains("unknown field")
+        ));
+    }
+
+    #[test]
+    fn a_ledger_path_resolves_from_a_module_name_beside_the_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "suzuri-ledger-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("Demo.verdict.axioms");
+        std::fs::write(
+            &path,
+            "schema = 1\nmodule = Demo\noutcome = admitted\nsolver = hardware-gate\n",
+        )
+        .expect("ledger");
+        assert_eq!(resolve_verdict_ledger(Some(&dir), "Demo"), Some(path));
+        assert_eq!(resolve_verdict_ledger(Some(&dir), "Missing"), None);
+        let mut verifier = FormalVerifier::with_binary(None);
+        let verdict = verifier
+            .verify_ledger_path(&dir.join("Demo.verdict.axioms"))
+            .expect("verdict");
+        assert!(verdict.is_verified());
+        assert_eq!(verifier.calls(), 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

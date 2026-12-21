@@ -9737,6 +9737,75 @@ fn formal_output_lines_describe_verdicts() {
             "lexicon miss".to_string()
         )
     );
+    let led = mathed_code_tree::FormalVerdict::Ledger {
+        module: "Demo".to_string(),
+        outcome: "proved".to_string(),
+        solver: "why3".to_string(),
+        edges: 1,
+        axioms: 2,
+    };
+    assert_eq!(
+        formal_output_lines(&led),
+        (
+            "✓ Formal ledger admitted: Demo (proved)".to_string(),
+            "why3 · 1 edge(s) · 2 axiom(s)".to_string()
+        )
+    );
+    assert!(led.is_verified());
+    assert_eq!(led.mark(), "✓");
+    let refused = mathed_code_tree::FormalVerdict::Ledger {
+        module: "Demo".to_string(),
+        outcome: "refused".to_string(),
+        solver: "why3".to_string(),
+        edges: 1,
+        axioms: 0,
+    };
+    assert_eq!(
+        formal_output_lines(&refused),
+        (
+            "✗ Formal ledger not admitted: Demo (refused)".to_string(),
+            "why3 · 1 edge(s) · 0 axiom(s)".to_string()
+        )
+    );
+    assert!(!refused.is_verified());
+    assert_eq!(refused.mark(), "✗");
+}
+
+#[test]
+fn formal_ledger_metadata_resolves_a_ledger_beside_the_note() {
+    let dir = std::env::temp_dir().join(format!(
+        "suzuri-formal-ledger-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(
+        dir.join("Demo.verdict.axioms"),
+        "schema = 1\nmodule = Demo\noutcome = proved\nsolver = why3\nprover = alt-ergo\nedge = ul5.pass_emission | pass_emission\naxiom = liquid.contract.f.requires | origin=proved\n",
+    )
+    .expect("ledger");
+    let verdict = formal_ledger_verdict(Some(&dir), Some("Demo")).expect("ledger verdict");
+    assert!(verdict.is_verified());
+    assert!(matches!(
+        formal_output_lines(&verdict),
+        (heading, detail)
+            if heading == "✓ Formal ledger admitted: Demo (proved)"
+                && detail == "why3 · 1 edge(s) · 1 axiom(s)"
+    ));
+    assert_eq!(formal_ledger_verdict(Some(&dir), Some("Missing")), None);
+    std::fs::write(
+        dir.join("Broken.verdict.axioms"),
+        "schema = 1\nmodule = Broken\noutcome = guessed\nsolver = why3\n",
+    )
+    .expect("broken ledger");
+    assert!(matches!(
+        formal_ledger_verdict(Some(&dir), Some("Broken")),
+        Some(mathed_code_tree::FormalVerdict::Failed(_))
+    ));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[gpui::test]

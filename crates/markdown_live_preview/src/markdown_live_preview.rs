@@ -2173,6 +2173,17 @@ struct DesiredBlock<'a> {
     embed: Option<EmbedState>,
 }
 
+/// Resolves a `\formal` `proof:` metadata value to an australVM verdict ledger
+/// beside the note. A missing ledger is a no-op; malformed content is a
+/// visible failed verdict.
+fn formal_ledger_verdict(
+    base_directory: Option<&Path>,
+    proof_id: Option<&str>,
+) -> Option<mathed_code_tree::FormalVerdict> {
+    let path = mathed_code_tree::resolve_verdict_ledger(base_directory, proof_id?)?;
+    mathed_code_tree::verify_verdict_ledger(&path)
+}
+
 /// Adds one derived output block per `\formal` statement whose kernel
 /// verdict is known. The source text is left untouched; the block is anchored
 /// at the caption start and placed below that row.
@@ -2197,20 +2208,32 @@ fn attach_formal_outputs(markers: &mut MarkerSet, editor: &mut Editor, cx: &mut 
     let binary = mathed_code_tree::FormalVerifier::new()
         .binary()
         .map(Path::to_path_buf);
-    if let Some(binary) = binary {
-        let mut pending_requests = Vec::new();
-        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
-            for formal in &trees.formals {
-                let sentence = formal.spec.cnl.clone();
-                if addon.formal_verdicts.contains_key(&sentence) {
-                    continue;
-                }
+    let base_directory = buffer_base_directory(editor, cx);
+    let mut pending_requests = Vec::new();
+    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+        for formal in &trees.formals {
+            let sentence = formal.spec.cnl.clone();
+            if addon.formal_verdicts.contains_key(&sentence) {
+                continue;
+            }
+            if let Some(verdict) =
+                formal_ledger_verdict(base_directory.as_deref(), formal.spec.proof_id.as_deref())
+            {
                 addon
                     .formal_verdicts
-                    .insert(sentence.clone(), FormalVerdictState::Pending);
-                pending_requests.push(sentence);
+                    .insert(sentence, FormalVerdictState::Ready(verdict));
+                continue;
             }
+            if binary.is_none() {
+                continue;
+            }
+            addon
+                .formal_verdicts
+                .insert(sentence.clone(), FormalVerdictState::Pending);
+            pending_requests.push(sentence);
         }
+    }
+    if let Some(binary) = binary {
         for sentence in pending_requests {
             let binary = binary.clone();
             let request = sentence.clone();
@@ -9127,6 +9150,22 @@ fn formal_output_lines(
             "! Formal check: no unique normal form".to_string(),
             readback.clone(),
         ),
+        mathed_code_tree::FormalVerdict::Ledger {
+            module,
+            outcome,
+            solver,
+            edges,
+            axioms,
+        } => {
+            let admitted = matches!(outcome.as_str(), "proved" | "admitted");
+            let heading = if admitted {
+                format!("✓ Formal ledger admitted: {module} ({outcome})")
+            } else {
+                format!("✗ Formal ledger not admitted: {module} ({outcome})")
+            };
+            let detail = format!("{solver} · {edges} edge(s) · {axioms} axiom(s)");
+            (heading, detail)
+        }
         mathed_code_tree::FormalVerdict::Failed(reason) => (
             "✗ Formal check failed".to_string(),
             reason.clone(),
@@ -9146,6 +9185,12 @@ fn render_formal_output(
         let accent = match &verdict {
             mathed_code_tree::FormalVerdict::Verified { .. } => status.success,
             mathed_code_tree::FormalVerdict::NotConfluent { .. } => status.warning,
+            mathed_code_tree::FormalVerdict::Ledger { outcome, .. }
+                if matches!(outcome.as_str(), "proved" | "admitted") =>
+            {
+                status.success
+            }
+            mathed_code_tree::FormalVerdict::Ledger { .. } => status.error,
             mathed_code_tree::FormalVerdict::Failed(_) => status.error,
         };
         let (heading, detail) = formal_output_lines(&verdict);

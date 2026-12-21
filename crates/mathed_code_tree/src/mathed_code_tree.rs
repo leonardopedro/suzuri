@@ -30,7 +30,10 @@ pub use mathed_sync::{
 };
 #[cfg(feature = "mathed-sync")]
 pub use rfc1751::u64_to_rfc1751;
-pub use formal_seam::{FormalVerdict, FormalVerifier, LOGOS_BIN_VAR};
+pub use formal_seam::{
+    FormalVerdict, FormalVerifier, LOGOS_BIN_VAR, VerdictLedger, parse_verdict_ledger,
+    resolve_verdict_ledger, verify_verdict_ledger,
+};
 pub use kernel_seam::{
     KERNEL_BIN_VAR, KERNEL_TRANSPORT_VAR, KernelBridge, KernelOutput, KernelTransport,
     decode_jupyter_frames, decode_jupyter_partial, encode_jupyter_frame,
