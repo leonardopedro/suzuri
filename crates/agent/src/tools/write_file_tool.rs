@@ -1440,6 +1440,49 @@ mod tests {
         assert_eq!(on_disk, "on disk content plus user edit");
     }
 
+    #[gpui::test]
+    async fn test_streaming_write_refuses_marked_markdown_document(cx: &mut TestAppContext) {
+        let (write_tool, project, _action_log, _fs, _thread) =
+            setup_test(cx, json!({"Note.md": "#sec Hello #end\n"})).await;
+        project.read_with(cx, |project, _cx| {
+            project.languages().add(language::markdown_lang());
+        });
+        let project_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("root/Note.md", cx)
+            })
+            .expect("project path");
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(project_path, cx))
+            .await
+            .expect("open buffer");
+        let result = cx
+            .update(|cx| {
+                write_tool.clone().run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: "root/Note.md".into(),
+                        content: "replaced".into(),
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+        let EditSessionOutput::Error { error, .. } =
+            result.expect_err("a whole-file write must not replace markers")
+        else {
+            panic!("expected an error");
+        };
+        assert!(
+            error.contains("outside the #id marker spans"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "#sec Hello #end\n"
+        );
+    }
+
     async fn setup_test_with_fs(
         cx: &mut TestAppContext,
         fs: Arc<project::FakeFs>,

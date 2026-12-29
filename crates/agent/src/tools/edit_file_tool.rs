@@ -3232,6 +3232,117 @@ mod tests {
         assert_eq!(err.to_string(), "missing field `old_text`");
     }
 
+    struct RecordingMarkerRouter {
+        staged: std::sync::Mutex<Vec<(String, std::ops::Range<usize>, String)>>,
+    }
+
+    impl RecordingMarkerRouter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                staged: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn staged(&self) -> Vec<(String, std::ops::Range<usize>, String)> {
+            self.staged.lock().expect("router lock").clone()
+        }
+    }
+
+    impl crate::MarkerApprovalRouter for RecordingMarkerRouter {
+        fn stage(
+            &self,
+            _buffer: &Entity<language::Buffer>,
+            marker_id: &str,
+            range: std::ops::Range<usize>,
+            replacement: &str,
+            _cx: &mut gpui::App,
+        ) -> Result<(), String> {
+            self.staged.lock().expect("router lock").push((
+                marker_id.to_owned(),
+                range,
+                replacement.to_owned(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[gpui::test]
+    async fn test_marker_scoped_markdown_edit_is_staged_for_approval(
+        cx: &mut TestAppContext,
+    ) {
+        let (edit_tool, project, _action_log, _fs, _thread) = setup_test(
+            cx,
+            json!({"Note.md": "#sec Hello #end\nplain\n"}),
+        )
+        .await;
+        project.read_with(cx, |project, _cx| {
+            project.languages().add(language::markdown_lang());
+        });
+        let router = RecordingMarkerRouter::new();
+        cx.update(|cx| crate::set_marker_approval_router(cx, router.clone()));
+        let path = project.read_with(cx, |project, cx| {
+            project
+                .find_project_path("root/Note.md", cx)
+                .expect("project path")
+        });
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .expect("open buffer");
+        let original = "#sec Hello #end\nplain\n";
+
+        let (mut sender, input) = ToolInput::<EditFileToolInput>::test();
+        let (event_stream, _receiver) = ToolCallEventStream::test();
+        let task = cx.update(|cx| edit_tool.clone().run(input, event_stream, cx));
+        sender.send_full(json!({
+            "path": "root/Note.md",
+            "edits": [{"old_text": "Hello", "new_text": "Hi"}]
+        }));
+        let result = task.await.expect("tool result");
+        let EditFileToolOutput::Success {
+            pending_markers,
+            new_text,
+            ..
+        } = result
+        else {
+            panic!("expected a staged pending edit: {result:?}");
+        };
+        assert_eq!(pending_markers, vec!["sec".to_owned()]);
+        assert_eq!(new_text, original, "staged edit must not change the buffer");
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), original);
+        assert_eq!(
+            router.staged(),
+            vec![(
+                "sec".to_owned(),
+                5..10,
+                "Hi".to_owned()
+            )],
+            "the in-span edit must be routed to the approval UI"
+        );
+
+        let (mut sender, input) = ToolInput::<EditFileToolInput>::test();
+        let (event_stream, _receiver) = ToolCallEventStream::test();
+        let task = cx.update(|cx| edit_tool.clone().run(input, event_stream, cx));
+        sender.send_full(json!({
+            "path": "root/Note.md",
+            "edits": [{"old_text": "#sec", "new_text": "#other"}]
+        }));
+        let result = task.await.expect_err("out-of-span edit must be refused");
+        let EditFileToolOutput::Error { error, .. } = result else {
+            panic!("expected an error: {result:?}");
+        };
+        assert!(
+            error.contains("outside the #id marker spans"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), original);
+        assert_eq!(
+            router.staged().len(),
+            1,
+            "a refused edit must not reach the approval UI"
+        );
+    }
+
     async fn setup_test_with_fs(
         cx: &mut TestAppContext,
         fs: Arc<project::FakeFs>,

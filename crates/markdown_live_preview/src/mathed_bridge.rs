@@ -184,9 +184,8 @@ fn on_buffer_event(
                         }
                         replica.map(BufferEditOrigin::GuestReplica)
                     }
-                    BufferEditSource::User | BufferEditSource::Agent => {
-                        Some(BufferEditOrigin::Local)
-                    }
+                    BufferEditSource::User => Some(BufferEditOrigin::Local),
+                    BufferEditSource::Agent => Some(BufferEditOrigin::Agent),
                 }
             };
             addon.observe_text(&text, origin, cx);
@@ -343,6 +342,30 @@ impl MathedBridgeAddon {
             self.last_text = Some(text.to_owned());
         }
     }
+}
+
+/// Accept a marker-scoped agent edit as one buffer transaction. The edit is
+/// tagged with [`BufferEditSource::Agent`] so the live Loro bridge records one
+/// commit with `agent` origin, and the edit can be undone in one step.
+pub(crate) fn accept_agent_edit(
+    buffer: &gpui::Entity<Buffer>,
+    edit: &crate::composer_approval::PendingAgentEdit,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let current = buffer.read_with(cx, |buffer, _| buffer.text());
+    if current != edit.original_text() {
+        anyhow::bail!("agent proposal is stale; buffer text changed after it was created");
+    }
+    let applied = buffer.update(cx, |buffer, cx| {
+        buffer.start_transaction();
+        let applied = buffer.edit([(edit.range(), edit.replacement().to_owned())], None, cx);
+        buffer.end_transaction_with_source(BufferEditSource::Agent, cx);
+        applied.is_some()
+    });
+    if !applied {
+        anyhow::bail!("buffer rejected the agent edit");
+    }
+    Ok(())
 }
 
 /// Import one Loro delta into the host bridge and apply its text change to the

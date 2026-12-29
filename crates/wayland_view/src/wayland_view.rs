@@ -243,10 +243,13 @@ pub fn init(cx: &mut App) {
                     if let Some((window_handle, weak_view)) = windows.get(&window_id).cloned()
                         && let Some(view) = weak_view.upgrade()
                     {
-                        if let Err(error) = window_handle.update(cx, |_, window, cx| {
-                            view.update(cx, |view, cx| view.refresh_frame(window, cx));
-                        }) {
-                            log::debug!("wayland_view: skipping frame refresh: {error}");
+                        // A shaded figure does not wake its window for frames.
+                        if !view.read(cx).is_paused() {
+                            if let Err(error) = window_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| view.refresh_frame(window, cx));
+                            }) {
+                                log::debug!("wayland_view: skipping frame refresh: {error}");
+                            }
                         }
                     }
                 }

@@ -8,6 +8,15 @@ license = "GPL-3.0-or-later"
 [lints]
 workspace = true
 
+[features]
+default = ["tier2-wayland"]
+# The tier-2 Wayland compositor and PTY figure embedding. Without it a figure
+# fence still parses and renders its tab, but no embedded client or PTY starts.
+tier2-wayland = ["dep:terminal_view", "terminal_view/math-mode", "dep:wayland_view"]
+# The tier-3 wide-screen Composer Helm strip. The Helm components always
+# compile; the feature lets the host decide whether to mount the panel.
+tier3-ide = []
+
 [lib]
 path = "src/markdown_live_preview.rs"
 
@@ -24,6 +33,7 @@ gpui.workspace = true
 icu_segmenter.workspace = true
 image.workspace = true
 log.workspace = true
+host_protocol.workspace = true
 language.workspace = true
 lsp.workspace = true
 markdown.workspace = true
@@ -36,9 +46,10 @@ paths.workspace = true
 project.workspace = true
 pulldown-cmark.workspace = true
 settings.workspace = true
+streaming_diff.workspace = true
 suzuri_recovery.workspace = true
 task.workspace = true
-terminal_view.workspace = true
+terminal_view = { workspace = true, optional = true }
 text.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
@@ -46,7 +57,7 @@ tree-sitter.workspace = true
 ui.workspace = true
 urlencoding.workspace = true
 util.workspace = true
-wayland_view.workspace = true
+wayland_view = { workspace = true, optional = true }
 workspace.workspace = true
 zed_actions.workspace = true
 
@@ -69,6 +80,8 @@ zlog.workspace = true
 client = { workspace = true, features = ["test-support"] }
 clock = { workspace = true, features = ["test-support"] }
 extension.workspace = true
+acp_thread = { workspace = true, features = ["test-support"] }
+buffer_diff.workspace = true
 http_client = { workspace = true, features = ["test-support"] }
 managed_resources.workspace = true
 pdf_viewer.workspace = true

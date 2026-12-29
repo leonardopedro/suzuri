@@ -643,30 +643,6 @@ enum MathEntry {
     Failed,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct PreparedMathKey {
-    source: SharedString,
-    style: MathStyle,
-    font_size_bits: u32,
-    color_bits: [u32; 4],
-}
-
-impl PreparedMathKey {
-    fn new(source: SharedString, style: MathStyle, font_size: f32, color: Hsla) -> Self {
-        Self {
-            source,
-            style,
-            font_size_bits: font_size.to_bits(),
-            color_bits: [
-                color.h.to_bits(),
-                color.s.to_bits(),
-                color.l.to_bits(),
-                color.a.to_bits(),
-            ],
-        }
-    }
-}
-
 enum PreparedMathEntry {
     Pending,
     Ready(Arc<PreparedMath>),
@@ -676,7 +652,7 @@ enum PreparedMathEntry {
 #[derive(Default)]
 struct MathCache {
     images: HashMap<(SharedString, MathStyle), MathEntry>,
-    prepared: HashMap<PreparedMathKey, PreparedMathEntry>,
+    prepared: HashMap<(SharedString, MathStyle), PreparedMathEntry>,
     /// Parsed sources, so a terminal that repaints for a blinking cursor does
     /// not re-parse every visible block each frame.
     blocks: HashMap<SharedString, Arc<Vec<BlockNode>>>,
@@ -691,11 +667,9 @@ impl gpui::Global for MathCache {}
 fn prepared_math(
     source: &SharedString,
     style: MathStyle,
-    font_size: f32,
-    color: Hsla,
     cx: &mut App,
 ) -> Option<Arc<PreparedMath>> {
-    let key = PreparedMathKey::new(source.clone(), style, font_size, color);
+    let key = (source.clone(), style);
     let cached = cx.try_global::<MathCache>().and_then(|cache| {
         cache.prepared.get(&key).map(|entry| match entry {
             PreparedMathEntry::Ready(prepared) => Some(prepared.clone()),
@@ -715,16 +689,13 @@ fn prepared_math(
         .prepared
         .insert(key.clone(), PreparedMathEntry::Pending);
     let source_for_spawn = source.clone();
+    let source_for_log = source.clone();
     let source_for_fallback = source.clone();
     let text_system = cx.text_system().clone();
     cx.spawn(async move |cx| {
-        let theme = MathTheme {
-            text_color: color,
-            font_size,
-        };
         let prepared = cx
             .background_spawn(async move {
-                PreparedMath::prepare(&source_for_spawn, style, &theme, &text_system)
+                PreparedMath::compile(&source_for_spawn, style, &text_system)
             })
             .await;
         cx.update(move |cx| {
@@ -735,13 +706,19 @@ fn prepared_math(
                         .insert(key, PreparedMathEntry::Ready(Arc::new(prepared)));
                 }
                 Err(error) => {
-                    log::debug!("terminal markdown: prepared math did not compile: {error:#}");
+                    let is_parse_error = math_render::is_parse_error(&error);
+                    log::debug!(
+                        "terminal markdown: formula {:?} did not compile: {error:#}",
+                        source_for_log
+                    );
                     cx.global_mut::<MathCache>()
                         .prepared
                         .insert(key, PreparedMathEntry::Failed);
-                    // SVG is the fallback for a formula the GPUI path cannot
-                    // compile, so it is only requested when preparation fails.
-                    request_math_render((source_for_fallback, style), cx);
+                    // Syntax errors fail both renderers identically, so only
+                    // request the SVG fallback for non-parse failures.
+                    if !is_parse_error {
+                        request_math_render((source_for_fallback, style), cx);
+                    }
                 }
             }
             cx.refresh_windows();
@@ -765,11 +742,21 @@ const MATH_FONT_SCALE: f32 = 1.21;
 /// against its neighbours.
 const ROW_MATH_CLEARANCE_EM: f32 = 0.1;
 
-/// Where a formula's SVG fallback stands, without starting a render.
-fn cached_math_entry(source: &SharedString, style: MathStyle, cx: &App) -> MathEntry {
-    cx.try_global::<MathCache>()
-        .and_then(|cache| cache.images.get(&(source.clone(), style)).cloned())
-        .unwrap_or(MathEntry::Pending)
+/// Returns the SVG fallback entry when present, or `MathEntry::Failed` when
+/// prepared compilation failed without spawning a redundant SVG render.
+fn fallback_math_entry(source: &SharedString, style: MathStyle, cx: &App) -> MathEntry {
+    let key = (source.clone(), style);
+    let Some(cache) = cx.try_global::<MathCache>() else {
+        return MathEntry::Pending;
+    };
+    if let Some(entry) = cache.images.get(&key) {
+        return entry.clone();
+    }
+    if matches!(cache.prepared.get(&key), Some(PreparedMathEntry::Failed)) {
+        MathEntry::Failed
+    } else {
+        MathEntry::Pending
+    }
 }
 
 /// Where a formula's render stands, starting it the first time it is seen.
@@ -1043,7 +1030,7 @@ fn render_math(
     cx: &mut App,
 ) -> AnyElement {
     let em = style.font_size * MATH_FONT_SCALE;
-    if let Some(prepared) = prepared_math(source, math_style, em, style.text, cx) {
+    if let Some(prepared) = prepared_math(source, math_style, cx) {
         let width = px(prepared.width_em * em);
         let height = px(prepared.total_height_em() * em);
         let depth = prepared.depth_em * em;
@@ -1063,7 +1050,7 @@ fn render_math(
             .into_any_element();
     }
 
-    let entry = cached_math_entry(source, math_style, cx);
+    let entry = fallback_math_entry(source, math_style, cx);
     let image = match &entry {
         MathEntry::Ready(image) => image,
         _ => return source_fallback(source.clone(), &entry, style),
@@ -1109,19 +1096,13 @@ pub fn row_growth(
 
     for formula in math {
         let source = SharedString::from(formula.source.clone());
-        let key = (source.clone(), formula.style);
-        let prepared = cache.prepared.iter().find_map(|(prepared_key, entry)| {
-            if prepared_key.source == source && prepared_key.style == formula.style {
-                match entry {
-                    PreparedMathEntry::Ready(prepared) => {
-                        Some((prepared.width_em, prepared.total_height_em()))
-                    }
-                    PreparedMathEntry::Pending | PreparedMathEntry::Failed => None,
-                }
-            } else {
-                None
+        let key = (source, formula.style);
+        let prepared = match cache.prepared.get(&key) {
+            Some(PreparedMathEntry::Ready(prepared)) => {
+                Some((prepared.width_em, prepared.total_height_em()))
             }
-        });
+            _ => None,
+        };
         let metrics = prepared.or_else(|| match cache.images.get(&key) {
             Some(MathEntry::Ready(image)) => Some((image.width_em, image.total_height_em)),
             _ => None,
@@ -1269,9 +1250,9 @@ pub fn row_math_overlay(
 ) -> AnyElement {
     let source = SharedString::from(math.source.clone());
     let natural_em = style.font_size * MATH_FONT_SCALE;
-    let natural_prepared = prepared_math(&source, math.style, natural_em, style.text, cx);
-    let entry = cached_math_entry(&source, math.style, cx);
-    let metrics = natural_prepared
+    let prepared = prepared_math(&source, math.style, cx);
+    let entry = fallback_math_entry(&source, math.style, cx);
+    let metrics = prepared
         .as_ref()
         .map(|prepared| {
             (
@@ -1304,11 +1285,6 @@ pub fn row_math_overlay(
             }
             let height = total_height_em * em;
             let depth = depth_em * em;
-            let prepared = if (em - natural_em).abs() < f32::EPSILON {
-                natural_prepared
-            } else {
-                prepared_math(&source, math.style, em, style.text, cx)
-            };
             let top = match math.style {
                 MathStyle::Inline => {
                     let baseline_offset = match &prepared {
@@ -1615,29 +1591,28 @@ mod tests {
     #[gpui::test]
     fn prepared_math_is_cached_in_the_background(cx: &mut gpui::TestAppContext) {
         let source = SharedString::from("\\frac{1}{2}");
-        let color = gpui::black();
         let font_size = 16.0;
         cx.update(|cx| {
             assert!(
-                prepared_math(&source, MathStyle::Inline, font_size, color, cx).is_none(),
+                prepared_math(&source, MathStyle::Inline, cx).is_none(),
                 "the first request must not block on compile"
             );
         });
         cx.run_until_parked();
         cx.update(|cx| {
-            let key = PreparedMathKey::new(source.clone(), MathStyle::Inline, font_size, color);
+            let key = (source.clone(), MathStyle::Inline);
             let cache = cx.global::<MathCache>();
             let Some(PreparedMathEntry::Ready(prepared)) = cache.prepared.get(&key) else {
                 panic!("prepared math should be cached after the background compile");
             };
-            assert!(!prepared.quads.is_empty(), "fraction bar should be cached");
+            assert!(prepared.quads().next().is_some(), "fraction bar should be cached");
             assert_eq!(
                 prepared.baseline_offset(font_size),
                 gpui::px(prepared.height_em * font_size)
             );
-            let first = prepared_math(&source, MathStyle::Inline, font_size, color, cx)
+            let first = prepared_math(&source, MathStyle::Inline, cx)
                 .expect("a ready entry should be returned");
-            let second = prepared_math(&source, MathStyle::Inline, font_size, color, cx)
+            let second = prepared_math(&source, MathStyle::Inline, cx)
                 .expect("a cache hit should be returned");
             assert!(Arc::ptr_eq(&first, &second), "prepared math should be reused");
             assert!(
@@ -1650,16 +1625,9 @@ mod tests {
     #[gpui::test]
     fn row_growth_uses_prepared_math_without_svg(cx: &mut gpui::TestAppContext) {
         let source = SharedString::from("\\frac{a}{b}");
-        let color = gpui::black();
         let font_size = 14.0;
         cx.update(|cx| {
-            prepared_math(
-                &source,
-                MathStyle::Display,
-                font_size * MATH_FONT_SCALE,
-                color,
-                cx,
-            );
+            prepared_math(&source, MathStyle::Display, cx);
         });
         cx.run_until_parked();
         cx.update(|cx| {
@@ -1677,6 +1645,28 @@ mod tests {
             let growth = row_growth(&math, px(20.0), font_size, px(8.0), 2, cx);
             assert!(growth[0] > 0.0, "a prepared fraction must grow its row");
             assert_eq!(growth[1], 0.0);
+        });
+    }
+
+    #[gpui::test]
+    fn parse_error_skips_svg_fallback_and_reports_failed_entry(cx: &mut gpui::TestAppContext) {
+        let source = SharedString::from(r"\frac{a}{");
+        cx.update(|cx| {
+            assert!(prepared_math(&source, MathStyle::Inline, cx).is_none());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let key = (source.clone(), MathStyle::Inline);
+            let cache = cx.global::<MathCache>();
+            assert!(matches!(cache.prepared.get(&key), Some(PreparedMathEntry::Failed)));
+            assert!(
+                !cache.images.contains_key(&key),
+                "parse errors must not spawn a redundant SVG fallback"
+            );
+            assert!(matches!(
+                fallback_math_entry(&source, MathStyle::Inline, cx),
+                MathEntry::Failed
+            ));
         });
     }
 

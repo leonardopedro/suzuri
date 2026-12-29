@@ -1,9 +1,53 @@
 mod persistence;
 pub mod terminal_element;
+#[cfg(feature = "math-mode")]
 mod terminal_markdown;
 pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
+
+#[cfg(feature = "math-mode")]
+pub(crate) type RowTops = terminal_markdown::RowTops;
+#[cfg(not(feature = "math-mode"))]
+pub(crate) type RowTops = uniform_rows::RowTops;
+
+/// Uniform row geometry for builds without `math-mode`: every row is one line
+/// high, and a pointer position maps back onto the grid unchanged.
+#[cfg(not(feature = "math-mode"))]
+pub(crate) mod uniform_rows {
+    use gpui::{Pixels, px};
+
+    #[derive(Clone, Debug, Default)]
+    pub struct RowTops {
+        line_height: Pixels,
+    }
+
+    impl RowTops {
+        pub fn new(_origin: Pixels, line_height: Pixels, _growth: Vec<f32>) -> Self {
+            Self { line_height }
+        }
+
+        pub fn line_height(&self) -> Pixels {
+            self.line_height
+        }
+
+        pub fn top_offset(&self, line: i32) -> Pixels {
+            px(line as f32 * f32::from(self.line_height))
+        }
+
+        pub fn text_offset(&self, line: i32) -> Pixels {
+            self.top_offset(line)
+        }
+
+        pub fn height(&self, _line: i32) -> Pixels {
+            self.line_height
+        }
+
+        pub fn uniform_y(&self, y: Pixels) -> Pixels {
+            y
+        }
+    }
+}
 
 use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
@@ -77,6 +121,32 @@ fn viewport_line_for_point(point: Point, display_offset: usize) -> Option<usize>
 }
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Replace control and bidi-format characters in terminal titles with spaces.
+/// Process names, argv, and custom titles can carry these characters, and the
+/// tab label and tooltip must not let them reorder or overwrite host chrome.
+fn sanitize_title_text(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control()
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
 
 /// Sends the specified text directly to the terminal.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Action)]
@@ -152,6 +222,9 @@ pub struct TerminalView {
     // When `None`, visibility is derived from `mode` (hidden for embedded terminals).
     show_workspace_actions: Option<bool>,
     blinking_terminal_enabled: bool,
+    /// Set while the terminal is hidden inside a shaded figure: output still
+    /// reaches the terminal model, but no repaint or blink is requested.
+    paused: bool,
     needs_serialize: bool,
     custom_title: Option<String>,
     hover: Option<HoverTarget>,
@@ -162,16 +235,19 @@ pub struct TerminalView {
     scroll_top: Pixels,
     /// Row geometry as last laid out, including the rows a formula made
     /// taller; pointer positions have to be mapped back through it.
-    pub(crate) math_row_tops: terminal_markdown::RowTops,
+    pub(crate) math_row_tops: RowTops,
     /// The commands offered for the formula being typed at the prompt, as the
     /// last frame found them. The element refreshes it every frame; the keys
     /// only move through it and accept a command.
+    #[cfg(feature = "math-mode")]
     pub(crate) math_completion: Option<MathCompletionState>,
     /// The glyph preview for the run being typed at the prompt, refreshed
     /// each frame like `math_completion`.
+    #[cfg(feature = "math-mode")]
     pub(crate) math_glyph_preview: Option<terminal_markdown::MathGlyphPreview>,
     /// A preview dismissed with Escape at a given cursor position, so
     /// repainting the unchanged grid does not bring it back.
+    #[cfg(feature = "math-mode")]
     pub(crate) suppressed_glyph_preview: Option<terminal_markdown::MathGlyphPreview>,
     pub(crate) long_press_char_selection: bool,
     pub(crate) selection_handle_drag: Option<TerminalSelectionHandleDrag>,
@@ -187,6 +263,7 @@ pub struct TerminalView {
 }
 
 /// A completion list the terminal is showing over the cursor row.
+#[cfg(feature = "math-mode")]
 #[derive(Clone, PartialEq)]
 pub(crate) struct MathCompletionState {
     pub(crate) completion: terminal_markdown::MathCompletion,
@@ -307,7 +384,11 @@ impl TerminalView {
         let subscriptions = vec![
             focus_in,
             focus_out,
-            cx.observe(&blink_manager, |_, _, cx| cx.notify()),
+            cx.observe(&blink_manager, |view, _, cx| {
+                if !view.paused {
+                    cx.notify();
+                }
+            }),
             cx.observe_global::<SettingsStore>(Self::settings_changed),
         ];
 
@@ -321,6 +402,7 @@ impl TerminalView {
             cursor_shape,
             blink_manager,
             blinking_terminal_enabled: false,
+            paused: false,
             hover: None,
             hover_tooltip_update: Task::ready(()),
             mode: TerminalMode::Standalone,
@@ -332,9 +414,12 @@ impl TerminalView {
             show_breadcrumbs: TerminalSettings::get_global(cx).toolbar.breadcrumbs,
             block_below_cursor: None,
             scroll_top: Pixels::ZERO,
-            math_row_tops: terminal_markdown::RowTops::default(),
+            math_row_tops: RowTops::default(),
+            #[cfg(feature = "math-mode")]
             math_completion: None,
+            #[cfg(feature = "math-mode")]
             math_glyph_preview: None,
+            #[cfg(feature = "math-mode")]
             suppressed_glyph_preview: None,
             long_press_char_selection: false,
             selection_handle_drag: None,
@@ -552,7 +637,7 @@ impl TerminalView {
             } else {
                 // Only set custom_title if the text differs from the terminal's dynamic title.
                 // This prevents subtle layout changes when clicking away without making changes.
-                let terminal_title = self.terminal.read(cx).title(true);
+                let terminal_title = sanitize_title_text(&self.terminal.read(cx).title(true));
                 if new_label == terminal_title {
                     None
                 } else {
@@ -579,6 +664,7 @@ impl TerminalView {
             .custom_title
             .clone()
             .unwrap_or_else(|| self.terminal.read(cx).title(true));
+        let current_label = sanitize_title_text(&current_label);
 
         let rename_editor = cx.new(|cx| Editor::single_line(window, cx));
         let rename_editor_subscription = cx.subscribe_in(&rename_editor, window, {
@@ -1080,6 +1166,25 @@ impl TerminalView {
         self.blink_manager.update(cx, BlinkManager::pause_blinking);
     }
 
+    /// Stops requesting repaints and cursor blinks while the view sits inside
+    /// a shaded figure. Output is still collected by the terminal model, so
+    /// unfolding shows the current screen without losing data.
+    pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.blink_manager.update(cx, BlinkManager::pause_blinking);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
     pub fn terminal(&self) -> &Entity<Terminal> {
         &self.terminal
     }
@@ -1344,7 +1449,11 @@ fn subscribe_for_terminal_events(
     window: &mut Window,
     cx: &mut Context<TerminalView>,
 ) -> Vec<Subscription> {
-    let terminal_subscription = cx.observe(terminal, |_, _, cx| cx.notify());
+    let terminal_subscription = cx.observe(terminal, |view, _, cx| {
+        if !view.paused {
+            cx.notify();
+        }
+    });
     let mut previous_cwd = None;
     let terminal_events_subscription = cx.subscribe_in(
         terminal,
@@ -1358,11 +1467,13 @@ fn subscribe_for_terminal_events(
 
             match event {
                 Event::Wakeup => {
-                    cx.notify();
-                    window.invalidate_character_coordinates();
-                    cx.emit(Event::Wakeup);
-                    cx.emit(ItemEvent::UpdateTab);
-                    cx.emit(SearchEvent::MatchesInvalidated);
+                    if !terminal_view.paused {
+                        cx.notify();
+                        window.invalidate_character_coordinates();
+                        cx.emit(Event::Wakeup);
+                        cx.emit(ItemEvent::UpdateTab);
+                        cx.emit(SearchEvent::MatchesInvalidated);
+                    }
                 }
 
                 Event::OutputReplaced => {
@@ -1372,11 +1483,13 @@ fn subscribe_for_terminal_events(
                     terminal_view.scroll_handle.future_display_offset.set(None);
                     terminal_view.scroll_handle.update(terminal.read(cx));
                     terminal_view.block_below_cursor = None;
-                    window.invalidate_character_coordinates();
-                    cx.emit(SearchEvent::MatchesInvalidated);
-                    cx.emit(SearchEvent::ActiveMatchChanged);
-                    cx.emit(ItemEvent::UpdateTab);
-                    cx.notify();
+                    if !terminal_view.paused {
+                        window.invalidate_character_coordinates();
+                        cx.emit(SearchEvent::MatchesInvalidated);
+                        cx.emit(SearchEvent::ActiveMatchChanged);
+                        cx.emit(ItemEvent::UpdateTab);
+                        cx.notify();
+                    }
                 }
 
                 Event::Bell => {
@@ -1530,6 +1643,7 @@ impl TerminalView {
         self.clear_bell(cx);
         self.pause_cursor_blinking(window, cx);
 
+        #[cfg(feature = "math-mode")]
         if self.handle_math_completion_key(&event.keystroke, cx) {
             cx.stop_propagation();
             return;
@@ -1550,6 +1664,7 @@ impl TerminalView {
     /// Moves through or accepts the math completion list or glyph preview.
     /// Returns whether the keystroke was used, so the shell does not see it
     /// too.
+    #[cfg(feature = "math-mode")]
     fn handle_math_completion_key(
         &mut self,
         keystroke: &Keystroke,
@@ -1808,7 +1923,7 @@ impl Item for TerminalView {
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             let terminal = self.terminal().read(cx);
-            let title = terminal.title(false);
+            let title = sanitize_title_text(&terminal.title(false));
             let pid = terminal.pid_getter()?.fallback_pid();
 
             move |_, _| {
@@ -1834,6 +1949,7 @@ impl Item for TerminalView {
             .filter(|title| !title.trim().is_empty())
             .cloned()
             .unwrap_or_else(|| terminal.title(true));
+        let title = sanitize_title_text(&title);
 
         let (icon, icon_color, rerun_button) = match terminal.task() {
             Some(terminal_task) => match &terminal_task.status {
@@ -1932,10 +2048,10 @@ impl Item for TerminalView {
 
     fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString {
         if let Some(custom_title) = self.custom_title.as_ref().filter(|l| !l.trim().is_empty()) {
-            return custom_title.clone().into();
+            return sanitize_title_text(custom_title).into();
         }
         let terminal = self.terminal().read(cx);
-        terminal.title(detail == 0).into()
+        sanitize_title_text(&terminal.title(detail == 0)).into()
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
@@ -3876,6 +3992,57 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_tab_title_sanitizes_control_and_bidi_hazards(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let (project, workspace) = init_test(cx).await;
+
+        let terminal = project
+            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .await
+            .unwrap();
+
+        let terminal_view = cx
+            .add_window(|window, cx| {
+                TerminalView::new(
+                    terminal,
+                    workspace.downgrade(),
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .root(cx)
+            .unwrap();
+
+        terminal_view.update(cx, |view, cx| {
+            view.set_custom_title(
+                Some("term\u{202e}\u{001b}\u{200f}ok\nnext".to_string()),
+                cx,
+            );
+            let text = view.tab_content_text(0, cx);
+            assert_eq!(text.as_ref(), "term   ok next");
+            assert!(
+                !text.chars().any(|character| {
+                    character.is_control()
+                        || matches!(
+                            character,
+                            '\u{061c}'
+                                | '\u{200e}'
+                                | '\u{200f}'
+                                | '\u{2028}'
+                                | '\u{2029}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2066}'..='\u{2069}'
+                        )
+                }),
+                "tab title kept a control or bidi hazard: {text:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_set_custom_title_empty_becomes_none(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
 
@@ -4200,6 +4367,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "math-mode")]
     #[gpui::test]
     async fn renders_a_fenced_block_with_a_tall_formula(cx: &mut TestAppContext) {
         use terminal::terminal_settings::MathMode;
@@ -4236,6 +4404,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "math-mode")]
     #[gpui::test]
     async fn completes_latex_commands_at_the_prompt(cx: &mut TestAppContext) {
         use terminal::terminal_settings::MathMode;
@@ -4285,6 +4454,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "math-mode")]
     #[gpui::test]
     async fn unicode_style_previews_and_commits_a_glyph(cx: &mut TestAppContext) {
         use terminal::terminal_settings::{CompletionStyle, MathedSettings, MathMode};
@@ -4341,6 +4511,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "math-mode")]
     #[gpui::test]
     async fn unicode_style_commits_a_glyph_on_space(cx: &mut TestAppContext) {
         use terminal::terminal_settings::{CompletionStyle, MathedSettings, MathMode};
@@ -4383,6 +4554,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "math-mode")]
     #[gpui::test]
     async fn unicode_style_escape_cancels_the_glyph_preview(cx: &mut TestAppContext) {
         use terminal::terminal_settings::{CompletionStyle, MathedSettings, MathMode};
@@ -4441,6 +4613,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "math-mode")]
     #[gpui::test]
     async fn overlay_mode_offers_no_math_completions(cx: &mut TestAppContext) {
         use terminal::terminal_settings::MathMode;
@@ -4468,6 +4641,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "math-mode")]
     #[gpui::test]
     async fn off_mode_does_not_request_math_rendering(cx: &mut TestAppContext) {
         use terminal::terminal_settings::MathMode;

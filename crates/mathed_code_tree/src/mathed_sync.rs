@@ -325,8 +325,17 @@ impl MathDoc {
 
     /// All current `prop:*` marks as (byte range, key), sorted by start.
     pub fn segment_marks(&self) -> Vec<(Range<usize>, String)> {
-        let mut marks: Vec<(Range<usize>, String)> = Vec::new();
-        let mut open: Vec<(Range<usize>, String)> = Vec::new();
+        self.segment_marks_with_values()
+            .into_iter()
+            .map(|(range, key, _value)| (range, key))
+            .collect()
+    }
+
+    /// All current `prop:*` marks as `(byte range, key, value)`, sorted by
+    /// start. A change of value closes the old run and starts a new one.
+    pub fn segment_marks_with_values(&self) -> Vec<(Range<usize>, String, String)> {
+        let mut marks: Vec<(Range<usize>, String, String)> = Vec::new();
+        let mut open: Vec<(Range<usize>, String, String)> = Vec::new();
 
         let value = self.text.get_richtext_value();
         let Some(deltas) = value.as_list() else {
@@ -342,32 +351,57 @@ impl MathDoc {
                 .and_then(|value| value.as_string())
                 .map(|text| text.len())
                 .unwrap_or(0);
-            let keys: Vec<String> = map
+            let attributes: Vec<(String, String)> = map
                 .get("attributes")
                 .and_then(|value| value.as_map())
                 .map(|attributes| {
                     attributes
                         .keys()
                         .filter(|key| key.starts_with("prop:"))
-                        .cloned()
+                        .map(|key| {
+                            let attribute = attributes
+                                .get(key)
+                                .and_then(|value| value.as_string())
+                                .map(|string| string.to_string())
+                                .unwrap_or_default();
+                            (key.clone(), attribute)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
-            let (kept, closed): (Vec<_>, Vec<_>) =
-                open.drain(..).partition(|(_, key)| keys.contains(key));
+            let (kept, closed): (Vec<_>, Vec<_>) = open
+                .drain(..)
+                .partition(|(_, key, value)| {
+                    attributes
+                        .iter()
+                        .any(|(open_key, open_value)| open_key == key && open_value == value)
+                });
             marks.extend(closed);
             open = kept;
-            for key in keys {
-                match open.iter_mut().find(|(_, open_key)| *open_key == key) {
+            for (key, attribute) in attributes {
+                match open
+                    .iter_mut()
+                    .find(|(_, open_key, open_value)| *open_key == key && *open_value == attribute)
+                {
                     Some(run) => run.0.end = offset + len,
-                    None => open.push((offset..offset + len, key)),
+                    None => open.push((offset..offset + len, key, attribute)),
                 }
             }
             offset += len;
         }
         marks.extend(open);
-        marks.sort_by(|a, b| (a.0.start, &a.1).cmp(&(b.0.start, &b.1)));
+        marks.sort_by(|a, b| (a.0.start, &a.1, &a.2).cmp(&(b.0.start, &b.1, &b.2)));
         marks
+    }
+
+    /// Byte ranges and option strings of `prop:terminal` modifiers, in document
+    /// order. Each option string is the mark value (for example `cols=80`).
+    pub fn terminal_segments(&self) -> Vec<(Range<usize>, String)> {
+        self.segment_marks_with_values()
+            .into_iter()
+            .filter(|(range, key, _)| key == "prop:terminal" && !range.is_empty())
+            .map(|(range, _key, value)| (range, value))
+            .collect()
     }
 
     pub fn clear_segment_marks(&mut self) -> Result<(), DocError> {
@@ -672,6 +706,8 @@ pub enum BufferEditOrigin {
     GuestReplica(u16),
     /// The synthetic buffer edit produced by importing a Loro delta.
     LoroImport,
+    /// An agent edit the user accepted through an approval strip.
+    Agent,
 }
 
 impl BufferEditOrigin {
@@ -680,6 +716,7 @@ impl BufferEditOrigin {
             Self::Local => "host-local".to_owned(),
             Self::GuestReplica(replica_id) => format!("guest-replica-{replica_id}"),
             Self::LoroImport => "loro-import".to_owned(),
+            Self::Agent => "agent".to_owned(),
         }
     }
 }
@@ -1591,6 +1628,28 @@ mod tests {
         assert_eq!(
             restored.segment_marks(),
             vec![(0..4, "prop:function".to_string())]
+        );
+    }
+
+    #[test]
+    fn terminal_segments_returns_prop_terminal_ranges_and_values() {
+        let mut doc = MathDoc::with_text("intro\nA B\noutro").expect("doc");
+        let start = doc.text().find("A B").expect("start");
+        doc.mark_segment(start..start + 3, "prop:terminal", "cols=8;rows=2")
+            .expect("mark terminal");
+        doc.mark_segment(0..5, "prop:bold", "1").expect("mark bold");
+        doc.commit();
+        assert_eq!(
+            doc.terminal_segments(),
+            vec![(start..start + 3, "cols=8;rows=2".to_string())]
+        );
+
+        // `MathDoc` marks use `ExpandType::None`, so inserting at the mark's
+        // start moves the range instead of growing it.
+        doc.insert(start, "X").expect("insert");
+        assert_eq!(
+            doc.terminal_segments(),
+            vec![(start + 1..start + 4, "cols=8;rows=2".to_string())]
         );
     }
 

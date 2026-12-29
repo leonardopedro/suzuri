@@ -127,6 +127,7 @@ members = [
     "crates/journal",
     "crates/json_schema_store",
     "crates/keymap_editor",
+    "crates/host_protocol",
     "crates/language",
     "crates/language_core",
     "crates/language_detection",
@@ -224,6 +225,7 @@ members = [
     "crates/streaming_diff",
     "crates/sum_tree",
     "crates/suzuri_android",
+    "crates/suzuri_composer",
     "crates/suzuri_disk_changes",
     "crates/suzuri_migration",
     "crates/suzuri_recovery",
@@ -429,6 +431,7 @@ install_cli = { path = "crates/install_cli" }
 journal = { path = "crates/journal" }
 json_schema_store = { path = "crates/json_schema_store" }
 keymap_editor = { path = "crates/keymap_editor" }
+host_protocol = { path = "crates/host_protocol" }
 language = { path = "crates/language" }
 language_core = { path = "crates/language_core" }
 language_detection = { path = "crates/language_detection" }
@@ -523,6 +526,7 @@ sqlez = { path = "crates/sqlez" }
 sqlez_macros = { path = "crates/sqlez_macros" }
 streaming_diff = { path = "crates/streaming_diff" }
 sum_tree = { path = "crates/sum_tree" }
+suzuri_composer = { path = "crates/suzuri_composer", default-features = false, features = ["tier0-hwc"] }
 suzuri_disk_changes = { path = "crates/suzuri_disk_changes" }
 suzuri_migration = { path = "crates/suzuri_migration" }
 suzuri_recovery = { path = "crates/suzuri_recovery" }
@@ -538,7 +542,7 @@ tasks_ui = { path = "crates/tasks_ui" }
 telemetry = { path = "crates/telemetry" }
 telemetry_events = { path = "crates/telemetry_events" }
 terminal = { path = "crates/terminal" }
-terminal_view = { path = "crates/terminal_view" }
+terminal_view = { path = "crates/terminal_view", default-features = false }
 text = { path = "crates/text" }
 theme = { path = "crates/theme" }
 theme_extension = { path = "crates/theme_extension" }
@@ -693,6 +697,7 @@ fork = "0.4.0"
 futures = "0.3.34"
 futures-concurrency = "7.7.1"
 futures-lite = "2"
+fux-vt = "0.25.1"
 gh-workflow = { git = "https://github.com/zed-industries/gh-workflow", rev = "37f3c0575d379c218a9c455ee67585184e40d43f" }
 globset = "0.4"
 handlebars = "4.3"

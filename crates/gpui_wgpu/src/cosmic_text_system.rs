@@ -433,7 +433,10 @@ impl CosmicTextSystemState {
             // and emoji fonts often have no Latin glyphs, and they are exactly
             // what cosmic-text falls back to when the primary font lacks a
             // glyph.
+            let is_katex_font =
+                name.starts_with("KaTeX_") || postscript_name.starts_with("KaTeX_");
             if font.as_swash().charmap().map('m') == 0
+                && !is_katex_font
                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
             {
                 continue;
@@ -1957,5 +1960,158 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    fn minimal_ttf_without_m(family: &str) -> Vec<u8> {
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+
+        // head (54 bytes)
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+        head[40..42].copy_from_slice(&500u16.to_be_bytes()); // xMax
+        head[42..44].copy_from_slice(&700u16.to_be_bytes()); // yMax
+        tables.push((*b"head", head));
+
+        // hhea (36 bytes)
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&750i16.to_be_bytes()); // ascent
+        hhea[6..8].copy_from_slice(&(-250i16).to_be_bytes()); // descent
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes()); // numberOfHMetrics
+        tables.push((*b"hhea", hhea));
+
+        // maxp (6 bytes, version 0.5)
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes()); // numGlyphs
+        tables.push((*b"maxp", maxp));
+
+        // OS/2 (96 bytes, version 2)
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&2u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // fsSelection = REGULAR
+        tables.push((*b"OS/2", os2));
+
+        // hmtx (2 glyphs * 4 bytes)
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        tables.push((*b"hmtx", hmtx));
+
+        // cmap format 4 mapping only 'A' (0x41) -> glyph 1 (no 'm')
+        let mut sub = Vec::new();
+        sub.extend_from_slice(&4u16.to_be_bytes()); // format
+        sub.extend_from_slice(&32u16.to_be_bytes()); // length
+        sub.extend_from_slice(&0u16.to_be_bytes()); // language
+        sub.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 = 2*2
+        sub.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+        sub.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+        sub.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+        sub.extend_from_slice(&0x0041u16.to_be_bytes()); // endCode[0] = 'A'
+        sub.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[1]
+        sub.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+        sub.extend_from_slice(&0x0041u16.to_be_bytes()); // startCode[0] = 'A'
+        sub.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[1]
+        sub.extend_from_slice(&(-0x0040i16).to_be_bytes()); // idDelta[0]: 0x41-0x40=1
+        sub.extend_from_slice(&1i16.to_be_bytes()); // idDelta[1]: 0xFFFF+1=0
+        sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+        sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+        cmap.extend_from_slice(&sub);
+        tables.push((*b"cmap", cmap));
+
+        // name table (IDs 1=family, 2=Regular, 4=full, 6=PostScript)
+        let records: [(u16, &str); 4] = [(1, family), (2, "Regular"), (4, family), (6, family)];
+        let mut string_data = Vec::new();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes()); // format
+        name.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        name.extend_from_slice(&((6 + records.len() * 12) as u16).to_be_bytes());
+        for (name_id, value) in records {
+            let encoded: Vec<u8> = value
+                .encode_utf16()
+                .flat_map(|unit| unit.to_be_bytes())
+                .collect();
+            name.extend_from_slice(&3u16.to_be_bytes()); // Windows
+            name.extend_from_slice(&1u16.to_be_bytes()); // Unicode BMP
+            name.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+            name.extend_from_slice(&name_id.to_be_bytes());
+            name.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+            name.extend_from_slice(&(string_data.len() as u16).to_be_bytes());
+            string_data.extend_from_slice(&encoded);
+        }
+        name.extend_from_slice(&string_data);
+        tables.push((*b"name", name));
+
+        // post format 3.0 (32 bytes)
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        tables.push((*b"post", post));
+
+        // loca (short format, 3 offsets -> all empty glyphs)
+        tables.push((*b"loca", vec![0u8; 6]));
+        // glyf (minimal non-empty buffer)
+        tables.push((*b"glyf", vec![0u8; 4]));
+
+        tables.sort_by_key(|(tag, _)| *tag);
+        let num_tables = tables.len() as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&128u16.to_be_bytes()); // searchRange
+        out.extend_from_slice(&3u16.to_be_bytes()); // entrySelector
+        out.extend_from_slice(&(num_tables * 16 - 128).to_be_bytes()); // rangeShift
+
+        let mut offset = 12 + tables.len() * 16;
+        let mut bodies = Vec::new();
+        for (tag, body) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes()); // checksum
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            let padded_len = (body.len() + 3) & !3;
+            bodies.push((body.clone(), padded_len - body.len()));
+            offset += padded_len;
+        }
+        for (body, pad) in bodies {
+            out.extend_from_slice(&body);
+            out.resize(out.len() + pad, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn katex_fonts_without_lowercase_m_still_load() -> Result<()> {
+        let text_system = gpui::TextSystem::new(Arc::new(
+            CosmicTextSystem::new_without_system_fonts("Lilex"),
+        ));
+        text_system.add_fonts(vec![
+            Cow::Owned(minimal_ttf_without_m("KaTeX_SymbolTest")),
+            Cow::Owned(minimal_ttf_without_m("Other_SymbolTest")),
+        ])?;
+
+        let katex_id = text_system
+            .resolve_font_exact(&gpui::font("KaTeX_SymbolTest"))
+            .expect("KaTeX font without 'm' should load");
+        assert!(text_system.glyph_for_char(katex_id, 'A').is_some());
+        assert!(text_system.glyph_for_char(katex_id, 'm').is_none());
+        assert!(
+            text_system
+                .resolve_font_exact(&gpui::font("Other_SymbolTest"))
+                .is_none(),
+            "non-KaTeX font without 'm' should remain excluded as a primary font"
+        );
+        Ok(())
     }
 }

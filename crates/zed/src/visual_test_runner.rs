@@ -201,6 +201,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         title_bar::init(cx);
         project_panel::init(cx);
         outline_panel::init(cx);
+        #[cfg(feature = "tier2-wayland")]
         terminal_view::init(cx);
         image_viewer::init(cx);
         search::init(cx);

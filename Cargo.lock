@@ -304,6 +304,7 @@ dependencies = [
  "language_models",
  "log",
  "lsp",
+ "mathed_code_tree",
  "parking_lot",
  "paths",
  "pretty_assertions",
@@ -7168,6 +7169,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fux-vt"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5265f04b21893c5d65c54d2565fd1f0b693483e5529ea5057a7c1b01884f40"
+
+[[package]]
 name = "fuzzy"
 version = "0.1.0"
 dependencies = [
@@ -8724,6 +8731,10 @@ checksum = "589533453244b0995c858700322199b2becb13b627df2851f64a2775d024abcf"
 dependencies = [
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "host_protocol"
+version = "0.1.0"
 
 [[package]]
 name = "hound"
@@ -11482,7 +11493,9 @@ dependencies = [
 name = "markdown_live_preview"
 version = "0.1.0"
 dependencies = [
+ "acp_thread",
  "anyhow",
+ "buffer_diff",
  "chrono",
  "citations",
  "client",
@@ -11493,6 +11506,7 @@ dependencies = [
  "futures 0.3.34",
  "fuzzy",
  "gpui",
+ "host_protocol",
  "http_client",
  "icu_segmenter",
  "image",
@@ -11517,6 +11531,7 @@ dependencies = [
  "remote_server",
  "semver",
  "settings",
+ "streaming_diff",
  "suzuri_recovery",
  "task",
  "tempfile",
@@ -11657,6 +11672,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "smol",
  "unicode-ident",
  "usvg",
@@ -19250,8 +19266,28 @@ dependencies = [
  "jni 0.22.4",
  "log",
  "rustls-platform-verifier",
+ "suzuri_composer",
  "util",
  "zed",
+]
+
+[[package]]
+name = "suzuri_composer"
+version = "0.1.0"
+dependencies = [
+ "android-activity",
+ "fux-vt",
+ "host_protocol",
+ "libc",
+ "log",
+ "markdown_live_preview",
+ "mathed_code_tree",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-svg",
+ "ratex-types",
+ "resvg",
+ "usvg",
 ]
 
 [[package]]

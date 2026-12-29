@@ -36,6 +36,7 @@ pub struct WaylandView {
     pointer_entered: bool,
     closed_by_compositor: bool,
     owns_keyboard: bool,
+    paused: bool,
     keyboard_interceptor: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -85,6 +86,7 @@ impl WaylandView {
                 pointer_entered: false,
                 closed_by_compositor: false,
                 owns_keyboard: false,
+                paused: false,
                 keyboard_interceptor: None,
                 _subscriptions: vec![focus_subscription, blur_subscription, release_subscription],
             };
@@ -93,7 +95,26 @@ impl WaylandView {
         })
     }
 
+    /// Stops consuming compositor frames while the figure is shaded or
+    /// off-screen, so a hidden client does not keep requesting paints.
+    pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if !paused {
+            cx.notify();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
     pub fn refresh_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.paused {
+            return;
+        }
         let Some((frame_seq, frame)) = self.compositor.latest_frame(self.window_id) else {
             return;
         };

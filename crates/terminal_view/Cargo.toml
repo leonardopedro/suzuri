@@ -9,6 +9,11 @@ license = "GPL-3.0-or-later"
 workspace = true
 
 [features]
+default = ["math-mode"]
+# Terminal math rendering (`terminal.math_mode`): inline/display formulas,
+# fenced markdown blocks, and prompt completion. Higher tiers enable it; a
+# tier-0/1 build turns it off.
+math-mode = []
 test-support = ["editor/test-support", "gpui/test-support"]
 
 [lib]

@@ -282,6 +282,19 @@ mod tests {
     }
 
     #[test]
+    fn idle_pacer_requests_no_frames() {
+        let now = Instant::now();
+        let (pacer, posts) = vsync_pacer_after_frame(now);
+
+        for step in 1..=100 {
+            let later = now + INTERVAL * step;
+            assert_eq!(pacer.poll_timeout(later), None);
+            assert!(!pacer.take_frame(later));
+        }
+        assert_eq!(posts.get(), 0, "idle must not post vsync callbacks");
+    }
+
+    #[test]
     fn clock_fallback_folds_demand_into_the_pending_frame() {
         let pacer = FramePacer::with_clock(INTERVAL);
         let start_time = Instant::now();

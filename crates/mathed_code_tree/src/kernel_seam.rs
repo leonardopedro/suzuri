@@ -14,6 +14,8 @@ const DEFAULT_KERNEL_BIN: &str = "suzuri-kernel";
 const MATHED_KERNEL_MODULE: &str = "mathed_kernel";
 const JUPYTER_HEADER_BYTES: usize = 20;
 const JUPYTER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Linux `ETXTBSY`: the executable was open for write in another process.
+const EXECUTABLE_FILE_BUSY: i32 = 26;
 
 /// The wire contract between the bridge and the kernel binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -260,14 +262,34 @@ struct RunOutcome {
     failure: Option<String>,
 }
 
+/// Retry a transient `ETXTBSY` spawn, which happens when another thread
+/// briefly holds the executable open for write across a fork.
+fn spawn_kernel_child(
+    command: &mut smol::process::Command,
+) -> std::io::Result<smol::process::Child> {
+    let mut attempts = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.raw_os_error() == Some(EXECUTABLE_FILE_BUSY) && attempts < 20 =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn run_kernel(binary: &Path, request: &str, transport: KernelTransport) -> RunOutcome {
-    let mut child = match smol::process::Command::new(binary)
+    let mut command = smol::process::Command::new(binary);
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    let mut child = match spawn_kernel_child(&mut command) {
         Ok(child) => child,
         Err(error) => {
             return RunOutcome {
@@ -341,13 +363,13 @@ async fn run_kernel(binary: &Path, request: &str, transport: KernelTransport) ->
     reason = "The kernel worker thread runs without a GPUI dispatcher"
 )]
 async fn run_jupyter_kernel(binary: &Path, code: &str) -> RunOutcome {
-    let mut child = match smol::process::Command::new(binary)
+    let mut command = smol::process::Command::new(binary);
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    let mut child = match spawn_kernel_child(&mut command) {
         Ok(child) => child,
         Err(error) => {
             return RunOutcome {
@@ -1071,7 +1093,7 @@ mod tests {
         assert_eq!(bridge.transport(), KernelTransport::MathedModule);
         bridge.submit(4, "1+1", None).expect("submit");
         let changed = wait_for(&mut bridge);
-        assert_eq!(changed, vec![4]);
+        assert_eq!(changed, vec![4], "kernel error: {:?}", bridge.last_error());
         assert_eq!(
             bridge.outputs().get(&4).map(String::as_str),
             Some("stream: hi\nresult: 2\nerror: Bad: boom")

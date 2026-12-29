@@ -31,8 +31,8 @@ pub use mathed_sync::{
 #[cfg(feature = "mathed-sync")]
 pub use rfc1751::u64_to_rfc1751;
 pub use formal_seam::{
-    FormalVerdict, FormalVerifier, LOGOS_BIN_VAR, VerdictLedger, parse_verdict_ledger,
-    resolve_verdict_ledger, verify_verdict_ledger,
+    FormalVerdict, FormalVerifier, LOGOS_BIN_VAR, ProfileProvenance, VerdictClass, VerdictLedger,
+    parse_verdict_ledger, resolve_verdict_ledger, verify_verdict_ledger,
 };
 pub use kernel_seam::{
     KERNEL_BIN_VAR, KERNEL_TRANSPORT_VAR, KernelBridge, KernelOutput, KernelTransport,
@@ -60,6 +60,108 @@ pub struct CodeTrees {
     pub jupyter: Vec<String>,
     pub formals: Vec<FormalStatement>,
     pub kernels: Vec<KernelStatement>,
+}
+
+/// Byte range covered by the first `#id` marker in `text`.
+///
+/// The span starts just after the marker token. It ends just before the
+/// closing marker when a mathed statement pairs `#id` as its start marker
+/// (`\def`, `\var`, `\exec`, `\kernel`, `\formal`, `\template`, `\base`).
+/// Otherwise it ends just before the next marker token, or at the end of the
+/// text when no marker follows. Marker tokens themselves stay outside the
+/// span, so a scoped edit cannot remove the anchors it was granted.
+pub fn marker_span(text: &str, marker_id: &str) -> Option<Range<usize>> {
+    if marker_id.is_empty() || !marker_id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let (markers, statements) = scan_markers_and_statements(text);
+    let target_index = markers.iter().position(|marker| marker.id == marker_id)?;
+    marker_span_at(text.len(), &markers, &statements, target_index)
+}
+
+/// Every `#id` marker in `text`, in document order, with the span it covers.
+pub fn marker_spans(text: &str) -> Vec<(String, Range<usize>)> {
+    let (markers, statements) = scan_markers_and_statements(text);
+    markers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, marker)| {
+            marker_span_at(text.len(), &markers, &statements, index)
+                .map(|span| (marker.id.clone(), span))
+        })
+        .collect()
+}
+
+fn scan_markers_and_statements(text: &str) -> (Vec<MarkerToken>, Vec<StatementToken>) {
+    let bytes = text.as_bytes();
+    let mut markers = Vec::new();
+    let mut statements = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => {
+                if let Some(statement) = parse_statement(text, at) {
+                    at = statement.range.end;
+                    statements.push(statement);
+                } else {
+                    at += 1;
+                    if let Some(&byte) = bytes.get(at) {
+                        at += utf8_len(byte);
+                    }
+                }
+            }
+            b'#' => {
+                if let Some(marker) = parse_marker(text, at) {
+                    at = marker.range.end;
+                    markers.push(marker);
+                } else {
+                    at += 1;
+                }
+            }
+            byte => at += utf8_len(byte),
+        }
+    }
+    (markers, statements)
+}
+
+fn marker_span_at(
+    text_len: usize,
+    markers: &[MarkerToken],
+    statements: &[StatementToken],
+    target_index: usize,
+) -> Option<Range<usize>> {
+    let target = markers.get(target_index)?;
+    let start = target.range.end;
+    let paired_end = statements.iter().find_map(|statement| {
+        if segment_kind(&statement.name).is_none() {
+            return None;
+        }
+        let [Argument::Marker(start_id), Argument::Marker(end_id), ..] =
+            statement.args.as_slice()
+        else {
+            return None;
+        };
+        if start_id != &target.id {
+            return None;
+        }
+        markers
+            .iter()
+            .find(|marker| marker.id == *end_id && marker.range.start >= start)
+            .map(|marker| marker.range.start)
+    });
+    let end = match paired_end {
+        Some(end) => end,
+        None => markers
+            .iter()
+            .skip(target_index + 1)
+            .map(|marker| marker.range.start)
+            .next()
+            .unwrap_or(text_len),
+    };
+    if start > end {
+        return None;
+    }
+    Some(start..end)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1843,6 +1945,35 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "expansion took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn marker_span_stops_at_pair_end_or_next_marker() {
+        let paired = "#a Suzuri #b \\def(#a,#b, name: \"title\")\n#c tail";
+        let span = marker_span(paired, "a").expect("paired span");
+        assert_eq!(paired.get(span).expect("span text"), " Suzuri ");
+        let span = marker_span(paired, "b").expect("next-marker span");
+        assert_eq!(
+            paired.get(span).expect("span text"),
+            " \\def(#a,#b, name: \"title\")\n"
+        );
+        let span = marker_span(paired, "c").expect("tail span");
+        assert_eq!(paired.get(span).expect("span text"), " tail");
+        assert_eq!(marker_span(paired, "missing"), None);
+        assert_eq!(marker_span(paired, "a-b"), None);
+        assert_eq!(marker_span("plain text", "a"), None);
+    }
+
+    #[test]
+    fn marker_spans_lists_every_marker_in_document_order() {
+        let document = "#sec Hello #tail";
+        let spans = marker_spans(document);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].0, "sec");
+        assert_eq!(document.get(spans[0].1.clone()).expect("span"), " Hello ");
+        assert_eq!(spans[1].0, "tail");
+        assert_eq!(document.get(spans[1].1.clone()).expect("span"), "");
+        assert!(marker_spans("plain # not a marker").is_empty());
     }
 
     #[test]

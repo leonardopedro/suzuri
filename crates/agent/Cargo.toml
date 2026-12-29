@@ -49,6 +49,7 @@ itertools.workspace = true
 language.workspace = true
 language_model.workspace = true
 log.workspace = true
+mathed_code_tree.workspace = true
 parking_lot.workspace = true
 paths.workspace = true
 project.workspace = true

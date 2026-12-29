@@ -314,6 +314,60 @@ impl TextSystem {
         self.platform_text_system.glyph_for_char(font_id, ch)
     }
 
+    /// Resolve a character using platform font fallback starting from `font`.
+    ///
+    /// Returns the resolved font id, non-zero glyph id, and whether the glyph
+    /// is an emoji.
+    pub fn resolve_fallback_glyph(&self, font: &Font, ch: char) -> Option<(FontId, GlyphId, bool)> {
+        let font_id = self.resolve_font(font);
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        let line = self.platform_text_system.layout_line(
+            text,
+            px(16.0),
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        line.runs.iter().find_map(|run| {
+            run.glyphs
+                .iter()
+                .find(|glyph| glyph.id.0 != 0)
+                .map(|glyph| (run.font_id, glyph.id, glyph.is_emoji))
+        })
+    }
+
+    /// Resolves the specified font only if it matches directly, without
+    /// falling back to the default font stack.
+    pub fn resolve_font_exact(&self, font: &Font) -> Option<FontId> {
+        match self.font_ids_by_font.read().get(font) {
+            Some(CachedFont::Direct(font_id)) => return Some(*font_id),
+            Some(CachedFont::Fallback(_) | CachedFont::Missing(_)) => return None,
+            None => {}
+        }
+
+        let mut font_ids = self.font_ids_by_font.upgradable_read();
+        match font_ids.get(font) {
+            Some(CachedFont::Direct(font_id)) => return Some(*font_id),
+            Some(CachedFont::Fallback(_) | CachedFont::Missing(_)) => return None,
+            None => {}
+        }
+
+        let cached = match self.platform_text_system.font_id(font) {
+            Ok(font_id) => CachedFont::Direct(font_id),
+            Err(error) => CachedFont::Missing(Arc::new(error)),
+        };
+        let resolved = match &cached {
+            CachedFont::Direct(font_id) => Some(*font_id),
+            CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+        };
+        font_ids.with_upgraded(|font_ids| {
+            font_ids.insert(font.clone(), cached);
+        });
+        resolved
+    }
+
     /// Takes the receiver for missing-glyph reports.
     ///
     /// Only one receiver is available for each text system. Returns `None` when
@@ -1565,6 +1619,77 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+
+    struct SelectiveFontTextSystem {
+        direct_family: &'static str,
+        direct_id: FontId,
+        fallback_id: FontId,
+    }
+
+    impl PlatformTextSystem for SelectiveFontTextSystem {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            vec![self.direct_family.to_string(), ".SystemUIFont".to_string()]
+        }
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            if descriptor.family.as_ref() == self.direct_family {
+                Ok(self.direct_id)
+            } else if descriptor.family.as_ref() == ".ZedMono" {
+                Ok(self.fallback_id)
+            } else {
+                anyhow::bail!("missing font {}", descriptor.family)
+            }
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            NoopTextSystem::new().layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn resolve_font_exact_rejects_missing_and_fallback_fonts() {
+        let text_system = TextSystem::new(Arc::new(SelectiveFontTextSystem {
+            direct_family: "KaTeX_Main",
+            direct_id: FontId(11),
+            fallback_id: FontId(1),
+        }));
+
+        assert_eq!(text_system.resolve_font_exact(&font("KaTeX_Main")), Some(FontId(11)));
+        assert_eq!(text_system.resolve_font_exact(&font("KaTeX_Missing")), None);
+        // After resolving via the fallback stack, exact lookup must still return None.
+        let _ = text_system.resolve_font(&font("KaTeX_OtherMissing"));
+        assert_eq!(text_system.resolve_font_exact(&font("KaTeX_OtherMissing")), None);
     }
 }
 

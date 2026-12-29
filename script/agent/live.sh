@@ -57,7 +57,13 @@ case "$CMD" in
     ;;
 
   size)
-    "$ADB" shell stty size
+    if SIZE=$("$ADB" shell stty size 2>/dev/null) && [ -n "$SIZE" ]; then
+      printf '%s\n' "$SIZE"
+    else
+      # An adb shell has no TTY, so fall back to the display size and density.
+      "$ADB" shell wm size
+      "$ADB" shell wm density
+    fi
     ;;
 
   down)

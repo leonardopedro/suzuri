@@ -13,6 +13,7 @@ use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BibliographyStatement {
+    pub range: Range<usize>,
     pub label: Option<String>,
     pub body: Range<usize>,
     pub format: Option<String>,
@@ -131,6 +132,7 @@ fn add_statement(
             };
             let extras = &statement.args[2..];
             map.bibliographies.push(BibliographyStatement {
+                range: statement.range.clone(),
                 label: label_name(extras),
                 body,
                 format: named_value(extras, "format"),
@@ -150,7 +152,9 @@ fn add_statement(
                     continue;
                 };
                 let trimmed = literal.trim();
-                if trimmed.contains(':') {
+                if let Some((name, _)) = trimmed.split_once(':')
+                    && matches!(name.trim(), "bib" | "style")
+                {
                     continue;
                 }
                 let key = unquote(trimmed);
@@ -254,6 +258,10 @@ mod tests {
             &source[bibliography.body.clone()],
             "@article{inline2021, title={Inline}}"
         );
+        assert_eq!(
+            &source[bibliography.range.clone()],
+            "\\bibliography(#s,#e, refs, format: \"bibtex\", style: \"apa\")"
+        );
     }
 
     #[test]
@@ -279,6 +287,20 @@ mod tests {
             .clone()
             .expect("document span");
         assert_eq!(&"#s body #e \\cite(#s,#e)"[span], " body ");
+    }
+
+    #[test]
+    fn cite_statement_keeps_colon_keys_and_skips_named_options() {
+        let source = "#s body #e \\cite(#s,#e, \"kwan:2014\", plain, bib: \"refs\", style: \"apa\")";
+        let map = map_references(source);
+        let keys: Vec<&str> = map.cites[0]
+            .keys
+            .iter()
+            .map(|key| key.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["kwan:2014", "plain"]);
+        assert_eq!(map.cites[0].bib.as_deref(), Some("refs"));
+        assert_eq!(map.cites[0].style.as_deref(), Some("apa"));
     }
 
     #[test]

@@ -17,6 +17,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Insets;
+import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -32,6 +33,9 @@ import android.util.Log;
 import android.util.SparseArray;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -42,6 +46,7 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -71,6 +76,7 @@ public class SuzuriActivity extends NativeActivity {
     private static SuzuriActivity instance;
 
     private InputProxy inputView;
+    private SurfaceView overlayAnchor;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -125,6 +131,15 @@ public class SuzuriActivity extends NativeActivity {
                     insets.getSystemWindowInsetBottom(),
                     0, 0, 0, 0);
         }
+    }
+
+    // Android calls this when memory is tight. Forward the level to the
+    // native side so cached formula renders and note transclusions can be
+    // dropped and rebuilt only for visible content.
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        nativeTrimMemory(level);
     }
 
     @Override
@@ -243,6 +258,66 @@ public class SuzuriActivity extends NativeActivity {
         if (manager != null) {
             manager.restartInput(inputView);
         }
+    }
+
+    // Creates an invisible full-window SurfaceView whose Surface gives the
+    // NDK `ASurfaceControl_createFromWindow` a valid parent layer. The
+    // `NativeActivity` window has no SurfaceControl handle on Android 13, but a
+    // `SurfaceView` surface does. Only the Tier-0 Composer entry asks for this,
+    // so the full editor keeps its plain window.
+    public static void startOverlayAnchor() {
+        SuzuriActivity activity = instance;
+        if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return;
+        }
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                activity.startOverlayAnchorOnUiThread();
+            }
+        });
+    }
+
+    private void startOverlayAnchorOnUiThread() {
+        if (overlayAnchor != null) {
+            return;
+        }
+        ViewGroup content = (ViewGroup) findViewById(android.R.id.content);
+        if (content == null) {
+            return;
+        }
+        SurfaceView view = new SurfaceView(this);
+        view.setZOrderOnTop(true);
+        view.setFocusable(false);
+        view.setFocusableInTouchMode(false);
+        view.setClickable(false);
+        view.setLongClickable(false);
+        view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        SurfaceHolder holder = view.getHolder();
+        holder.setFormat(PixelFormat.TRANSLUCENT);
+        holder.addCallback(new SurfaceHolder.Callback() {
+            @Override
+            public void surfaceCreated(SurfaceHolder changed) {
+                nativeOverlaySurface(changed.getSurface());
+            }
+
+            @Override
+            public void surfaceChanged(
+                    SurfaceHolder changed, int format, int width, int height) {
+                nativeOverlaySurface(changed.getSurface());
+            }
+
+            @Override
+            public void surfaceDestroyed(SurfaceHolder changed) {
+                nativeOverlaySurface(null);
+            }
+        });
+        content.addView(
+                view,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+        overlayAnchor = view;
     }
 
     // Called from the native side to read the system clipboard's text.
@@ -648,7 +723,12 @@ public class SuzuriActivity extends NativeActivity {
     private static native void nativeDeleteSurroundingText(
             long session, int beforeLength, int afterLength, boolean codePoints);
 
-    private static native void nativeKeyEvent(int keyCode, boolean down, int metaState);
+    private static native void nativeKeyEvent(
+            int keyCode, boolean down, int metaState, int character);
+
+    private static native void nativeTrimMemory(int level);
+
+    private static native void nativeOverlaySurface(Surface surface);
 
     private static native void nativeWindowInsetsChanged(
             int safeLeft,
@@ -749,7 +829,8 @@ public class SuzuriActivity extends NativeActivity {
             if (keyCode == KeyEvent.KEYCODE_DEL && (marked || getText().length() > 0)) {
                 return super.onKeyDown(keyCode, event);
             }
-            nativeKeyEvent(keyCode, true, event.getMetaState());
+            int metaState = event.getMetaState();
+            nativeKeyEvent(keyCode, true, metaState, event.getUnicodeChar(metaState));
             return true;
         }
 
@@ -758,7 +839,7 @@ public class SuzuriActivity extends NativeActivity {
             if (keyCode == KeyEvent.KEYCODE_DEL && (marked || getText().length() > 0)) {
                 return super.onKeyUp(keyCode, event);
             }
-            nativeKeyEvent(keyCode, false, event.getMetaState());
+            nativeKeyEvent(keyCode, false, event.getMetaState(), 0);
             return true;
         }
 
@@ -943,10 +1024,14 @@ public class SuzuriActivity extends NativeActivity {
                         }
                         return true;
                     }
+                    int metaState = event.getMetaState();
                     nativeKeyEvent(
                             event.getKeyCode(),
                             event.getAction() == KeyEvent.ACTION_DOWN,
-                            event.getMetaState());
+                            metaState,
+                            event.getAction() == KeyEvent.ACTION_DOWN
+                                    ? event.getUnicodeChar(metaState)
+                                    : 0);
                     return true;
                 }
 
@@ -959,8 +1044,8 @@ public class SuzuriActivity extends NativeActivity {
                     if (action == EditorInfo.IME_ACTION_DONE) {
                         hideSoftKeyboardOnUiThread(session);
                     } else {
-                        nativeKeyEvent(KeyEvent.KEYCODE_ENTER, true, 0);
-                        nativeKeyEvent(KeyEvent.KEYCODE_ENTER, false, 0);
+                        nativeKeyEvent(KeyEvent.KEYCODE_ENTER, true, 0, '\n');
+                        nativeKeyEvent(KeyEvent.KEYCODE_ENTER, false, 0, 0);
                     }
                     return true;
                 }

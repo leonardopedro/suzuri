@@ -11,6 +11,19 @@ default-run = "zed"
 workspace = true
 
 [features]
+default = ["tier2-wayland", "tier3-ide"]
+# The tier-2 embedded Wayland compositor and terminal panel with
+# `terminal.math_mode`. Higher tiers build on it; a tier-0/1 build turns it
+# off with `--no-default-features`.
+tier2-wayland = [
+    "dep:wayland_view",
+    "dep:terminal_view",
+    "terminal_view/math-mode",
+    "markdown_live_preview/tier2-wayland",
+]
+# The tier-3 Composer Helm strip. On a tier-0/1/2 build the panel and its menu
+# entry are absent; the markdown live preview and markers still work.
+tier3-ide = ["markdown_live_preview/tier3-ide"]
 tracy = ["ztracing/tracy"]
 # LEAK_BACKTRACE=1 cargo run --features zed/track-project-leak --profile release-fast
 track-project-leak = ["gpui/leak-detection"]
@@ -21,7 +34,7 @@ test-support = [
     "workspace/test-support",
     "project/test-support",
     "editor/test-support",
-    "terminal_view/test-support",
+    "terminal_view?/test-support",
     "image_viewer/test-support",
     "recent_projects/test-support",
     "repl/test-support",
@@ -39,7 +52,7 @@ visual-tests = [
     "workspace/test-support",
     "project/test-support",
     "editor/test-support",
-    "terminal_view/test-support",
+    "terminal_view?/test-support",
     "image_viewer/test-support",
     "clock/test-support",
     "acp_thread/test-support",
@@ -170,7 +183,7 @@ managed_resources.workspace = true
 markdown.workspace = true
 citations.workspace = true
 markdown_export.workspace = true
-markdown_live_preview.workspace = true
+markdown_live_preview = { workspace = true, default-features = false }
 markdown_writing.workspace = true
 markdown_preview.workspace = true
 menu.workspace = true
@@ -221,7 +234,7 @@ tab_switcher.workspace = true
 tasks_ui.workspace = true
 telemetry.workspace = true
 telemetry_events.workspace = true
-terminal_view.workspace = true
+terminal_view = { workspace = true, optional = true }
 theme.workspace = true
 theme_extension.workspace = true
 theme_selector.workspace = true
@@ -242,6 +255,7 @@ vim_mode_setting.workspace = true
 web_search.workspace = true
 web_search_providers.workspace = true
 which_key.workspace = true
+wayland_view = { workspace = true, optional = true }
 workspace.workspace = true
 zed_actions.workspace = true
 zed_credentials_provider.workspace = true
@@ -262,7 +276,6 @@ git_ui = { workspace = true, features = ["call"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 terminal.workspace = true
-wayland_view.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "windows"))'.dependencies]
 gpui_platform = { workspace = true, features = [

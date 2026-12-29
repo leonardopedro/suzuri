@@ -398,6 +398,11 @@ impl Path {
         }
     }
 
+    /// Returns whether this path contains no curves.
+    pub fn is_empty(&self) -> bool {
+        self.curves.is_empty()
+    }
+
     /// Returns a copy of this path shifted by `offset`.
     pub fn translated(mut self, offset: Point<Pixels>) -> Self {
         if offset.x.0 == 0.0 && offset.y.0 == 0.0 {
@@ -412,6 +417,38 @@ impl Path {
             curve.p1.y += dy;
         }
         self
+    }
+
+    /// Returns a copy of this path uniformly scaled by `scale` and shifted by `offset`.
+    ///
+    /// Returns an empty path when `scale` is non-positive or non-finite.
+    pub fn transformed(&self, scale: f32, offset: Point<Pixels>) -> Self {
+        let fill_rule = if self.even_odd {
+            FillRule::EvenOdd
+        } else {
+            FillRule::NonZero
+        };
+        if !scale.is_finite() || scale <= 0.0 || self.curves.is_empty() {
+            return Self::from_curves(Vec::new(), fill_rule);
+        }
+        let dx = offset.x.0;
+        let dy = offset.y.0;
+        let curves = self
+            .curves
+            .iter()
+            .map(|curve| PathCurve {
+                p0: point(curve.p0.x * scale + dx, curve.p0.y * scale + dy),
+                p1: point(curve.p1.x * scale + dx, curve.p1.y * scale + dy),
+                a: point(curve.a.x * scale, curve.a.y * scale),
+                b: point(curve.b.x * scale, curve.b.y * scale),
+                sign: curve.sign,
+                pad: 0,
+            })
+            .collect();
+        Self {
+            curves,
+            even_odd: self.even_odd,
+        }
     }
 
     pub(crate) fn even_odd(&self) -> bool {
@@ -590,4 +627,40 @@ fn skia_path(path: &lyon_path::Path) -> Option<tiny_skia_path::Path> {
         }
     }
     builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_transformed_scales_curves_and_translates_endpoints() {
+        let original = Path::from_curves(
+            vec![PathCurve::new(
+                point(1.0, 2.0),
+                point(3.0, 6.0),
+                point(5.0, 4.0),
+                -1.0,
+            )],
+            FillRule::EvenOdd,
+        );
+
+        let scaled = original.transformed(2.5, point(px(10.0), px(-4.0)));
+        assert!(scaled.even_odd());
+        assert!(!scaled.is_empty());
+        assert_eq!(scaled.curves.len(), 1);
+        let src = &original.curves[0];
+        let dst = &scaled.curves[0];
+        assert_eq!(dst.p0, point(src.p0.x * 2.5 + 10.0, src.p0.y * 2.5 - 4.0));
+        assert_eq!(dst.p1, point(src.p1.x * 2.5 + 10.0, src.p1.y * 2.5 - 4.0));
+        assert_eq!(dst.a, point(src.a.x * 2.5, src.a.y * 2.5));
+        assert_eq!(dst.b, point(src.b.x * 2.5, src.b.y * 2.5));
+        assert_eq!(dst.sign, src.sign);
+
+        for bad_scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let empty = original.transformed(bad_scale, point(px(1.0), px(2.0)));
+            assert!(empty.is_empty(), "scale {bad_scale} should produce empty path");
+            assert!(empty.even_odd(), "fill rule should be preserved");
+        }
+    }
 }

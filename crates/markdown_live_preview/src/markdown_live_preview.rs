@@ -12,7 +12,8 @@
 use std::{
     any::TypeId,
     borrow::Cow,
-    collections::BTreeMap,
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -34,7 +35,7 @@ use gpui::{
     StrikethroughStyle, Subscription, TextStyleRefinement, TouchDragEvent, TouchPhase,
     UnderlineStyle, WeakEntity, Window, actions, canvas, point, px, rems, size, svg,
 };
-use language::LanguageName;
+use language::{Buffer, LanguageName};
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use math_render::{MathElement, MathStyle, MathTheme, PreparedMath};
 use multi_buffer::{
@@ -43,10 +44,12 @@ use multi_buffer::{
 use project::{PathChange, Project, ProjectPath};
 use settings::{IntoGpui as _, RegisterSetting, Settings, SettingsStore};
 use task::{RevealStrategy, SpawnInTerminal, TaskId};
+#[cfg(feature = "tier2-wayland")]
 use terminal_view::TerminalView;
 use text::Point;
 use ui::{Checkbox, ContextMenu, ContextMenuEntry, ToggleState, prelude::*};
 use util::ResultExt as _;
+#[cfg(feature = "tier2-wayland")]
 use wayland_view::{FigureSlot, WaylandView, register_figure_slot};
 
 actions!(
@@ -68,6 +71,8 @@ struct LivePreviewFoldTag;
 const MARKDOWN: &str = "Markdown";
 const MARKDOWN_INLINE: &str = "Markdown-Inline";
 
+pub mod l10_host;
+pub mod l12_host;
 mod mathed_bridge;
 mod mathed_completion;
 mod mathed_history;
@@ -254,6 +259,15 @@ impl Settings for MarkdownLivePreviewSettings {
 
 pub fn init(cx: &mut App) {
     cx.observe_new(register_editor).detach();
+    cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
+        workspace.register_action(|workspace, _: &composer_helm::ToggleFocus, window, cx| {
+            workspace.toggle_panel_focus::<composer_helm::ComposerHelmPanel>(window, cx);
+        });
+    })
+    .detach();
+    // Mobile platforms report memory pressure through the platform callback;
+    // dropping the caches leaves the next paint to rebuild what is visible.
+    cx.on_memory_warning(trim_memory).detach();
 }
 
 /// The font a rendered note is drawn in: the buffer font, with its family
@@ -352,6 +366,8 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
                 apply_decorations(editor, cx);
                 mathed_completion::update_glyph_preview_underline(editor, cx);
             }
+            #[cfg(feature = "tier2-wayland")]
+            EditorEvent::ScrollPositionChanged { .. } => sync_figure_visibility(editor, cx),
             EditorEvent::Focused | EditorEvent::Blurred => {
                 let focused = matches!(event, EditorEvent::Focused);
                 // A click focuses the editor with the button still down.
@@ -718,6 +734,12 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         }));
     }
 
+    subscriptions.push(cx.observe_global::<composer_approval::PendingApprovals>(
+        |editor, cx| {
+            apply_decorations(editor, cx);
+            cx.notify();
+        },
+    ));
     editor.register_addon(LivePreviewAddon {
         enabled_override: quarantined.then_some(false),
         note_font_family: None,
@@ -741,6 +763,9 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         figure_states: HashMap::default(),
         figure_errors: HashMap::default(),
         figure_resize: None,
+        standalone_approval_blocks: Vec::new(),
+        l10_blocks: HashMap::default(),
+        l12_blocks: HashMap::default(),
         concealed_math: Vec::new(),
         math_line_styles: BTreeMap::new(),
         formal_verdicts: HashMap::default(),
@@ -770,6 +795,7 @@ enum FormalVerdictState {
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(feature = "tier2-wayland"), allow(dead_code))]
 enum FigureState {
     /// The command was started and its slot registered; the client has not
     /// mapped a toplevel yet, or the PTY's terminal is still being created.
@@ -779,8 +805,35 @@ enum FigureState {
 
 #[derive(Clone)]
 enum FigureContent {
+    #[cfg(feature = "tier2-wayland")]
     Wayland(Entity<WaylandView>),
+    #[cfg(feature = "tier2-wayland")]
     Terminal(Entity<TerminalView>),
+}
+
+/// The mounted L10 tree of a document block and the last refusal it got. A
+/// refused frame leaves the previous tree in place, so host chrome stays
+/// undisturbed while the block shows why it refused.
+#[derive(Clone, Default)]
+struct L10BlockState {
+    mount: Option<l10_host::Mount>,
+    refusal: Option<SharedString>,
+    last_clicked_button: Option<l10_host::NodeId>,
+}
+
+struct StandaloneApprovalBlock {
+    marker_id: SharedString,
+    summary: String,
+    start_offset: usize,
+    block_id: CustomBlockId,
+}
+
+/// The validated GPU texture of an L12 block and the last refusal it got. A
+/// refused frame leaves the previous texture in place.
+#[derive(Clone, Default)]
+struct L12BlockState {
+    texture: Option<l12_host::Texture>,
+    refusal: Option<SharedString>,
 }
 
 struct LivePreviewAddon {
@@ -842,6 +895,14 @@ struct LivePreviewAddon {
     /// Set when a resize grip is pressed, so the drag can be measured from
     /// where the finger landed rather than from the grip's moving edges.
     figure_resize: Option<FigureResizeStart>,
+    /// Standalone approval strips mounted above cursor-revealed or multi-block
+    /// `#id` marker spans that no `BlockRenderKind::Markdown` block contains.
+    standalone_approval_blocks: Vec<StandaloneApprovalBlock>,
+    /// L10 mount blocks, keyed by their fence's first anchor like figures so
+    /// the tree survives block reinsertion.
+    l10_blocks: HashMap<Anchor, L10BlockState>,
+    /// L12 validated GPU texture blocks, keyed the same way.
+    l12_blocks: HashMap<Anchor, L12BlockState>,
     /// Inline formulas concealed behind their rendered image this pass,
     /// whose rows `apply_math_line_styles` grows to fit.
     concealed_math: Vec<(Range<Anchor>, MathKey)>,
@@ -1202,6 +1263,9 @@ struct FigureSpec {
     /// view, whose bounds drive `WaylandCompositor::configure`.
     width: f32,
     height: f32,
+    /// Whether the figure is shaded to its tab strip. Stored in the fence so
+    /// the state is part of the canonical document.
+    rolled_up: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1223,12 +1287,75 @@ const FIGURE_ROW_HEIGHT: f32 = 20.0;
 /// The resize grip under a bound figure. It sits in the document flow because
 /// an absolutely positioned child of a block is not painted.
 const FIGURE_GRIP_HEIGHT: f32 = 24.0;
+/// Height of the compact BeOS-style header tab drawn above every figure.
+const FIGURE_TAB_HEIGHT: f32 = 28.0;
 
-/// The rows a figure of `height` pixels occupies, grip included.
+/// The rows a figure occupies. Expanded figures reserve their body and grip;
+/// a shaded figure collapses to the tab strip alone.
 fn figure_rows(height: f32) -> u32 {
-    ((height + FIGURE_GRIP_HEIGHT) / FIGURE_ROW_HEIGHT)
+    ((height + FIGURE_TAB_HEIGHT + FIGURE_GRIP_HEIGHT) / FIGURE_ROW_HEIGHT)
         .ceil()
         .max(1.0) as u32
+}
+
+fn figure_height_estimate(spec: &FigureSpec) -> u32 {
+    if spec.rolled_up {
+        (FIGURE_TAB_HEIGHT / FIGURE_ROW_HEIGHT).ceil().max(1.0) as u32
+    } else {
+        figure_rows(spec.height)
+    }
+}
+
+/// Reserved rows for an L10 mount block, whose height follows its tree.
+const L10_BLOCK_ROWS: u32 = 6;
+
+/// Reserved rows for an L12 texture block, whose height follows its fence.
+const L12_BLOCK_ROWS: u32 = 8;
+
+use l12_host::L12Spec;
+
+/// Reads a fenced block's info string as an `l12` texture declaration. `w` and
+/// `h` are required positive pixel counts; any unknown or malformed option
+/// leaves the fence as an ordinary code block.
+fn parse_l12_info(info: &str) -> Option<L12Spec> {
+    l12_host::parse_l12_info(info)
+}
+
+/// Reads a mermaid fence's info string, returning whether it is shaded. Scale
+/// tokens such as `150` and `rolled_up=true` may both appear.
+fn parse_diagram_info(info: &str) -> Option<bool> {
+    let mut rest = info.trim_start();
+    let name_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    if &rest[..name_end] != "mermaid" {
+        return None;
+    }
+    rest = &rest[name_end..];
+    let mut rolled_up = false;
+    for (key, range) in figure_options(rest) {
+        if key != "rolled_up" {
+            continue;
+        }
+        rolled_up = match &rest[range] {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return None,
+        };
+    }
+    Some(rolled_up)
+}
+
+use l10_host::L10Spec;
+
+/// Reads a fenced block's info string as an `l10` mount declaration, returning
+/// the optional module name and shade state.
+fn parse_l10_info(info: &str) -> Option<L10Spec> {
+    l10_host::parse_l10_info(info)
+}
+
+/// Reads the host-owned content table from an `l10` fence body. A module's
+/// tree names entries by id; the text lives in the document.
+fn parse_l10_content(text: &str) -> l10_host::L10Content {
+    l10_host::parse_l10_content(text)
 }
 
 /// Reads a fenced block's info string as a figure directive.
@@ -1252,6 +1379,7 @@ fn parse_figure_info(info: &str) -> Option<FigureSpec> {
         launch: String::new(),
         width: FIGURE_DEFAULT_WIDTH,
         height: FIGURE_DEFAULT_HEIGHT,
+        rolled_up: false,
     };
     let mut saw_app_id = false;
     let mut saw_launch = false;
@@ -1286,6 +1414,13 @@ fn parse_figure_info(info: &str) -> Option<FigureSpec> {
             }
             "w" => spec.width = parse_figure_size(&value)?,
             "h" => spec.height = parse_figure_size(&value)?,
+            "rolled_up" => {
+                spec.rolled_up = match value.as_str() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return None,
+                }
+            }
             _ => return None,
         }
     }
@@ -1342,6 +1477,21 @@ fn parse_figure_size(value: &str) -> Option<f32> {
 
 /// Rewrites only the `w`/`h` options of a figure fence. Every other option is
 /// kept as written, so a resize cannot alter what the figure runs.
+/// Writes the `rolled_up` option into a figure fence, keeping every other
+/// option as written so a shade toggle cannot alter what the figure runs.
+fn with_figure_rolled_up(info: &str, rolled_up: bool) -> String {
+    let line = info.trim_end();
+    let value = if rolled_up { "true" } else { "false" };
+    for (key, range) in figure_options(line) {
+        if key == "rolled_up" {
+            let mut updated = line.to_string();
+            updated.replace_range(range, value);
+            return updated;
+        }
+    }
+    format!("{line} rolled_up={value}")
+}
+
 fn with_figure_size(info: &str, width: f32, height: f32) -> String {
     let line = info.trim_end();
     let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
@@ -1384,6 +1534,22 @@ enum BlockRenderKind {
     /// rows, never a position inside a line.
     Figure {
         spec: FigureSpec,
+    },
+    /// A host-mounted L10 retained-tree block. Its fence carries the module
+    /// name and the host-owned content table; the tree itself arrives through
+    /// [`feed_l10_message`] over the module transport.
+    L10 {
+        module: String,
+        content: l10_host::L10Content,
+        rolled_up: bool,
+    },
+    /// A host-mounted L12 validated GPU texture block. Its fence carries the
+    /// module name and the texture's pixel size; the validated response frame
+    /// arrives through [`feed_l12_frame`] over the sandbox transport.
+    L12 {
+        module: String,
+        width: u32,
+        height: u32,
     },
     /// An ATX heading. It stays rendered when selected, showing its raw
     /// source inside the styled block so keyboard navigation does not collapse
@@ -1719,6 +1885,9 @@ struct AppliedBlock {
     /// this has to take part in the reuse check or toggling one redraws
     /// nothing. Always false for every other block kind.
     collapsed: bool,
+    /// Pending approval strips mounted inside this block. Included in the
+    /// reuse check so staging or resolving an approval immediately redraws.
+    approvals: Vec<(SharedString, String)>,
     block_id: CustomBlockId,
 }
 
@@ -2092,18 +2261,12 @@ fn apply_math_line_styles(editor: &mut Editor, cx: &mut Context<Editor>) {
     // size serves the minimap too, which shares this display map.
     let font_size = theme_settings.buffer_font_size(cx);
     let line_height = font_size * theme_settings.line_height();
-    let math_em = font_size * MATH_FONT_SCALE;
-    let text_color = cx.theme().colors().editor_foreground;
     let mut desired: BTreeMap<usize, Vec<Range<Anchor>>> = BTreeMap::new();
     if let Some(cache) = cx.try_global::<MathCache>() {
         for (range, key) in &addon.concealed_math {
-            let prepared_key = PreparedMathKey::new(
-                key.source.clone(),
-                key.style,
-                f32::from(math_em),
-                text_color,
-            );
-            let layout = match cache.prepared.get(&prepared_key) {
+            cache.touch_prepared(key);
+            cache.touch_render(key);
+            let layout = match cache.prepared.get(key) {
                 Some(PreparedMathEntry::Ready(prepared)) => {
                     InlineMathLayout::from_prepared(prepared, font_size, cx)
                 }
@@ -2168,6 +2331,7 @@ struct DesiredBlock<'a> {
     source: String,
     below: bool,
     collapsed: bool,
+    approvals: Vec<(SharedString, String)>,
     /// What the cache held for an embed this pass. Not on `AppliedBlock`,
     /// because `source` already stands in for it in the reuse check.
     embed: Option<EmbedState>,
@@ -2401,6 +2565,12 @@ fn attach_kernel_outputs(markers: &mut MarkerSet, editor: &mut Editor, cx: &mut 
 }
 
 fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let pending_approvals = editor
+        .buffer()
+        .read(cx)
+        .as_singleton()
+        .map(|buffer| composer_approval::pending_for_buffer(buffer.entity_id(), cx))
+        .unwrap_or_default();
     let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
         return;
     };
@@ -2595,14 +2765,40 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
 
     // --- Block widgets ---
 
+    // A block widget renders its own slice, so definitions from other blocks
+    // are shared through directives collected from the whole document.
+    let document_text = snapshot.text();
+    let document_definitions = mathed_code_tree::definition_directives(&document_text).ok();
+    let approval_strips: Vec<(SharedString, String, Range<usize>)> = pending_approvals
+        .iter()
+        .filter_map(|(marker_id, proposal)| {
+            mathed_code_tree::marker_span(&document_text, marker_id).map(|span| {
+                (
+                    SharedString::from(marker_id.clone()),
+                    proposal.preview(),
+                    span,
+                )
+            })
+        })
+        .collect();
+    let mut claimed_approvals: HashSet<SharedString> = HashSet::default();
+
     let mut desired_blocks: HashMap<(usize, usize), DesiredBlock<'_>> = HashMap::default();
     let mut figure_keys: HashSet<Anchor> = HashSet::default();
+    let mut l10_keys: HashSet<Anchor> = HashSet::default();
+    let mut l12_keys: HashSet<Anchor> = HashSet::default();
     for marker in &markers.blocks {
         if matches!(marker.kind, BlockRenderKind::Heading { .. }) {
             continue;
         }
         if matches!(marker.kind, BlockRenderKind::Figure { .. }) {
             figure_keys.insert(marker.range.start);
+        }
+        if matches!(marker.kind, BlockRenderKind::L10 { .. }) {
+            l10_keys.insert(marker.range.start);
+        }
+        if matches!(marker.kind, BlockRenderKind::L12 { .. }) {
+            l12_keys.insert(marker.range.start);
         }
         let start = marker.range.start.to_point(&snapshot);
         let end = marker.range.end.to_point(&snapshot);
@@ -2627,6 +2823,8 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 marker.kind,
                 BlockRenderKind::Math { .. }
                     | BlockRenderKind::Figure { .. }
+                    | BlockRenderKind::L10 { .. }
+                    | BlockRenderKind::L12 { .. }
                     | BlockRenderKind::FormalOutput { .. }
                     | BlockRenderKind::KernelOutput { .. }
             ) {
@@ -2709,6 +2907,19 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 .map_or(collapse.unwrap_or(false), |(_, collapsed)| *collapsed),
             _ => false,
         };
+        let approvals = if matches!(marker.kind, BlockRenderKind::Markdown) {
+            let matched: Vec<(SharedString, String)> = approval_strips
+                .iter()
+                .filter(|(_, _, span)| span.start >= start_offset.0 && span.end <= end_offset.0)
+                .map(|(marker_id, preview, _)| {
+                    claimed_approvals.insert(marker_id.clone());
+                    (marker_id.clone(), preview.clone())
+                })
+                .collect();
+            matched
+        } else {
+            Vec::new()
+        };
         desired_blocks.insert(
             (start_offset.0, end_offset.0),
             DesiredBlock {
@@ -2716,6 +2927,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 source,
                 below,
                 collapsed,
+                approvals,
                 embed,
             },
         );
@@ -2742,6 +2954,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 desired.source == applied.source
                     && desired.below == applied.below
                     && desired.collapsed == applied.collapsed
+                    && desired.approvals == applied.approvals
                     && desired.marker.kind == applied.kind
                     && desired.marker.height_estimate == applied.height_estimate
                     && desired.marker.indent_columns == applied.indent_columns
@@ -2757,10 +2970,6 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
 
     let mut blocks_to_insert = Vec::new();
     let mut pending_applied = Vec::new();
-    // A block widget renders its own slice, so definitions from other blocks
-    // are shared through directives collected from the whole document.
-    let document_text = snapshot.text();
-    let document_definitions = mathed_code_tree::definition_directives(&document_text).ok();
     // The language registry lets rendered code blocks (and code spans in
     // tables/quotes) get syntax highlighting.
     let language_registry = editor
@@ -2773,6 +2982,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         source,
         below,
         collapsed,
+        approvals,
         embed,
     } in desired_blocks.into_values()
     {
@@ -2819,6 +3029,12 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     continue;
                 }
                 let markdown = markdown.clone();
+                let diagram_rolled_up = source
+                    .lines()
+                    .next()
+                    .and_then(fence_info)
+                    .and_then(parse_diagram_info)
+                    .unwrap_or(false);
                 render_markdown_block(
                     markdown,
                     weak_editor.clone(),
@@ -2827,6 +3043,8 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     marker.indent_columns,
                     image_cache.clone(),
                     diagram_tab::mermaid_diagram_source(&source),
+                    diagram_rolled_up,
+                    approvals.clone(),
                 )
             }
             BlockRenderKind::Table(structure) => {
@@ -3038,6 +3256,30 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 spec.clone(),
                 marker.indent_columns,
             ),
+            BlockRenderKind::L10 {
+                module,
+                content,
+                rolled_up,
+            } => render_l10_block(
+                weak_editor.clone(),
+                marker.range.clone(),
+                module.clone(),
+                content.clone(),
+                *rolled_up,
+                marker.indent_columns,
+            ),
+            BlockRenderKind::L12 {
+                module,
+                width,
+                height,
+            } => render_l12_block(
+                weak_editor.clone(),
+                marker.range.clone(),
+                module.clone(),
+                *width,
+                *height,
+                marker.indent_columns,
+            ),
             BlockRenderKind::FormalOutput { verdict } => {
                 render_formal_output(verdict.clone(), marker.indent_columns)
             }
@@ -3062,10 +3304,88 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             source,
             below,
             collapsed,
+            approvals,
             marker.kind.clone(),
             marker.height_estimate,
             marker.indent_columns,
         ));
+    }
+
+    // Any pending approval not rendered inside a markdown block (cursor-revealed
+    // source lines, multi-block `#id` spans, or non-markdown blocks) mounts as
+    // a standalone strip above the span's start so Accept/Reject never vanish.
+    let existing_standalone = editor
+        .addon_mut::<LivePreviewAddon>()
+        .map(|addon| std::mem::take(&mut addon.standalone_approval_blocks))
+        .unwrap_or_default();
+    let mut desired_standalone: Vec<(SharedString, String, usize)> = approval_strips
+        .iter()
+        .filter(|(marker_id, _, _)| !claimed_approvals.contains(marker_id))
+        .map(|(marker_id, preview, span)| (marker_id.clone(), preview.clone(), span.start))
+        .collect();
+    let mut new_standalone_blocks = Vec::new();
+    for existing in existing_standalone {
+        let still_mounted = editor.row_for_block(existing.block_id, cx).is_some();
+        if let Some(pos) = desired_standalone.iter().position(|(id, summary, start)| {
+            id == &existing.marker_id
+                && summary == &existing.summary
+                && *start == existing.start_offset
+        }) && still_mounted
+        {
+            desired_standalone.remove(pos);
+            new_standalone_blocks.push(existing);
+        } else {
+            block_ids_to_remove.insert(existing.block_id);
+        }
+    }
+    let mut pending_standalone = Vec::new();
+    for (marker_id, summary, start_offset) in desired_standalone {
+        let anchor = snapshot.anchor_before(MultiBufferOffset(start_offset));
+        let strip_editor = weak_editor.clone();
+        let strip_marker_id = marker_id.clone();
+        let strip_summary = summary.clone();
+        blocks_to_insert.push(BlockProperties {
+            placement: BlockPlacement::Above(anchor),
+            height: Some(1),
+            style: BlockStyle::Flex,
+            render: clip_block_to_text_area(
+                Arc::new(move |block_cx| {
+                    let accept_editor = strip_editor.clone();
+                    let accept_id = strip_marker_id.clone();
+                    let reject_editor = strip_editor.clone();
+                    let reject_id = strip_marker_id.clone();
+                    div()
+                        .w(block_cx.max_width)
+                        .child(composer_approval::render_approval_strip(
+                            strip_marker_id.clone(),
+                            strip_summary.clone(),
+                            composer_approval::ApprovalStatus::Pending,
+                            move |_, _, cx| {
+                                let Some(editor) = accept_editor.upgrade() else {
+                                    return;
+                                };
+                                if let Err(error) =
+                                    accept_pending_agent_edit(&editor, &accept_id, cx)
+                                {
+                                    log::error!("failed to accept agent edit: {error}");
+                                }
+                            },
+                            move |_, _, cx| {
+                                let Some(editor) = reject_editor.upgrade() else {
+                                    return;
+                                };
+                                if !reject_pending_agent_edit(&editor, &reject_id, cx) {
+                                    log::warn!("agent edit {reject_id} was already resolved");
+                                }
+                            },
+                        ))
+                        .into_any_element()
+                }),
+                weak_editor.clone(),
+            ),
+            priority: 1,
+        });
+        pending_standalone.push((marker_id, summary, start_offset));
     }
 
     if !block_ids_to_remove.is_empty() {
@@ -3078,8 +3398,12 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     }
     if !blocks_to_insert.is_empty() {
         let block_ids = editor.insert_blocks(blocks_to_insert, block_autoscroll.take(), cx);
-        for ((range, source, below, collapsed, kind, height_estimate, indent_columns), block_id) in
-            pending_applied.into_iter().zip(block_ids)
+        let regular_count = pending_applied.len();
+        let (regular_ids, standalone_ids) = block_ids.split_at(regular_count);
+        for (
+            (range, source, below, collapsed, approvals, kind, height_estimate, indent_columns),
+            &block_id,
+        ) in pending_applied.into_iter().zip(regular_ids)
         {
             new_applied_blocks.push(AppliedBlock {
                 range,
@@ -3089,6 +3413,17 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 indent_columns,
                 below,
                 collapsed,
+                approvals,
+                block_id,
+            });
+        }
+        for ((marker_id, summary, start_offset), &block_id) in
+            pending_standalone.into_iter().zip(standalone_ids)
+        {
+            new_standalone_blocks.push(StandaloneApprovalBlock {
+                marker_id,
+                summary,
+                start_offset,
                 block_id,
             });
         }
@@ -3096,12 +3431,15 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
 
     if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
         addon.applied_blocks = new_applied_blocks;
+        addon.standalone_approval_blocks = new_standalone_blocks;
         addon.markdown_blocks = markdown_blocks;
         // A figure whose fence is gone must drop its view, which tells the
         // client to close; keeping the state would leave a hidden client
         // running with nowhere to draw.
         addon.figure_states.retain(|key, _| figure_keys.contains(key));
         addon.figure_errors.retain(|key, _| figure_keys.contains(key));
+        addon.l10_blocks.retain(|key, _| l10_keys.contains(key));
+        addon.l12_blocks.retain(|key, _| l12_keys.contains(key));
     }
 }
 
@@ -3242,6 +3580,8 @@ fn clear_decorations(
         addon.concealed_math.clear();
         addon.figure_states.clear();
         addon.figure_errors.clear();
+        addon.l10_blocks.clear();
+        addon.l12_blocks.clear();
     }
     apply_math_line_styles(editor, cx);
     if !applied_blocks.is_empty() {
@@ -3302,6 +3642,8 @@ fn evict_embeds(changed: &[PathBuf], note_created: bool, cx: &mut App) -> bool {
         EmbedEntry::Missing => !note_created,
         EmbedEntry::Pending => true,
     });
+    let entries = &cache.entries;
+    cache.order.borrow_mut().retain(|key| entries.contains_key(key));
     cache.entries.len() != before
 }
 
@@ -3329,13 +3671,52 @@ enum EmbedEntry {
     Missing,
 }
 
+/// Upper bound on cached transclusions. Low-RAM devices keep a small working
+/// set; the least recently used entry is dropped when the bound is hit.
+const MAX_CACHED_EMBEDS: usize = 128;
+
 /// Loaded transclusions, shared across editors: the same note embedded from
 /// two places is read once. Entries are evicted when their file changes on
 /// disk, and every `Missing` entry is dropped whenever a markdown file is
 /// created, since that creation may be what the target was waiting for.
+///
+/// `order` is behind a `RefCell` so a read hit can move its key to the back
+/// without a mutable `App`, keeping the eviction bound a true LRU.
 #[derive(Default)]
 struct EmbedCache {
     entries: HashMap<EmbedKey, EmbedEntry>,
+    order: RefCell<VecDeque<EmbedKey>>,
+}
+
+impl EmbedCache {
+    fn insert(&mut self, key: EmbedKey, entry: EmbedEntry) {
+        {
+            let mut order = self.order.borrow_mut();
+            order.retain(|existing| existing != &key);
+            order.push_back(key.clone());
+        }
+        self.entries.insert(key, entry);
+        self.evict_oldest();
+    }
+
+    fn touch(&self, key: &EmbedKey) {
+        touch_order(&self.order, key);
+    }
+
+    fn evict_oldest(&mut self) {
+        let mut order = self.order.borrow_mut();
+        while self.entries.len() > MAX_CACHED_EMBEDS {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn trim_memory(&mut self) {
+        self.entries.clear();
+        self.order.borrow_mut().clear();
+    }
 }
 
 impl gpui::Global for EmbedCache {}
@@ -3387,8 +3768,9 @@ fn embed_state(
     editor: WeakEntity<Editor>,
     cx: &mut App,
 ) -> EmbedState {
-    if let Some(entry) = cx.default_global::<EmbedCache>().entries.get(&key) {
-        return match entry {
+    let cache = cx.default_global::<EmbedCache>();
+    if let Some(entry) = cache.entries.get(&key) {
+        let state = match entry {
             EmbedEntry::Pending => EmbedState::Loading,
             EmbedEntry::Missing => EmbedState::Missing,
             EmbedEntry::Ready {
@@ -3401,6 +3783,8 @@ fn embed_state(
                 absolute: absolute.clone(),
             },
         };
+        cache.touch(&key);
+        return state;
     }
     // Without a project there is no vault to resolve a note name against.
     let Some(project) = project else {
@@ -3410,13 +3794,11 @@ fn embed_state(
     let resolved = resolve_embed_target(&project, key.source_directory.as_deref(), &key.target, cx);
     let Some((path, absolute)) = resolved else {
         cx.default_global::<EmbedCache>()
-            .entries
             .insert(key, EmbedEntry::Missing);
         return EmbedState::Missing;
     };
 
     cx.global_mut::<EmbedCache>()
-        .entries
         .insert(key.clone(), EmbedEntry::Pending);
     let fs = project.read(cx).fs().clone();
     cx.spawn(async move |cx| {
@@ -3445,7 +3827,7 @@ fn embed_state(
                 }
                 Err(_) => EmbedEntry::Missing,
             };
-            cx.global_mut::<EmbedCache>().entries.insert(key, entry);
+            cx.global_mut::<EmbedCache>().insert(key, entry);
         });
         editor
             .update(cx, |editor, cx| recompute(editor, cx))
@@ -3637,65 +4019,122 @@ enum MathEntry {
     Failed { message: SharedString },
 }
 
-/// Key for a cached GPU paint entry, including size and color because paths
-/// are pre-built in pixels at the target em size.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct PreparedMathKey {
-    source: SharedString,
-    style: MathStyle,
-    font_size_bits: u32,
-    color_bits: [u32; 4],
+enum PreparedMathEntry {
+    Pending,
+    Ready(Arc<PreparedMath>),
+    Failed { message: SharedString },
 }
 
-impl PreparedMathKey {
-    fn new(source: SharedString, style: MathStyle, font_size: f32, color: Hsla) -> Self {
-        Self {
-            source,
-            style,
-            font_size_bits: font_size.to_bits(),
-            color_bits: [
-                color.h.to_bits(),
-                color.s.to_bits(),
-                color.l.to_bits(),
-                color.a.to_bits(),
-            ],
+/// Upper bound on cached SVG formula renders.
+const MAX_CACHED_MATH_RENDERS: usize = 128;
+/// Upper bound on cached prepared (direct-GPU) formulas.
+const MAX_CACHED_PREPARED_MATH: usize = 128;
+
+/// Compiled and fallback-rasterized formulas, keyed by content and style.
+///
+/// This is a global rather than per-editor state because rendering depends
+/// only on [`MathKey`], and because the placeholder closure that reads it
+/// receives just an `&mut App`. Both maps stay bounded so a long document with
+/// many formulas cannot grow memory without limit on low-RAM devices.
+#[derive(Default)]
+struct MathCache {
+    entries: HashMap<MathKey, MathEntry>,
+    prepared: HashMap<MathKey, PreparedMathEntry>,
+    render_order: RefCell<VecDeque<MathKey>>,
+    prepared_order: RefCell<VecDeque<MathKey>>,
+}
+
+impl MathCache {
+    fn insert_render(&mut self, key: MathKey, entry: MathEntry) {
+        {
+            let mut order = self.render_order.borrow_mut();
+            order.retain(|existing| existing != &key);
+            order.push_back(key.clone());
+        }
+        self.entries.insert(key, entry);
+        self.evict_oldest();
+    }
+
+    fn insert_prepared(&mut self, key: MathKey, entry: PreparedMathEntry) {
+        {
+            let mut order = self.prepared_order.borrow_mut();
+            order.retain(|existing| existing != &key);
+            order.push_back(key.clone());
+        }
+        self.prepared.insert(key, entry);
+        let mut order = self.prepared_order.borrow_mut();
+        while self.prepared.len() > MAX_CACHED_PREPARED_MATH {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            self.prepared.remove(&oldest);
+        }
+    }
+
+    fn touch_render(&self, key: &MathKey) {
+        touch_order(&self.render_order, key);
+    }
+
+    fn touch_prepared(&self, key: &MathKey) {
+        touch_order(&self.prepared_order, key);
+    }
+
+    fn render_for(&self, key: &MathKey) -> Option<&MathEntry> {
+        let entry = self.entries.get(key)?;
+        self.touch_render(key);
+        Some(entry)
+    }
+
+    fn evict_oldest(&mut self) {
+        let mut order = self.render_order.borrow_mut();
+        while self.entries.len() > MAX_CACHED_MATH_RENDERS {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn trim_memory(&mut self) {
+        self.entries.clear();
+        self.prepared.clear();
+        self.render_order.borrow_mut().clear();
+        self.prepared_order.borrow_mut().clear();
+    }
+}
+
+fn touch_order<K: PartialEq>(order: &RefCell<VecDeque<K>>, key: &K) {
+    let mut order = order.borrow_mut();
+    if let Some(index) = order.iter().position(|existing| existing == key) {
+        if let Some(existing) = order.remove(index) {
+            order.push_back(existing);
         }
     }
 }
 
-enum PreparedMathEntry {
-    Pending,
-    Ready(Arc<PreparedMath>),
-    Failed,
-}
-
-/// Rasterized formulas, keyed by content.
-///
-/// This is a global rather than per-editor state because rendering depends
-/// only on [`MathKey`], and because the placeholder closure that reads it
-/// receives just an `&mut App`.
-#[derive(Default)]
-struct MathCache {
-    entries: HashMap<MathKey, MathEntry>,
-    prepared: HashMap<PreparedMathKey, PreparedMathEntry>,
-}
-
 impl gpui::Global for MathCache {}
 
-/// Returns the cached GPU paint entry for a formula, starting its background
-/// compile on first request. Until it lands, callers can draw the SVG entry.
-fn prepared_math(
-    source: &SharedString,
-    style: MathStyle,
-    font_size: f32,
-    color: Hsla,
-    cx: &mut App,
-) -> Option<Arc<PreparedMath>> {
-    let key = PreparedMathKey::new(source.clone(), style, font_size, color);
+/// Drops cached formulas, SVG renders, and transclusions. Call this when the
+/// platform reports memory pressure (Android `Activity.onTrimMemory`) so the
+/// next paint recompiles only what is visible. The caches refill on demand.
+pub fn trim_memory(cx: &mut App) {
+    cx.default_global::<MathCache>().trim_memory();
+    cx.default_global::<EmbedCache>().trim_memory();
+    cx.refresh_windows();
+}
+
+/// Returns the cached size- and color-independent GPU paint entry for a
+/// formula, starting its background compile on first request.
+fn prepared_math(source: &SharedString, style: MathStyle, cx: &mut App) -> Option<Arc<PreparedMath>> {
+    let key = MathKey {
+        source: source.clone(),
+        style,
+    };
     let cached = cx.try_global::<MathCache>().and_then(|cache| {
+        cache.touch_prepared(&key);
         cache.prepared.get(&key).map(|entry| match entry {
             PreparedMathEntry::Ready(prepared) => Some(prepared.clone()),
-            PreparedMathEntry::Pending | PreparedMathEntry::Failed => None,
+            PreparedMathEntry::Pending | PreparedMathEntry::Failed { .. } => None,
         })
     });
     if let Some(cached) = cached {
@@ -3708,42 +4147,39 @@ fn prepared_math(
         return None;
     }
     cx.default_global::<MathCache>()
-        .prepared
-        .insert(key.clone(), PreparedMathEntry::Pending);
+        .insert_prepared(key.clone(), PreparedMathEntry::Pending);
     let source_for_spawn = source.clone();
     let source_for_fallback = source.clone();
     let text_system = cx.text_system().clone();
     cx.spawn(async move |cx| {
-        let theme = MathTheme {
-            text_color: color,
-            font_size,
-        };
         let prepared = cx
             .background_spawn(async move {
-                PreparedMath::prepare(&source_for_spawn, style, &theme, &text_system)
+                PreparedMath::compile(&source_for_spawn, style, &text_system)
             })
             .await;
         cx.update(move |cx| {
             match prepared {
                 Ok(prepared) => {
                     cx.global_mut::<MathCache>()
-                        .prepared
-                        .insert(key, PreparedMathEntry::Ready(Arc::new(prepared)));
+                        .insert_prepared(key, PreparedMathEntry::Ready(Arc::new(prepared)));
                 }
                 Err(error) => {
+                    let is_parse_error = math_render::is_parse_error(&error);
+                    let message: SharedString = error.root_cause().to_string().into();
                     log::debug!("prepared math did not compile: {error:#}");
                     cx.global_mut::<MathCache>()
-                        .prepared
-                        .insert(key, PreparedMathEntry::Failed);
-                    // SVG is the fallback for a formula the GPUI path cannot
-                    // compile, so it is only requested when preparation fails.
-                    request_math_render(
-                        MathKey {
-                            source: source_for_fallback,
-                            style,
-                        },
-                        cx,
-                    );
+                        .insert_prepared(key, PreparedMathEntry::Failed { message });
+                    // Syntax errors fail both renderers identically, so only
+                    // request the SVG fallback for non-parse failures.
+                    if !is_parse_error {
+                        request_math_render(
+                            MathKey {
+                                source: source_for_fallback,
+                                style,
+                            },
+                            cx,
+                        );
+                    }
                 }
             }
             cx.refresh_windows();
@@ -3779,11 +4215,13 @@ fn request_math_render(key: MathKey, cx: &mut App) {
         .try_global::<MathCache>()
         .is_some_and(|cache| cache.entries.contains_key(&key))
     {
+        if let Some(cache) = cx.try_global::<MathCache>() {
+            cache.touch_render(&key);
+        }
         return;
     }
     cx.default_global::<MathCache>()
-        .entries
-        .insert(key.clone(), MathEntry::Pending);
+        .insert_render(key.clone(), MathEntry::Pending);
 
     // `svg()` paints through an alpha mask and takes its color from the
     // element's style, so the fill baked into the document never shows. That
@@ -3814,7 +4252,7 @@ fn request_math_render(key: MathKey, cx: &mut App) {
                     message: error.root_cause().to_string().into(),
                 },
             };
-            cx.global_mut::<MathCache>().entries.insert(key, entry);
+            cx.global_mut::<MathCache>().insert_render(key, entry);
             // The placeholder closures read the cache during render, so every
             // open editor needs a repaint to pick the new image up.
             cx.refresh_windows();
@@ -4180,8 +4618,7 @@ fn fold_placeholder(marker: &InlineMarker, editor: WeakEntity<Editor>) -> FoldPl
                         style,
                     };
                     let math_em = font_size * MATH_FONT_SCALE;
-                    let prepared =
-                        prepared_math(&key.source, key.style, f32::from(math_em), text_color, cx);
+                    let prepared = prepared_math(&key.source, key.style, cx);
                     if let Some(prepared) = prepared {
                         let layout = InlineMathLayout::from_prepared(&prepared, font_size, cx);
                         return div()
@@ -4197,7 +4634,7 @@ fn fold_placeholder(marker: &InlineMarker, editor: WeakEntity<Editor>) -> FoldPl
                     }
                     match cx
                         .try_global::<MathCache>()
-                        .and_then(|cache| cache.entries.get(&key))
+                        .and_then(|cache| cache.render_for(&key))
                     {
                         Some(MathEntry::Ready {
                             svg: document,
@@ -4231,7 +4668,27 @@ fn fold_placeholder(marker: &InlineMarker, editor: WeakEntity<Editor>) -> FoldPl
                         // formula that does not parse — fall back to the LaTeX
                         // source, so the text never disappears out from under
                         // the user.
-                        entry => math_source_fallback(fold_id, source, entry, font_size, cx),
+                        entry => {
+                            let prepared_failed = entry.is_none().then(|| {
+                                cx.try_global::<MathCache>().and_then(|cache| {
+                                    match cache.prepared.get(&key) {
+                                        Some(PreparedMathEntry::Failed { message }) => {
+                                            Some(MathEntry::Failed {
+                                                message: message.clone(),
+                                            })
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                            }).flatten();
+                            math_source_fallback(
+                                fold_id,
+                                source,
+                                entry.or(prepared_failed.as_ref()),
+                                font_size,
+                                cx,
+                            )
+                        }
                     }
                 })
                 .into_any_element()
@@ -4383,9 +4840,41 @@ fn render_markdown_block(
     indent_columns: u32,
     image_cache: Entity<RetainAllImageCache>,
     diagram: Option<SharedString>,
+    diagram_rolled_up: bool,
+    approvals: Vec<(SharedString, String)>,
 ) -> RenderBlock {
     Arc::new(move |block_cx| {
         let mut style = block_markdown_style(block_cx.window, block_cx.app);
+        let approval_strips = approvals
+            .iter()
+            .map(|(marker_id, summary)| {
+                let accept_editor = editor.clone();
+                let accept_id = marker_id.clone();
+                let reject_editor = editor.clone();
+                let reject_id = marker_id.clone();
+                composer_approval::render_approval_strip(
+                    marker_id.clone(),
+                    summary.clone(),
+                    composer_approval::ApprovalStatus::Pending,
+                    move |_, _, cx| {
+                        let Some(editor) = accept_editor.upgrade() else {
+                            return;
+                        };
+                        if let Err(error) = accept_pending_agent_edit(&editor, &accept_id, cx) {
+                            log::error!("failed to accept agent edit: {error}");
+                        }
+                    },
+                    move |_, _, cx| {
+                        let Some(editor) = reject_editor.upgrade() else {
+                            return;
+                        };
+                        if !reject_pending_agent_edit(&editor, &reject_id, cx) {
+                            log::warn!("agent edit {reject_id} was already resolved");
+                        }
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
         let diagram_button = diagram.clone().map(|diagram| {
             let editor = editor.clone();
             let start = range.start;
@@ -4427,6 +4916,22 @@ fn render_markdown_block(
                         }),
                 )
         });
+        let diagram_tab = diagram.as_ref().map(|_| {
+            let status: SharedString = if diagram_rolled_up {
+                "shaded"
+            } else {
+                "diagram"
+            }
+            .into();
+            render_figure_tab(
+                block_cx.block_id,
+                "Diagram".into(),
+                status,
+                diagram_rolled_up,
+                editor.clone(),
+                range.clone(),
+            )
+        });
         let editor = editor.clone();
         let start = range.start;
         let range = range.clone();
@@ -4466,7 +4971,7 @@ fn render_markdown_block(
                 style.paragraph_spacing = gpui::px(spacing);
             }
         }
-        div()
+        let content = div()
             .debug_selector(|| "mdlp-prose-block".into())
             // The editor rounds block heights up to whole rows. Share that
             // unused space above and below a quote instead of leaving it below.
@@ -4511,7 +5016,36 @@ fn render_markdown_block(
             )
             .when_some(diagram_button, |block, button| {
                 block.relative().group("mdlp-diagram").child(button)
-            })
+            });
+        let Some(tab) = diagram_tab else {
+            if approval_strips.is_empty() {
+                return content.into_any_element();
+            }
+            return v_flex()
+                .w(max_width)
+                .children(approval_strips)
+                .child(content)
+                .into_any_element();
+        };
+        if diagram_rolled_up {
+            let tab_column = div()
+                .pl(gutter_width)
+                .w(max_width)
+                .child(v_flex().w_full().child(tab));
+            if approval_strips.is_empty() {
+                return tab_column.into_any_element();
+            }
+            return v_flex()
+                .w(max_width)
+                .children(approval_strips)
+                .child(tab_column)
+                .into_any_element();
+        }
+        v_flex()
+            .w(max_width)
+            .children(approval_strips)
+            .child(div().pl(gutter_width).w(max_width).child(v_flex().w_full().child(tab)))
+            .child(content)
             .into_any_element()
     })
 }
@@ -6054,8 +6588,7 @@ fn render_cell_pieces(
                     at_editor_font_size(move |font_size, cx| {
                         let text_color = cx.theme().colors().editor_foreground;
                         let math_em = font_size * MATH_FONT_SCALE;
-                        let prepared =
-                            prepared_math(&key.source, key.style, f32::from(math_em), text_color, cx);
+                        let prepared = prepared_math(&key.source, key.style, cx);
                         if let Some(prepared) = prepared {
                             let layout = InlineMathLayout::from_prepared(&prepared, font_size, cx);
                             return div()
@@ -6073,7 +6606,7 @@ fn render_cell_pieces(
                         }
                         match cx
                             .try_global::<MathCache>()
-                            .and_then(|cache| cache.entries.get(&key))
+                            .and_then(|cache| cache.render_for(&key))
                         {
                             Some(MathEntry::Ready {
                                 svg: document,
@@ -6109,13 +6642,27 @@ fn render_cell_pieces(
                                     )
                                     .into_any_element()
                             }
-                            entry => math_source_fallback(
-                                ElementId::Name(piece_id),
-                                format!("${}$", key.source).into(),
-                                entry,
-                                font_size,
-                                cx,
-                            ),
+                            entry => {
+                                let prepared_failed = entry.is_none().then(|| {
+                                    cx.try_global::<MathCache>().and_then(|cache| {
+                                        match cache.prepared.get(&key) {
+                                            Some(PreparedMathEntry::Failed { message }) => {
+                                                Some(MathEntry::Failed {
+                                                    message: message.clone(),
+                                                })
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                }).flatten();
+                                math_source_fallback(
+                                    ElementId::Name(piece_id),
+                                    format!("${}$", key.source).into(),
+                                    entry.or(prepared_failed.as_ref()),
+                                    font_size,
+                                    cx,
+                                )
+                            }
                         }
                     })
                     .into_any_element()
@@ -8565,20 +9112,58 @@ fn render_figure_block(
 
         let width = gpui::px(spec.width).max(gpui::px(FIGURE_MIN_SIZE));
         let height = gpui::px(spec.height).max(gpui::px(FIGURE_MIN_SIZE));
+        let title: SharedString = if !spec.label.is_empty() {
+            spec.label.clone().into()
+        } else if !spec.id.is_empty() {
+            spec.id.clone().into()
+        } else {
+            match spec.kind {
+                FigureKind::Pty => "Terminal",
+                FigureKind::Wayland => "Wayland",
+            }
+            .into()
+        };
+        let status: SharedString = match (&state, spec.rolled_up) {
+            (Some(FigureState::Bound(_)), true) => "shaded",
+            (Some(FigureState::Bound(_)), false) => "live",
+            (Some(FigureState::Pending), _) => "starting",
+            (None, _) => "idle",
+        }
+        .into();
+        let tab = render_figure_tab(
+            block_id,
+            title,
+            status,
+            spec.rolled_up,
+            editor.clone(),
+            range.clone(),
+        );
+
+        if spec.rolled_up {
+            return div()
+                .pl(gutter_width)
+                .w(block_cx.max_width)
+                .child(v_flex().w(width).child(tab))
+                .into_any_element();
+        }
 
         let content: gpui::AnyElement = match &state {
+            #[cfg(feature = "tier2-wayland")]
             Some(FigureState::Bound(FigureContent::Wayland(view))) => div()
                 .w(width)
                 .h(height)
                 .child(view.clone())
                 .into_any_element(),
+            #[cfg(feature = "tier2-wayland")]
             Some(FigureState::Bound(FigureContent::Terminal(view))) => div()
                 .w(width)
                 .h(height)
                 .child(view.clone())
                 .into_any_element(),
             _ => {
+                #[cfg(feature = "tier2-wayland")]
                 let launch_editor = editor.clone();
+                #[cfg(feature = "tier2-wayland")]
                 let launch_spec = spec.clone();
                 let title = match (&state, spec.kind) {
                     (Some(FigureState::Pending), FigureKind::Pty) => "Starting the terminal…",
@@ -8614,16 +9199,23 @@ fn render_figure_block(
                         )
                     })
                     .when(state.is_none(), |this| {
-                        this.child(Button::new(block_id, "Launch").on_click(
-                            move |_, window, cx| {
-                                let spec = launch_spec.clone();
-                                launch_editor
-                                    .update(cx, |editor, cx| {
-                                        launch_figure(editor, key, &spec, window, cx)
-                                    })
-                                    .log_err();
-                            },
-                        ))
+                        #[cfg(feature = "tier2-wayland")]
+                        {
+                            this.child(Button::new(block_id, "Launch").on_click(
+                                move |_, window, cx| {
+                                    let spec = launch_spec.clone();
+                                    launch_editor
+                                        .update(cx, |editor, cx| {
+                                            launch_figure(editor, key, &spec, window, cx)
+                                        })
+                                        .log_err();
+                                },
+                            ))
+                        }
+                        #[cfg(not(feature = "tier2-wayland"))]
+                        {
+                            this
+                        }
                     })
                     .into_any_element()
             }
@@ -8737,6 +9329,7 @@ fn render_figure_block(
             .child(
                 v_flex()
                     .w(width)
+                    .child(tab)
                     .when(!spec.label.is_empty(), |this| {
                         this.child(
                             div().w(width).pb_1().flex().justify_center().child(
@@ -8854,8 +9447,651 @@ fn render_figure_block(
     })
 }
 
+/// A document-level L10 mount block. The frame itself arrives through
+/// [`feed_l10_message`]; until then the block shows its module name and a
+/// waiting card. A refused frame stays inside the block.
+fn render_l10_block(
+    editor: WeakEntity<Editor>,
+    range: Range<Anchor>,
+    module: String,
+    content: l10_host::L10Content,
+    rolled_up: bool,
+    indent_columns: u32,
+) -> RenderBlock {
+    Arc::new(move |block_cx| {
+        let gutter_width =
+            block_cx.margins.gutter.full_width() + block_cx.em_width * indent_columns as f32;
+        let colors = block_cx.app.theme().colors().clone();
+        let key = range.start;
+        let state = editor.upgrade().and_then(|entity| {
+            let editor_ref = entity.read(block_cx.app);
+            let addon = editor_ref.addon::<LivePreviewAddon>()?;
+            addon.l10_blocks.get(&key).cloned()
+        });
+        let title: SharedString = if module.is_empty() {
+            "L10 module".into()
+        } else {
+            format!("L10 · {}", l10_host::sanitize_ui_text(&module)).into()
+        };
+        let status: SharedString = match (&state, rolled_up) {
+            (Some(L10BlockState { refusal: Some(_), .. }), _) => "refused",
+            (_, true) => "shaded",
+            (Some(L10BlockState { mount: Some(_), .. }), false) => "mounted",
+            _ => "waiting",
+        }
+        .into();
+        let tab = render_figure_tab(
+            block_cx.block_id,
+            title,
+            status,
+            rolled_up,
+            editor.clone(),
+            range.clone(),
+        );
+        if rolled_up {
+            return div()
+                .pl(gutter_width)
+                .w(block_cx.max_width)
+                .child(v_flex().w_full().child(tab))
+                .into_any_element();
+        }
+        let body: gpui::AnyElement = match &state {
+            Some(L10BlockState {
+                mount: Some(mount),
+                refusal,
+                ..
+            }) => {
+                let mut body = v_flex().gap_1().p_2();
+                if let Some(error) = refusal {
+                    body = body.child(l10_host::render_refusal(error));
+                }
+                let click_editor = editor.clone();
+                let handler: l10_host::L10ButtonHandler =
+                    Arc::new(move |node_id, _window, cx| {
+                        click_editor
+                            .update(cx, |editor, cx| {
+                                if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                                    addon.l10_blocks.entry(key).or_default().last_clicked_button =
+                                        Some(node_id);
+                                    cx.notify();
+                                }
+                            })
+                            .log_err();
+                    });
+                body.child(l10_host::render_mount_with_handler(
+                    mount,
+                    &content,
+                    Some(handler),
+                    block_cx.app,
+                ))
+                .into_any_element()
+            }
+            Some(L10BlockState {
+                mount: None,
+                refusal: Some(error),
+                ..
+            }) => v_flex()
+                .p_2()
+                .child(l10_host::render_refusal(error))
+                .into_any_element(),
+            _ => v_flex()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .border_1()
+                .border_color(colors.border)
+                .rounded_md()
+                .child(
+                    Label::new("Waiting for the module's L10 frame").size(LabelSize::XSmall),
+                )
+                .into_any_element(),
+        };
+        div()
+            .pl(gutter_width)
+            .w(block_cx.max_width)
+            .child(v_flex().w_full().child(tab).child(body))
+            .into_any_element()
+    })
+}
+
+/// Returns the node id of the most recently clicked `Kind::Button` inside the
+/// L10 block whose fence starts at `key`.
+pub fn last_l10_button_click(
+    editor: &Editor,
+    key: &Anchor,
+) -> Option<l10_host::NodeId> {
+    editor
+        .addon::<LivePreviewAddon>()
+        .and_then(|addon| addon.l10_blocks.get(key))
+        .and_then(|state| state.last_clicked_button)
+}
+
+/// Runs one frame-applying step against the L10 state of the block whose
+/// fence starts at `key`. A success clears the refusal and a failure stores
+/// one while keeping the previous tree.
+fn apply_to_l10_block(
+    editor: &mut Editor,
+    key: &Anchor,
+    cx: &mut Context<Editor>,
+    apply: impl FnOnce(&mut l10_host::L10Stream, &l10_host::Policy) -> Result<usize, String>,
+) -> Result<usize, String> {
+    let policy = l10_host::host_policy();
+    let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
+        return Ok(0);
+    };
+    let state = addon.l10_blocks.entry(*key).or_default();
+    let mut stream = l10_host::L10Stream::detached();
+    stream.mount = state.mount.take();
+    let result = apply(&mut stream, &policy);
+    state.mount = stream.mount;
+    match &result {
+        Ok(_) => state.refusal = None,
+        Err(error) => state.refusal = Some(error.clone().into()),
+    }
+    cx.notify();
+    result
+}
+
+/// Feeds one L10 frame to the host block whose fence starts at `key`. A valid
+/// description replaces the tree; a valid patch updates it in place. A bad
+/// frame stores a refusal and leaves the previous tree untouched.
+pub fn feed_l10_message(
+    editor: &mut Editor,
+    key: &Anchor,
+    message: &l10_host::Message,
+    cx: &mut Context<Editor>,
+) {
+    let applied = apply_to_l10_block(editor, key, cx, |stream, policy| {
+        stream.accept(message, policy).map(|_| 1)
+    });
+    if let Err(error) = applied {
+        log::warn!("L10 frame refused: {error}");
+    }
+}
+
+/// Feeds one framed L9 TLV payload to the host block whose fence starts at
+/// `key`. This is the byte path a `cps_worker` ring or port delivers, so the
+/// document decodes the same bytes the module framed.
+pub fn feed_l10_bytes(
+    editor: &mut Editor,
+    key: &Anchor,
+    bytes: &[u8],
+    cx: &mut Context<Editor>,
+) {
+    let applied = apply_to_l10_block(editor, key, cx, |stream, policy| {
+        stream.accept_bytes(bytes, policy).map(|_| 1)
+    });
+    if let Err(error) = applied {
+        log::warn!("L10 framed frame refused: {error}");
+    }
+}
+
+/// Drains every L10 frame a module left in its Mode A ring page into the host
+/// block whose fence starts at `key`. Returns the number of frames applied, or
+/// the transport's refusal when the page is broken.
+pub fn feed_l10_ring(
+    editor: &mut Editor,
+    key: &Anchor,
+    arena: &mut [u8],
+    layout: l10_host::RingLayout,
+    generation: u64,
+    cx: &mut Context<Editor>,
+) -> Result<usize, String> {
+    apply_to_l10_block(editor, key, cx, |stream, policy| {
+        stream.layout = layout;
+        stream.generation = generation;
+        stream
+            .drain_ring(arena, policy)
+            .map(|applied| applied.len())
+    })
+}
+
+/// A document-level L12 validated GPU texture block. The response frame
+/// arrives through [`feed_l12_frame`]; until then the block shows its module
+/// name and a waiting card. A refused frame stays inside the block.
+fn render_l12_block(
+    editor: WeakEntity<Editor>,
+    range: Range<Anchor>,
+    module: String,
+    width: u32,
+    height: u32,
+    indent_columns: u32,
+) -> RenderBlock {
+    Arc::new(move |block_cx| {
+        let gutter_width =
+            block_cx.margins.gutter.full_width() + block_cx.em_width * indent_columns as f32;
+        let tile_background: Hsla = gpui::rgb(0xFFCB00).into();
+        let tile_ink: Hsla = gpui::rgb(0x1A1A1A).into();
+        let colors = block_cx.app.theme().colors().clone();
+        let key = range.start;
+        let state = editor.upgrade().and_then(|entity| {
+            let editor_ref = entity.read(block_cx.app);
+            let addon = editor_ref.addon::<LivePreviewAddon>()?;
+            addon.l12_blocks.get(&key).cloned()
+        });
+        let title: SharedString = if module.is_empty() {
+            "L12 module".into()
+        } else {
+            format!("L12 · {}", l10_host::sanitize_ui_text(&module)).into()
+        };
+        let size: SharedString = format!("{width}×{height}").into();
+        let status: SharedString = match &state {
+            Some(L12BlockState {
+                texture: Some(_),
+                refusal: Some(_),
+            }) => "refused",
+            Some(L12BlockState {
+                texture: Some(_),
+                refusal: None,
+            }) => "mounted",
+            _ => "waiting",
+        }
+        .into();
+        let tab = h_flex()
+            .w_full()
+            .h(gpui::px(FIGURE_TAB_HEIGHT))
+            .items_center()
+            .gap_1()
+            .px_2()
+            .bg(tile_background)
+            .rounded_t_md()
+            .child(
+                Label::new(title)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Custom(tile_ink)),
+            )
+            .child(
+                Label::new(size)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Custom(tile_ink)),
+            )
+            .child(
+                Label::new(status)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Custom(tile_ink)),
+            );
+        let body: gpui::AnyElement = match &state {
+            Some(L12BlockState {
+                texture: Some(texture),
+                refusal,
+            }) => {
+                let mut body = v_flex().gap_1().p_2();
+                if let Some(error) = refusal {
+                    body = body.child(l12_host::render_refusal(error));
+                }
+                body.child(texture.render()).into_any_element()
+            }
+            Some(L12BlockState {
+                texture: None,
+                refusal: Some(error),
+            }) => v_flex()
+                .p_2()
+                .child(l12_host::render_refusal(error))
+                .into_any_element(),
+            _ => v_flex()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .border_1()
+                .border_color(colors.border)
+                .rounded_md()
+                .child(
+                    Label::new("Waiting for the module's L12 GPU response").size(LabelSize::XSmall),
+                )
+                .into_any_element(),
+        };
+        div()
+            .pl(gutter_width)
+            .w(block_cx.max_width)
+            .child(v_flex().child(tab).child(body))
+            .into_any_element()
+    })
+}
+
+/// Finds the pixel size the `l12` fence at `key` declares, so the response
+/// frame is checked against what the document asked for.
+fn l12_size_at(editor: &Editor, key: &Anchor, cx: &App) -> Option<(u32, u32)> {
+    extract_markers(editor, cx)?
+        .blocks
+        .into_iter()
+        .find_map(|block| match block.kind {
+            BlockRenderKind::L12 {
+                width, height, ..
+            } if block.range.start == *key => Some((width, height)),
+            _ => None,
+        })
+}
+
+/// Feeds one GPU worker response frame to the L12 block whose fence starts at
+/// `key`. A valid frame replaces the texture; a refused frame stores a refusal
+/// and leaves the previous texture untouched.
+pub fn feed_l12_frame(
+    editor: &mut Editor,
+    key: &Anchor,
+    frame: &[u8],
+    cx: &mut Context<Editor>,
+) -> Result<(), String> {
+    let Some((width, height)) = l12_size_at(editor, key, cx) else {
+        return Err(format!(
+            "{}: no l12 block starts at this anchor",
+            l12_host::LFI_GPU_TEXTURE
+        ));
+    };
+    let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
+        return Err(format!(
+            "{}: the editor has no live preview addon",
+            l12_host::LFI_GPU_TEXTURE
+        ));
+    };
+    let state = addon.l12_blocks.entry(*key).or_default();
+    match l12_host::Texture::from_response(frame, width, height) {
+        Ok(texture) => {
+            state.texture = Some(texture);
+            state.refusal = None;
+        }
+        Err(error) => {
+            state.refusal = Some(error.into());
+        }
+    }
+    cx.notify();
+    let refusal = editor
+        .addon::<LivePreviewAddon>()
+        .and_then(|addon| addon.l12_blocks.get(key).and_then(|state| state.refusal.clone()));
+    match refusal {
+        Some(error) => {
+            log::warn!("L12 frame refused: {error}");
+            Err(error.to_string())
+        }
+        None => Ok(()),
+    }
+}
+
+/// Stage a marker-scoped agent edit for the editor's document. The edit is
+/// shown as an amber approval strip inside the block that holds the marker
+/// span. The buffer is not changed until [`accept_pending_agent_edit`] runs.
+pub fn propose_agent_edit(
+    editor: &Entity<Editor>,
+    marker_id: &str,
+    range: Range<usize>,
+    replacement: &str,
+    cx: &mut App,
+) -> Result<(), composer_approval::ApprovalError> {
+    let buffer = editor
+        .read_with(cx, |editor, cx| editor.buffer().read(cx).as_singleton())
+        .ok_or(composer_approval::ApprovalError::NoDocument)?;
+    composer_approval::propose_on_buffer(&buffer, marker_id, range, replacement, cx)?;
+    editor.update(cx, |editor, cx| {
+        apply_decorations(editor, cx);
+    });
+    Ok(())
+}
+
+/// Stage a marker-scoped agent edit directly on a document buffer. The agent
+/// edit pipeline calls this through its approval router when it does not hold
+/// an editor handle. The buffer is not changed until the user accepts.
+pub fn queue_buffer_agent_edit(
+    buffer: &Entity<Buffer>,
+    marker_id: &str,
+    range: Range<usize>,
+    replacement: &str,
+    cx: &mut App,
+) -> Result<(), composer_approval::ApprovalError> {
+    composer_approval::propose_on_buffer(buffer, marker_id, range, replacement, cx)
+}
+
+/// Accept one pending marker-scoped agent edit as one agent-origin buffer
+/// transaction. Returns `false` when no edit is pending for `marker_id`.
+pub fn accept_pending_agent_edit(
+    editor: &Entity<Editor>,
+    marker_id: &str,
+    cx: &mut App,
+) -> anyhow::Result<bool> {
+    let buffer = editor.read_with(cx, |editor, cx| editor.buffer().read(cx).as_singleton());
+    let Some(buffer) = buffer else {
+        return Ok(false);
+    };
+    let accepted = accept_buffer_agent_edit(&buffer, marker_id, cx)?;
+    if accepted {
+        editor.update(cx, |editor, cx| {
+            apply_decorations(editor, cx);
+        });
+    }
+    Ok(accepted)
+}
+
+/// Accept one pending marker-scoped agent edit on a bare document buffer.
+pub fn accept_buffer_agent_edit(
+    buffer: &Entity<Buffer>,
+    marker_id: &str,
+    cx: &mut App,
+) -> anyhow::Result<bool> {
+    let Some(proposal) = composer_approval::pending_edit(buffer.entity_id(), marker_id, cx) else {
+        return Ok(false);
+    };
+    crate::mathed_bridge::accept_agent_edit(buffer, &proposal, cx)?;
+    composer_approval::remove_pending(buffer.entity_id(), marker_id, cx);
+    Ok(true)
+}
+
+/// Reject one pending marker-scoped agent edit. The document and its Loro
+/// sidecar stay byte-identical. Returns `false` when nothing was pending.
+pub fn reject_pending_agent_edit(editor: &Entity<Editor>, marker_id: &str, cx: &mut App) -> bool {
+    let buffer = editor.read_with(cx, |editor, cx| editor.buffer().read(cx).as_singleton());
+    let Some(buffer) = buffer else {
+        return false;
+    };
+    let rejected = reject_buffer_agent_edit(&buffer, marker_id, cx);
+    if rejected {
+        editor.update(cx, |editor, cx| {
+            apply_decorations(editor, cx);
+        });
+    }
+    rejected
+}
+
+/// Reject one pending marker-scoped agent edit on a bare document buffer.
+pub fn reject_buffer_agent_edit(
+    buffer: &Entity<Buffer>,
+    marker_id: &str,
+    cx: &mut App,
+) -> bool {
+    composer_approval::remove_pending(buffer.entity_id(), marker_id, cx).is_some()
+}
+
+/// The compact BeOS-style yellow header tab. Its shade control (or a
+/// double-tap on the strip) writes `rolled_up` into the figure's fence.
+fn render_figure_tab(
+    block_id: BlockId,
+    title: SharedString,
+    status: SharedString,
+    rolled_up: bool,
+    editor: WeakEntity<Editor>,
+    range: Range<Anchor>,
+) -> gpui::AnyElement {
+    let tab_background: Hsla = gpui::rgb(0xFFCB00).into();
+    let tab_ink: Hsla = gpui::rgb(0x1A1A1A).into();
+    let double_tap_editor = editor.clone();
+    let double_tap_range = range.clone();
+    let shade_editor = editor;
+    let shade_range = range;
+    h_flex()
+        .id((block_id.into(), "figure-tab"))
+        .w_full()
+        .h(gpui::px(FIGURE_TAB_HEIGHT))
+        .items_center()
+        .gap_1()
+        .px_2()
+        .bg(tab_background)
+        .rounded_t_md()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+            cx.stop_propagation();
+            if event.click_count >= 2 {
+                let range = double_tap_range.clone();
+                double_tap_editor
+                    .update(cx, |editor, cx| {
+                        toggle_figure_rolled_up(editor, &range, cx)
+                    })
+                    .log_err();
+            }
+        })
+        .child(
+            Label::new(title)
+                .size(LabelSize::XSmall)
+                .color(Color::Custom(tab_ink)),
+        )
+        .child(
+            Label::new(status)
+                .size(LabelSize::XSmall)
+                .color(Color::Custom(tab_ink)),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .id((block_id.into(), "figure-shade"))
+                .h_full()
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .hover(|style| style.bg(gpui::rgba(0x00000022)))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let range = shade_range.clone();
+                    shade_editor
+                        .update(cx, |editor, cx| {
+                            toggle_figure_rolled_up(editor, &range, cx)
+                        })
+                        .log_err();
+                })
+                .child(
+                    Label::new(if rolled_up { "unfold" } else { "shade" })
+                        .size(LabelSize::XSmall)
+                        .color(Color::Custom(tab_ink)),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Whether a block spanning `start..=end` display rows touches the viewport,
+/// with a small margin so a block about to scroll in wakes before it paints.
+#[cfg(feature = "tier2-wayland")]
+fn display_rows_touch_viewport(
+    scroll_top: f64,
+    visible_rows: u32,
+    start: u32,
+    end: u32,
+) -> bool {
+    let margin = 2u32;
+    let visible_start = (scroll_top.floor().max(0.0) as u32).saturating_sub(margin);
+    let visible_end = ((scroll_top + f64::from(visible_rows)).ceil() as u32)
+        .saturating_add(margin);
+    start <= visible_end && end >= visible_start
+}
+
+/// Pauses figures whose blocks are outside the viewport so their clients and
+/// terminals stop requesting frames while scrolled away, and wakes those that
+/// scroll back in. A shaded figure stays paused regardless.
+#[cfg(feature = "tier2-wayland")]
+fn sync_figure_visibility(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let Some(visible_rows) = editor.visible_row_count() else {
+        return;
+    };
+    let scroll_top = editor.scroll_position(cx).y;
+    let display_snapshot = editor.display_snapshot(cx);
+    let Some(addon) = editor.addon::<LivePreviewAddon>() else {
+        return;
+    };
+    let Some(markers) = addon.markers.as_ref() else {
+        return;
+    };
+    if addon.figure_states.is_empty() {
+        return;
+    }
+    let updates: Vec<(FigureContent, bool)> = addon
+        .figure_states
+        .iter()
+        .filter_map(|(key, state)| {
+            let FigureState::Bound(content) = state else {
+                return None;
+            };
+            let marker = markers.blocks.iter().find(|marker| {
+                marker.range.start == *key && matches!(marker.kind, BlockRenderKind::Figure { .. })
+            })?;
+            let BlockRenderKind::Figure { spec } = &marker.kind else {
+                return None;
+            };
+            let start = marker.range.start.to_display_point(&display_snapshot).row().0;
+            let end = marker.range.end.to_display_point(&display_snapshot).row().0;
+            let paused = spec.rolled_up
+                || !display_rows_touch_viewport(scroll_top, visible_rows, start, end);
+            Some((content.clone(), paused))
+        })
+        .collect();
+    for (content, paused) in updates {
+        match content {
+            FigureContent::Wayland(view) => {
+                view.update(cx, |view, cx| view.set_paused(paused, cx));
+            }
+            FigureContent::Terminal(view) => {
+                view.update(cx, |view, cx| view.set_paused(paused, cx));
+            }
+        }
+    }
+}
+
+fn toggle_figure_rolled_up(
+    editor: &mut Editor,
+    range: &Range<Anchor>,
+    cx: &mut Context<Editor>,
+) {
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let start = range.start.to_offset(&snapshot);
+    let end = range.end.to_offset(&snapshot);
+    if start >= end {
+        return;
+    }
+    let text: String = snapshot.text_for_range(start..end).collect();
+    let Some(info_line) = text.split('\n').next() else {
+        return;
+    };
+    let Some(info) = fence_info(info_line) else {
+        return;
+    };
+    let rolled_up = if let Some(spec) = parse_figure_info(info) {
+        !spec.rolled_up
+    } else if let Some(spec) = parse_l10_info(info) {
+        !spec.rolled_up
+    } else if let Some(shaded) = parse_diagram_info(info) {
+        !shaded
+    } else {
+        return;
+    };
+    let updated = with_figure_rolled_up(info_line, rolled_up);
+    if updated == info_line {
+        return;
+    }
+    #[cfg(feature = "tier2-wayland")]
+    if parse_figure_info(info).is_some()
+        && let Some(addon) = editor.addon_mut::<LivePreviewAddon>()
+        && let Some(FigureState::Bound(content)) = addon.figure_states.get(&range.start).cloned()
+    {
+        match content {
+            FigureContent::Wayland(view) => {
+                view.update(cx, |view, cx| view.set_paused(rolled_up, cx));
+            }
+            FigureContent::Terminal(view) => {
+                view.update(cx, |view, cx| view.set_paused(rolled_up, cx));
+            }
+        }
+    }
+    let line_end = MultiBufferOffset(start.0 + info_line.len());
+    editor.edit([(start..line_end, updated.as_str())], cx);
+}
+
 /// Starts a figure's content: a Wayland client claimed by a slot, or a PTY
 /// terminal created here.
+#[cfg(feature = "tier2-wayland")]
 fn launch_figure(
     editor: &mut Editor,
     key: Anchor,
@@ -8877,6 +10113,7 @@ fn launch_figure(
 }
 
 /// Starts a Wayland client and registers the slot that will claim it.
+#[cfg(feature = "tier2-wayland")]
 fn launch_wayland_figure(
     editor: &mut Editor,
     key: Anchor,
@@ -8925,6 +10162,7 @@ fn launch_wayland_figure(
 
 /// Builds the task that runs a PTY figure's command. The command goes through
 /// a shell so the fence can carry arguments, pipes and the like.
+#[cfg(feature = "tier2-wayland")]
 fn pty_figure_task(command: &str) -> SpawnInTerminal {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
     SpawnInTerminal {
@@ -8945,6 +10183,7 @@ fn pty_figure_task(command: &str) -> SpawnInTerminal {
 
 /// Creates a terminal running the fence's command and embeds its view, so the
 /// document carries a live PTY the same way it carries a Wayland client.
+#[cfg(feature = "tier2-wayland")]
 fn launch_pty_figure(
     editor: &mut Editor,
     key: Anchor,
@@ -9083,6 +10322,7 @@ fn mathed_bash_task(script: &str) -> SpawnInTerminal {
 
 /// Runs a figure's command with the app's environment, which carries the
 /// Wayland socket and the active profile's `PATH` on the device.
+#[cfg(feature = "tier2-wayland")]
 fn spawn_figure_client(command: &str, cx: &App) -> std::io::Result<()> {
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "sh".into());
     let mut launch = util::command::Command::new(shell);
@@ -9138,7 +10378,7 @@ fn resize_figure_to(
 fn formal_output_lines(
     verdict: &mathed_code_tree::FormalVerdict,
 ) -> (String, String) {
-    match verdict {
+    let (heading, detail) = match verdict {
         mathed_code_tree::FormalVerdict::Verified {
             readback,
             unf_hash,
@@ -9153,13 +10393,19 @@ fn formal_output_lines(
         mathed_code_tree::FormalVerdict::Ledger {
             module,
             outcome,
+            verdict_class,
             solver,
             edges,
             axioms,
         } => {
             let admitted = matches!(outcome.as_str(), "proved" | "admitted");
+            let class = if admitted && *verdict_class != mathed_code_tree::VerdictClass::Proved {
+                format!(", class {}", verdict_class.as_str())
+            } else {
+                String::new()
+            };
             let heading = if admitted {
-                format!("✓ Formal ledger admitted: {module} ({outcome})")
+                format!("✓ Formal ledger admitted: {module} ({outcome}{class})")
             } else {
                 format!("✗ Formal ledger not admitted: {module} ({outcome})")
             };
@@ -9170,7 +10416,11 @@ fn formal_output_lines(
             "✗ Formal check failed".to_string(),
             reason.clone(),
         ),
-    }
+    };
+    (
+        l10_host::sanitize_ui_text(&heading),
+        l10_host::sanitize_ui_text(&detail),
+    )
 }
 
 fn render_formal_output(
@@ -9185,10 +10435,19 @@ fn render_formal_output(
         let accent = match &verdict {
             mathed_code_tree::FormalVerdict::Verified { .. } => status.success,
             mathed_code_tree::FormalVerdict::NotConfluent { .. } => status.warning,
+            mathed_code_tree::FormalVerdict::Ledger {
+                outcome,
+                verdict_class,
+                ..
+            } if matches!(outcome.as_str(), "proved" | "admitted")
+                && *verdict_class == mathed_code_tree::VerdictClass::Proved =>
+            {
+                status.success
+            }
             mathed_code_tree::FormalVerdict::Ledger { outcome, .. }
                 if matches!(outcome.as_str(), "proved" | "admitted") =>
             {
-                status.success
+                status.warning
             }
             mathed_code_tree::FormalVerdict::Ledger { .. } => status.error,
             mathed_code_tree::FormalVerdict::Failed(_) => status.error,
@@ -9221,6 +10480,7 @@ fn render_kernel_output(text: String, indent_columns: u32) -> RenderBlock {
         let colors = block_cx.app.theme().colors().clone();
         let gutter_width =
             block_cx.margins.gutter.full_width() + block_cx.em_width * indent_columns as f32;
+        let display_text = l10_host::sanitize_ui_text(&text);
         v_flex()
             .pl(gutter_width)
             .w(block_cx.max_width)
@@ -9233,7 +10493,7 @@ fn render_kernel_output(text: String, indent_columns: u32) -> RenderBlock {
                     .border_color(colors.text_muted)
                     .rounded_md()
                     .child(
-                        Label::new(text.clone())
+                        Label::new(display_text)
                             .size(LabelSize::XSmall)
                             .color(Color::Custom(colors.text_muted)),
                     ),
@@ -9285,11 +10545,11 @@ fn render_math_block(
         };
 
         let math_em = font_size * MATH_FONT_SCALE;
-        let natural_prepared =
-            prepared_math(&source, MathStyle::Display, f32::from(math_em), text_color, cx);
-        let (ready, failed) = cx
-            .try_global::<MathCache>()
-            .map_or((None, None), |cache| match cache.entries.get(&key) {
+        let prepared = prepared_math(&source, MathStyle::Display, cx);
+        let (ready, failed) = cx.try_global::<MathCache>().map_or((None, None), |cache| {
+            cache.touch_render(&key);
+            cache.touch_prepared(&key);
+            let (svg_ready, svg_failed) = match cache.entries.get(&key) {
                 Some(MathEntry::Ready {
                     svg: document,
                     width_em,
@@ -9298,8 +10558,14 @@ fn render_math_block(
                 }) => (Some((document.clone(), *width_em, *height_em)), None),
                 Some(MathEntry::Failed { message }) => (None, Some(message.clone())),
                 _ => (None, None),
+            };
+            let failed = svg_failed.or_else(|| match cache.prepared.get(&key) {
+                Some(PreparedMathEntry::Failed { message }) => Some(message.clone()),
+                _ => None,
             });
-        let metrics = natural_prepared
+            (svg_ready, failed)
+        });
+        let metrics = prepared
             .as_deref()
             .map(|prepared| (prepared.width_em, prepared.total_height_em()))
             .or_else(|| ready.as_ref().map(|(_, width, height)| (*width, *height)));
@@ -9313,11 +10579,6 @@ fn render_math_block(
                     f32::from(size.width) / width_em
                 } else {
                     f32::from(math_em)
-                };
-                let prepared = if (actual_em - f32::from(math_em)).abs() < f32::EPSILON {
-                    natural_prepared
-                } else {
-                    prepared_math(&source, MathStyle::Display, actual_em, text_color, cx)
                 };
                 match (prepared, ready) {
                     (Some(prepared), _) => {
@@ -11029,24 +12290,55 @@ impl Extraction<'_> {
                 }
                 "fenced_code_block" => {
                     let (start_row, end_row) = self.node_rows(node);
-                    let figure = self
-                        .text
-                        .get(node.byte_range())
+                    let block_text = self.text.get(node.byte_range());
+                    let info = block_text
                         .and_then(|text| text.lines().next())
-                        .and_then(fence_info)
-                        .and_then(parse_figure_info);
+                        .and_then(fence_info);
+                    let l10_spec = info.and_then(parse_l10_info);
+                    let l12_spec = if l10_spec.is_some() {
+                        None
+                    } else {
+                        info.and_then(parse_l12_info)
+                    };
+                    let figure = if l10_spec.is_some() || l12_spec.is_some() {
+                        None
+                    } else {
+                        info.and_then(parse_figure_info)
+                    };
                     // A figure reserves the rows its own height needs. A
                     // block that kept the fence's two rows clips the client
                     // to them and stops taking pointer input past the clip,
                     // so the figure could not be clicked once it was taller
                     // than the code block it replaced.
-                    let height_estimate = match &figure {
-                        Some(spec) => figure_rows(spec.height),
-                        None => end_row - start_row + 2,
+                    let kind = match (figure, l10_spec, l12_spec) {
+                        (Some(spec), _, _) => BlockRenderKind::Figure { spec },
+                        (None, Some(spec), _) => BlockRenderKind::L10 {
+                            module: spec.module,
+                            content: parse_l10_content(block_text.unwrap_or_default()),
+                            rolled_up: spec.rolled_up,
+                        },
+                        (None, None, Some(spec)) => BlockRenderKind::L12 {
+                            module: spec.module,
+                            width: spec.width,
+                            height: spec.height,
+                        },
+                        (None, None, None) => BlockRenderKind::Markdown,
                     };
-                    let kind = match figure {
-                        Some(spec) => BlockRenderKind::Figure { spec },
-                        None => BlockRenderKind::Markdown,
+                    let height_estimate = match &kind {
+                        BlockRenderKind::Figure { spec } => figure_height_estimate(spec),
+                        BlockRenderKind::L10 {
+                            rolled_up: true, ..
+                        } => (FIGURE_TAB_HEIGHT / FIGURE_ROW_HEIGHT).ceil().max(1.0) as u32,
+                        BlockRenderKind::L10 {
+                            rolled_up: false, ..
+                        } => L10_BLOCK_ROWS,
+                        BlockRenderKind::L12 { .. } => L12_BLOCK_ROWS,
+                        BlockRenderKind::Markdown
+                            if info.and_then(parse_diagram_info) == Some(true) =>
+                        {
+                            (FIGURE_TAB_HEIGHT / FIGURE_ROW_HEIGHT).ceil().max(1.0) as u32
+                        }
+                        _ => end_row - start_row + 2,
                     };
                     self.push_block_rows(start_row, end_row, height_estimate, kind);
                 }
@@ -12761,6 +14053,8 @@ fn heading_level(node: tree_sitter::Node) -> u32 {
     6
 }
 
+pub mod composer_approval;
+pub mod composer_helm;
 mod diagram_tab;
 
 #[cfg(test)]

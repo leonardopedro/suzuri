@@ -120,7 +120,7 @@ impl AndroidWindow {
                 ime_bounds: Cell::new(Bounds::default()),
                 in_text_input: Cell::new(false),
                 soft_keyboard_show_count: Cell::new(0),
-                last_pointer_was_mouse: Cell::new(false),
+                last_pointer_kind: Cell::new(PointerKind::None),
             }),
         })
     }
@@ -173,7 +173,21 @@ pub(super) struct AndroidWindowState {
     ime_bounds: Cell<Bounds<Pixels>>,
     in_text_input: Cell<bool>,
     soft_keyboard_show_count: Cell<u64>,
-    last_pointer_was_mouse: Cell<bool>,
+    last_pointer_kind: Cell<PointerKind>,
+}
+
+/// Last pointer device that interacted with the window. Cold-launch focus
+/// starts at [`PointerKind::None`] so the soft keyboard does not cover half
+/// the screen until the user actually taps a text field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PointerKind {
+    None,
+    Touch,
+    Mouse,
+}
+
+fn should_show_keyboard_on_focus(pointer_kind: PointerKind) -> bool {
+    pointer_kind == PointerKind::Touch
 }
 
 impl AndroidWindowState {
@@ -363,12 +377,12 @@ impl AndroidWindowState {
         self.soft_keyboard_show_count.get()
     }
 
-    pub(super) fn set_last_pointer_was_mouse(&self, is_mouse: bool) {
-        self.last_pointer_was_mouse.set(is_mouse);
+    pub(super) fn set_last_pointer_kind(&self, kind: PointerKind) {
+        self.last_pointer_kind.set(kind);
     }
 
-    pub(super) fn last_pointer_was_mouse(&self) -> bool {
-        self.last_pointer_was_mouse.get()
+    pub(super) fn last_pointer_kind(&self) -> PointerKind {
+        self.last_pointer_kind.get()
     }
 
     pub(super) fn show_soft_keyboard(&self) {
@@ -654,14 +668,25 @@ impl AndroidWindowState {
         self.request_frame();
     }
 
-    /// Runs the system back handler when the application claims it, returning
-    /// whether it did. An unclaimed back gesture finishes the activity.
+    /// Runs the system back handler when the application claims it, or sends
+    /// `escape` so open GPUI menus/modals dismiss cleanly on Android Back. An
+    /// unclaimed back gesture finishes the activity.
     pub(super) fn press_back(&self) -> bool {
-        if !self.back_enabled.get() {
-            return false;
+        if self.back_enabled.get() {
+            self.back_handler.with(|callback| callback());
+            return true;
         }
-        self.back_handler.with(|callback| callback());
-        true
+        let escape = gpui::Keystroke {
+            modifiers: Modifiers::default(),
+            key: "escape".into(),
+            key_char: None,
+        };
+        let propagate = self.key_down(escape.clone(), false);
+        if !propagate {
+            self.key_up(escape);
+            return true;
+        }
+        false
     }
 
     fn native_handle(&self) -> Option<NativeWindow> {
@@ -940,7 +965,7 @@ impl gpui::PlatformWindow for AndroidWindow {
     fn text_input_state_changed(&self, change: TextInputStateChange) {
         match change {
             TextInputStateChange::FocusGained => {
-                if !self.state.last_pointer_was_mouse() {
+                if should_show_keyboard_on_focus(self.state.last_pointer_kind()) {
                     self.show_soft_keyboard();
                 }
             }
@@ -1033,4 +1058,16 @@ pub(super) fn current_appearance(app: &android_activity::AndroidApp) -> WindowAp
 
 pub(super) fn missing_native_window() -> anyhow::Error {
     anyhow!("Android has no native window until the activity delivers InitWindow")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PointerKind, should_show_keyboard_on_focus};
+
+    #[test]
+    fn focus_opens_soft_keyboard_only_after_touch() {
+        assert!(!should_show_keyboard_on_focus(PointerKind::None));
+        assert!(!should_show_keyboard_on_focus(PointerKind::Mouse));
+        assert!(should_show_keyboard_on_focus(PointerKind::Touch));
+    }
 }

@@ -1,6 +1,7 @@
 mod db;
 mod global_skills;
 mod legacy_thread;
+mod marker_approval;
 mod native_agent_server;
 pub mod outline;
 mod pattern_extraction;
@@ -16,6 +17,7 @@ mod tools;
 use context_server::ContextServerId;
 pub use db::*;
 pub use global_skills::*;
+pub use marker_approval::*;
 use itertools::Itertools;
 pub use native_agent_server::NativeAgentServer;
 use parking_lot::Mutex;

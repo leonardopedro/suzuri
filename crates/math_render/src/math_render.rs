@@ -35,8 +35,9 @@ use std::sync::Arc;
 use ab_glyph::{Font as _, FontRef, OutlineCurve};
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, Bounds, Element, ElementId, FontStyle, FontWeight, GlobalElementId, GlyphId, InspectorElementId,
-    Hsla, LayoutId, Path, PathBuilder, PathStyle, FillOptions, FillRule, Pixels, Point, Rgba, Window,
+    App, Bounds, Element, ElementId, FillOptions, FillRule, FontStyle, FontWeight, GlobalElementId,
+    GlyphId, Hsla, InspectorElementId, LayoutId, LineCap, LineJoin, Path, PathBuilder, PathStyle,
+    Pixels, Point, Rgba, StrokeOptions, Window,
 };
 use ratex_layout::{LayoutOptions, layout, to_display_list};
 use ratex_svg::{SvgOptions, render_to_svg as ratex_render_to_svg};
@@ -126,6 +127,41 @@ impl RenderedMath {
     }
 }
 
+/// Sentinel color passed into RaTeX layout to distinguish the formula's
+/// default foreground color from an explicit `\color{black}{...}`.
+///
+/// `ratex_types::color::Color::parse` always produces channels in `[0.0, 1.0]`,
+/// so negative channels can never collide with an explicit user color.
+const DEFAULT_COLOR_SENTINEL: RatexColor = RatexColor::new(-1.0, -1.0, -1.0, -1.0);
+
+/// Reference em size used to build cached vector paths once; [`MathElement`]
+/// scales them to the requested draw size at paint time.
+const PATH_REFERENCE_EM: f32 = 64.0;
+
+/// Sides at or below this thickness (in em) are treated as hairline rules or
+/// borders and clamped to at least 1 logical pixel when painted.
+const HAIRLINE_THRESHOLD_EM: f32 = 0.08;
+
+/// Error returned when `ratex_parser::parse` rejects LaTeX syntax.
+///
+/// Callers use [`is_parse_error`] to avoid running a redundant SVG fallback on
+/// syntax errors that would fail the parser the exact same way.
+#[derive(Debug, Clone)]
+pub struct MathParseError(pub String);
+
+impl std::fmt::Display for MathParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MathParseError {}
+
+/// Returns `true` when `error` originated from LaTeX syntax parsing.
+pub fn is_parse_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<MathParseError>().is_some()
+}
+
 /// One glyph in a compiled formula, in em units.
 #[derive(Clone, Debug)]
 pub struct CachedGlyph {
@@ -135,6 +171,7 @@ pub struct CachedGlyph {
     pub y_em: f32,
     pub scale: f32,
     pub color: Option<Hsla>,
+    pub is_emoji: bool,
 }
 
 /// One rectangular paint item in a compiled formula, in em units.
@@ -144,44 +181,73 @@ pub struct CachedQuad {
     pub y_em: f32,
     pub w_em: f32,
     pub h_em: f32,
+    pub min_width_px: f32,
     pub min_height_px: f32,
     pub color: Option<Hsla>,
 }
 
 impl CachedQuad {
+    pub fn width_px(&self, font_size: f32) -> f32 {
+        (self.w_em * font_size).max(self.min_width_px)
+    }
+
     pub fn height_px(&self, font_size: f32) -> f32 {
         (self.h_em * font_size).max(self.min_height_px)
     }
 }
 
-/// One pre-built GPUI path in a compiled formula.
+/// One pre-built GPUI path in a compiled formula, built at
+/// [`PreparedMath::built_at_font_size`].
 #[derive(Clone, Debug)]
 pub struct CachedPath {
     pub path: Path,
     pub color: Option<Hsla>,
 }
 
-/// A formula compiled once into GPUI paint items.
+/// One paint item in a compiled formula, stored in exact painter's order.
+#[derive(Clone, Debug)]
+pub enum PreparedItem {
+    Glyph(CachedGlyph),
+    Quad(CachedQuad),
+    Path(CachedPath),
+}
+
+/// A formula compiled once into size- and color-independent GPUI paint items.
 ///
-/// Geometry stays in em units; only paths are already scaled to
-/// [`Self::built_at_font_size`], because GPUI paths are built in pixels and
-/// have no public scale step at paint time.
+/// Geometry stays in em units, default-colored items store `None` so they take
+/// the caller's live `text_color`, and vector paths are built once at
+/// [`PATH_REFERENCE_EM`] and transformed to the requested size at paint time.
 #[derive(Clone, Debug)]
 pub struct PreparedMath {
-    pub glyphs: Vec<CachedGlyph>,
-    pub quads: Vec<CachedQuad>,
-    pub paths: Vec<CachedPath>,
+    pub items: Vec<PreparedItem>,
     pub width_em: f32,
     /// Distance from the baseline to the top, in em.
     pub height_em: f32,
     /// Distance from the baseline to the bottom, in em.
     pub depth_em: f32,
     pub built_at_font_size: f32,
-    pub built_with_color: Hsla,
 }
 
 impl PreparedMath {
-    /// Compiles `source` once into cached glyphs, quads, and paths.
+    /// Compiles `source` once into size- and color-independent GPUI paint items.
+    pub fn compile(
+        source: &str,
+        style: MathStyle,
+        text_system: &gpui::TextSystem,
+    ) -> Result<Self> {
+        let nodes = ratex_parser::parse(source)
+            .map_err(|error| anyhow::Error::new(MathParseError(error.message)))
+            .context("parsing LaTeX math")?;
+        let options = LayoutOptions {
+            style: style.into(),
+            color: DEFAULT_COLOR_SENTINEL,
+            ..Default::default()
+        };
+        let display_list = to_display_list(&layout(&nodes, &options));
+        Self::from_display_list(&display_list, text_system)
+    }
+
+    /// Compiles `source` using [`Self::compile`] after validating `theme.font_size`.
     pub fn prepare(
         source: &str,
         style: MathStyle,
@@ -191,27 +257,27 @@ impl PreparedMath {
         if !theme.font_size.is_finite() || theme.font_size <= 0.0 {
             anyhow::bail!("math font size must be positive and finite");
         }
-        ensure_katex_fonts(text_system)?;
-        let nodes = ratex_parser::parse(source)
-            .map_err(|error| anyhow::anyhow!("{}", error.message))
-            .context("parsing LaTeX math")?;
-        let options = LayoutOptions {
-            style: style.into(),
-            color: hsla_to_ratex_color(theme.text_color),
-            ..Default::default()
-        };
-        let display_list = to_display_list(&layout(&nodes, &options));
-        Self::from_display_list(&display_list, theme, text_system)
+        Self::compile(source, style, text_system)
     }
 
     fn from_display_list(
         display_list: &DisplayList,
-        theme: &MathTheme,
         text_system: &gpui::TextSystem,
     ) -> Result<Self> {
-        let mut glyphs = Vec::new();
-        let mut quads = Vec::new();
-        let mut paths = Vec::new();
+        let needed_fonts = display_list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::GlyphPath { font, .. } => Some(
+                    ratex_font::FontId::parse(font)
+                        .unwrap_or(ratex_font::FontId::MainRegular),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        ensure_katex_fonts(text_system, &needed_fonts)?;
+
+        let mut items = Vec::with_capacity(display_list.items.len());
 
         for item in &display_list.items {
             match item {
@@ -226,38 +292,79 @@ impl PreparedMath {
                     let ratex_font_id = ratex_font::FontId::parse(font)
                         .unwrap_or(ratex_font::FontId::MainRegular);
                     let glyph_char = ratex_font::katex_ttf_glyph_char(ratex_font_id, *char_code);
-                    let (family, weight, font_style) = katex_gpui_face(font);
-                    let gpui_font = gpui::Font {
-                        family: family.into(),
-                        weight,
-                        style: font_style,
-                        ..Default::default()
-                    };
-                    let font_id = text_system.resolve_font(&gpui_font);
                     let cached_color = optional_item_color(*color);
-                    if let Some(glyph_id) = text_system.glyph_for_char(font_id, glyph_char)
-                        .filter(|glyph_id| glyph_id.0 != 0)
-                    {
-                        glyphs.push(CachedGlyph {
+
+                    if matches!(
+                        ratex_font_id,
+                        ratex_font::FontId::CjkRegular
+                            | ratex_font::FontId::CjkFallback
+                            | ratex_font::FontId::EmojiFallback
+                    ) {
+                        if let Some((font_id, glyph_id, is_emoji)) =
+                            text_system.resolve_fallback_glyph(&gpui::Font::default(), glyph_char)
+                        {
+                            items.push(PreparedItem::Glyph(CachedGlyph {
+                                font_id,
+                                glyph_id,
+                                x_em: *x as f32,
+                                y_em: *y as f32,
+                                scale: *scale as f32,
+                                color: cached_color,
+                                is_emoji,
+                            }));
+                        }
+                        continue;
+                    }
+
+                    let resolved_glyph = katex_gpui_face(ratex_font_id).and_then(
+                        |(family, weight, font_style)| {
+                            let gpui_font = gpui::Font {
+                                family: family.into(),
+                                weight,
+                                style: font_style,
+                                ..Default::default()
+                            };
+                            let font_id = text_system.resolve_font_exact(&gpui_font)?;
+                            let glyph_id = text_system
+                                .glyph_for_char(font_id, glyph_char)
+                                .filter(|glyph_id| glyph_id.0 != 0)?;
+                            Some((font_id, glyph_id))
+                        },
+                    );
+                    if let Some((font_id, glyph_id)) = resolved_glyph {
+                        items.push(PreparedItem::Glyph(CachedGlyph {
                             font_id,
                             glyph_id,
                             x_em: *x as f32,
                             y_em: *y as f32,
                             scale: *scale as f32,
                             color: cached_color,
-                        });
+                            is_emoji: false,
+                        }));
                     } else if let Some(path) = glyph_outline_path(
                         ratex_font_id,
                         glyph_char,
                         *x,
                         *y,
                         *scale,
-                        theme.font_size,
+                        PATH_REFERENCE_EM,
                     )? {
-                        paths.push(CachedPath {
+                        items.push(PreparedItem::Path(CachedPath {
                             path,
                             color: cached_color,
-                        });
+                        }));
+                    } else if let Some((font_id, glyph_id, is_emoji)) =
+                        text_system.resolve_fallback_glyph(&gpui::Font::default(), glyph_char)
+                    {
+                        items.push(PreparedItem::Glyph(CachedGlyph {
+                            font_id,
+                            glyph_id,
+                            x_em: *x as f32,
+                            y_em: *y as f32,
+                            scale: *scale as f32,
+                            color: cached_color,
+                            is_emoji,
+                        }));
                     }
                 }
                 DisplayItem::Line {
@@ -268,7 +375,7 @@ impl PreparedMath {
                     color,
                     dashed,
                 } => {
-                    push_line_quads(&mut quads, *x, *y, *width, *thickness, *dashed, *color);
+                    push_line_items(&mut items, *x, *y, *width, *thickness, *dashed, *color);
                 }
                 DisplayItem::Rect {
                     x,
@@ -277,14 +384,27 @@ impl PreparedMath {
                     height,
                     color,
                 } => {
-                    quads.push(CachedQuad {
+                    let w_em = *width as f32;
+                    let h_em = *height as f32;
+                    let min_width_px = if w_em > 0.0 && w_em <= HAIRLINE_THRESHOLD_EM {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let min_height_px = if h_em > 0.0 && h_em <= HAIRLINE_THRESHOLD_EM {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    items.push(PreparedItem::Quad(CachedQuad {
                         x_em: *x as f32,
                         y_em: *y as f32,
-                        w_em: *width as f32,
-                        h_em: *height as f32,
-                        min_height_px: 0.0,
+                        w_em,
+                        h_em,
+                        min_width_px,
+                        min_height_px,
                         color: optional_item_color(*color),
-                    });
+                    }));
                 }
                 DisplayItem::Path {
                     x,
@@ -293,24 +413,45 @@ impl PreparedMath {
                     fill,
                     color,
                 } => {
-                    let path = build_path_item(*x, *y, commands, *fill, theme.font_size)?;
-                    paths.push(CachedPath {
-                        path,
-                        color: optional_item_color(*color),
-                    });
+                    if let Some(path) =
+                        build_path_item(*x, *y, commands, *fill, PATH_REFERENCE_EM)?
+                    {
+                        items.push(PreparedItem::Path(CachedPath {
+                            path,
+                            color: optional_item_color(*color),
+                        }));
+                    }
                 }
             }
         }
 
         Ok(Self {
-            glyphs,
-            quads,
-            paths,
+            items,
             width_em: display_list.width as f32,
             height_em: display_list.height as f32,
             depth_em: display_list.depth as f32,
-            built_at_font_size: theme.font_size,
-            built_with_color: theme.text_color,
+            built_at_font_size: PATH_REFERENCE_EM,
+        })
+    }
+
+    pub fn glyphs(&self) -> impl Iterator<Item = &CachedGlyph> {
+        self.items.iter().filter_map(|item| match item {
+            PreparedItem::Glyph(glyph) => Some(glyph),
+            _ => None,
+        })
+    }
+
+    pub fn quads(&self) -> impl Iterator<Item = &CachedQuad> {
+        self.items.iter().filter_map(|item| match item {
+            PreparedItem::Quad(quad) => Some(quad),
+            _ => None,
+        })
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &CachedPath> {
+        self.items.iter().filter_map(|item| match item {
+            PreparedItem::Path(path) => Some(path),
+            _ => None,
         })
     }
 
@@ -321,10 +462,6 @@ impl PreparedMath {
     /// Distance from the top of the formula to its baseline, in pixels.
     pub fn baseline_offset(&self, font_size: f32) -> Pixels {
         gpui::px(self.height_em * font_size)
-    }
-
-    pub fn needs_rebuild(&self, font_size: f32, text_color: Hsla) -> bool {
-        self.built_at_font_size.to_bits() != font_size.to_bits() || self.built_with_color != text_color
     }
 }
 
@@ -395,82 +532,114 @@ impl Element for MathElement {
         let origin = bounds.origin;
         let font_size = self.font_size;
         let fallback_color = self.text_color;
+        let path_scale = if self.prepared.built_at_font_size.is_finite()
+            && self.prepared.built_at_font_size > 0.0
+        {
+            font_size / self.prepared.built_at_font_size
+        } else {
+            0.0
+        };
 
-        for quad in &self.prepared.quads {
-            let width = quad.w_em * font_size;
-            let raw_height = quad.h_em * font_size;
-            let height = quad.height_px(font_size);
-            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-                continue;
+        for item in &self.prepared.items {
+            match item {
+                PreparedItem::Quad(quad) => {
+                    let raw_width = quad.w_em * font_size;
+                    let raw_height = quad.h_em * font_size;
+                    let width = quad.width_px(font_size);
+                    let height = quad.height_px(font_size);
+                    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                        continue;
+                    }
+                    let left = origin.x + gpui::px(quad.x_em * font_size)
+                        - gpui::px((width - raw_width) / 2.0);
+                    let top = origin.y + gpui::px(quad.y_em * font_size)
+                        - gpui::px((height - raw_height) / 2.0);
+                    let quad_bounds = Bounds {
+                        origin: Point::new(left, top),
+                        size: gpui::size(gpui::px(width), gpui::px(height)),
+                    };
+                    let color = quad
+                        .color
+                        .map(|color| adjust_explicit_color_for_theme(color, fallback_color))
+                        .unwrap_or(fallback_color);
+                    window.paint_quad(gpui::fill(quad_bounds, color));
+                }
+                PreparedItem::Glyph(glyph) => {
+                    let glyph_size = font_size * glyph.scale;
+                    if !glyph_size.is_finite() || glyph_size <= 0.0 {
+                        continue;
+                    }
+                    let glyph_origin = Point::new(
+                        origin.x + gpui::px(glyph.x_em * font_size),
+                        origin.y + gpui::px(glyph.y_em * font_size),
+                    );
+                    let result = if glyph.is_emoji {
+                        window.paint_emoji(
+                            glyph_origin,
+                            glyph.font_id,
+                            glyph.glyph_id,
+                            gpui::px(glyph_size),
+                        )
+                    } else {
+                        let color = glyph
+                            .color
+                            .map(|color| adjust_explicit_color_for_theme(color, fallback_color))
+                            .unwrap_or(fallback_color);
+                        window.paint_glyph(
+                            glyph_origin,
+                            glyph.font_id,
+                            glyph.glyph_id,
+                            gpui::px(glyph_size),
+                            color,
+                        )
+                    };
+                    if let Err(error) = result {
+                        log::debug!("math_render: glyph paint failed: {error:#}");
+                    }
+                }
+                PreparedItem::Path(cached_path) => {
+                    if cached_path.path.is_empty() || path_scale <= 0.0 {
+                        continue;
+                    }
+                    let path = cached_path.path.transformed(path_scale, origin);
+                    let color = cached_path
+                        .color
+                        .map(|color| adjust_explicit_color_for_theme(color, fallback_color))
+                        .unwrap_or(fallback_color);
+                    window.paint_path(path, color);
+                }
             }
-            let top = origin.y + gpui::px(quad.y_em * font_size) - gpui::px((height - raw_height) / 2.0);
-            let quad_bounds = Bounds {
-                origin: Point::new(origin.x + gpui::px(quad.x_em * font_size), top),
-                size: gpui::size(gpui::px(width), gpui::px(height)),
-            };
-            window.paint_quad(gpui::fill(quad_bounds, quad.color.unwrap_or(fallback_color)));
-        }
-
-        for glyph in &self.prepared.glyphs {
-            let glyph_size = font_size * glyph.scale;
-            if !glyph_size.is_finite() || glyph_size <= 0.0 {
-                continue;
-            }
-            let glyph_origin = Point::new(
-                origin.x + gpui::px(glyph.x_em * font_size),
-                origin.y + gpui::px(glyph.y_em * font_size),
-            );
-            if let Err(error) = window.paint_glyph(
-                glyph_origin,
-                glyph.font_id,
-                glyph.glyph_id,
-                gpui::px(glyph_size),
-                glyph.color.unwrap_or(fallback_color),
-            ) {
-                log::debug!("math_render: glyph paint failed: {error:#}");
-            }
-        }
-
-        for cached_path in &self.prepared.paths {
-            let path = cached_path.path.clone().translated(Point::new(origin.x, origin.y));
-            window.paint_path(path, cached_path.color.unwrap_or(fallback_color));
         }
     }
 }
 
-const KATEX_FONT_FILES: &[&str] = &[
-    "KaTeX_AMS-Regular.ttf",
-    "KaTeX_Caligraphic-Bold.ttf",
-    "KaTeX_Caligraphic-Regular.ttf",
-    "KaTeX_Fraktur-Bold.ttf",
-    "KaTeX_Fraktur-Regular.ttf",
-    "KaTeX_Main-Bold.ttf",
-    "KaTeX_Main-BoldItalic.ttf",
-    "KaTeX_Main-Italic.ttf",
-    "KaTeX_Main-Regular.ttf",
-    "KaTeX_Math-BoldItalic.ttf",
-    "KaTeX_Math-Italic.ttf",
-    "KaTeX_SansSerif-Bold.ttf",
-    "KaTeX_SansSerif-Italic.ttf",
-    "KaTeX_SansSerif-Regular.ttf",
-    "KaTeX_Script-Regular.ttf",
-    "KaTeX_Size1-Regular.ttf",
-    "KaTeX_Size2-Regular.ttf",
-    "KaTeX_Size3-Regular.ttf",
-    "KaTeX_Size4-Regular.ttf",
-    "KaTeX_Typewriter-Regular.ttf",
-];
-
-fn ensure_katex_fonts(text_system: &gpui::TextSystem) -> Result<()> {
-    if text_system
-        .all_font_names()
-        .iter()
-        .any(|name| name == "KaTeX_Main")
-    {
+fn ensure_katex_fonts(
+    text_system: &gpui::TextSystem,
+    needed_fonts: &[ratex_font::FontId],
+) -> Result<()> {
+    let mut missing_files = Vec::new();
+    for &font_id in needed_fonts {
+        let Some((family, weight, style)) = katex_gpui_face(font_id) else {
+            continue;
+        };
+        let descriptor = gpui::Font {
+            family: family.into(),
+            weight,
+            style,
+            ..Default::default()
+        };
+        if text_system.resolve_font_exact(&descriptor).is_none()
+            && let Some(filename) = ratex_ttf_filename(font_id)
+            && !missing_files.contains(&filename)
+        {
+            missing_files.push(filename);
+        }
+    }
+    if missing_files.is_empty() {
         return Ok(());
     }
-    let mut fonts = Vec::with_capacity(KATEX_FONT_FILES.len());
-    for filename in KATEX_FONT_FILES {
+    let mut fonts = Vec::with_capacity(missing_files.len());
+    for filename in missing_files {
         let bytes = ratex_katex_fonts::ttf_bytes(filename)
             .with_context(|| format!("embedded KaTeX font {filename} is missing"))?;
         fonts.push(Cow::Owned(bytes.into_owned()));
@@ -480,31 +649,35 @@ fn ensure_katex_fonts(text_system: &gpui::TextSystem) -> Result<()> {
         .context("registering embedded KaTeX fonts")
 }
 
-fn katex_gpui_face(font: &str) -> (&'static str, FontWeight, FontStyle) {
+fn katex_gpui_face(
+    font_id: ratex_font::FontId,
+) -> Option<(&'static str, FontWeight, FontStyle)> {
     use FontStyle::{Italic, Normal};
     let normal = FontWeight::NORMAL;
     let bold = FontWeight::BOLD;
-    match font {
-        "Main-Regular" => ("KaTeX_Main", normal, Normal),
-        "Main-Bold" => ("KaTeX_Main", bold, Normal),
-        "Main-Italic" => ("KaTeX_Main", normal, Italic),
-        "Main-BoldItalic" => ("KaTeX_Main", bold, Italic),
-        "Math-Italic" => ("KaTeX_Math", normal, Italic),
-        "Math-BoldItalic" => ("KaTeX_Math", bold, Italic),
-        "AMS-Regular" => ("KaTeX_AMS", normal, Normal),
-        "Caligraphic-Regular" => ("KaTeX_Caligraphic", normal, Normal),
-        "Fraktur-Regular" => ("KaTeX_Fraktur", normal, Normal),
-        "Fraktur-Bold" => ("KaTeX_Fraktur", bold, Normal),
-        "SansSerif-Regular" => ("KaTeX_SansSerif", normal, Normal),
-        "SansSerif-Bold" => ("KaTeX_SansSerif", bold, Normal),
-        "SansSerif-Italic" => ("KaTeX_SansSerif", normal, Italic),
-        "Script-Regular" => ("KaTeX_Script", normal, Normal),
-        "Typewriter-Regular" => ("KaTeX_Typewriter", normal, Normal),
-        "Size1-Regular" => ("KaTeX_Size1", normal, Normal),
-        "Size2-Regular" => ("KaTeX_Size2", normal, Normal),
-        "Size3-Regular" => ("KaTeX_Size3", normal, Normal),
-        "Size4-Regular" => ("KaTeX_Size4", normal, Normal),
-        _ => ("KaTeX_Main", normal, Normal),
+    match font_id {
+        ratex_font::FontId::MainRegular => Some(("KaTeX_Main", normal, Normal)),
+        ratex_font::FontId::MainBold => Some(("KaTeX_Main", bold, Normal)),
+        ratex_font::FontId::MainItalic => Some(("KaTeX_Main", normal, Italic)),
+        ratex_font::FontId::MainBoldItalic => Some(("KaTeX_Main", bold, Italic)),
+        ratex_font::FontId::MathItalic => Some(("KaTeX_Math", normal, Italic)),
+        ratex_font::FontId::MathBoldItalic => Some(("KaTeX_Math", bold, Italic)),
+        ratex_font::FontId::AmsRegular => Some(("KaTeX_AMS", normal, Normal)),
+        ratex_font::FontId::CaligraphicRegular => Some(("KaTeX_Caligraphic", normal, Normal)),
+        ratex_font::FontId::FrakturRegular => Some(("KaTeX_Fraktur", normal, Normal)),
+        ratex_font::FontId::FrakturBold => Some(("KaTeX_Fraktur", bold, Normal)),
+        ratex_font::FontId::SansSerifRegular => Some(("KaTeX_SansSerif", normal, Normal)),
+        ratex_font::FontId::SansSerifBold => Some(("KaTeX_SansSerif", bold, Normal)),
+        ratex_font::FontId::SansSerifItalic => Some(("KaTeX_SansSerif", normal, Italic)),
+        ratex_font::FontId::ScriptRegular => Some(("KaTeX_Script", normal, Normal)),
+        ratex_font::FontId::TypewriterRegular => Some(("KaTeX_Typewriter", normal, Normal)),
+        ratex_font::FontId::Size1Regular => Some(("KaTeX_Size1", normal, Normal)),
+        ratex_font::FontId::Size2Regular => Some(("KaTeX_Size2", normal, Normal)),
+        ratex_font::FontId::Size3Regular => Some(("KaTeX_Size3", normal, Normal)),
+        ratex_font::FontId::Size4Regular => Some(("KaTeX_Size4", normal, Normal)),
+        ratex_font::FontId::CjkRegular
+        | ratex_font::FontId::CjkFallback
+        | ratex_font::FontId::EmojiFallback => None,
     }
 }
 
@@ -536,7 +709,7 @@ fn ratex_ttf_filename(font_id: ratex_font::FontId) -> Option<&'static str> {
 }
 
 fn optional_item_color(color: RatexColor) -> Option<Hsla> {
-    if color == RatexColor::BLACK {
+    if color == DEFAULT_COLOR_SENTINEL {
         None
     } else {
         Some(Hsla::from(Rgba {
@@ -548,8 +721,56 @@ fn optional_item_color(color: RatexColor) -> Option<Hsla> {
     }
 }
 
-fn push_line_quads(
-    quads: &mut Vec<CachedQuad>,
+fn linearize_srgb(channel: f32) -> f32 {
+    if channel <= 0.03928 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(color: Hsla) -> f32 {
+    let rgba = Rgba::from(color);
+    0.2126 * linearize_srgb(rgba.r)
+        + 0.7152 * linearize_srgb(rgba.g)
+        + 0.0722 * linearize_srgb(rgba.b)
+}
+
+fn wcag_contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Ensures explicit dark LaTeX colors (such as `\color{blue}{y}`) remain
+/// legible against a dark editor surface without altering light themes or
+/// already-legible colors.
+fn adjust_explicit_color_for_theme(color: Hsla, fallback_color: Hsla) -> Hsla {
+    const DARK_SURFACE_HEX: u32 = 0x1E1E1E;
+    const MIN_CONTRAST: f32 = 4.5;
+    const MAX_LIGHTNESS: f32 = 0.78;
+
+    if fallback_color.l <= 0.65 || color.a <= 0.0 {
+        return color;
+    }
+    let lum = relative_luminance(color);
+    if lum >= 0.22 {
+        return color;
+    }
+    let dark_surface_lum = relative_luminance(Hsla::from(gpui::rgb(DARK_SURFACE_HEX)));
+    if wcag_contrast(lum, dark_surface_lum) >= MIN_CONTRAST {
+        return color;
+    }
+    let mut adjusted = color;
+    while adjusted.l < MAX_LIGHTNESS {
+        adjusted.l = (adjusted.l + 0.02).min(MAX_LIGHTNESS);
+        if wcag_contrast(relative_luminance(adjusted), dark_surface_lum) >= MIN_CONTRAST {
+            break;
+        }
+    }
+    adjusted
+}
+
+fn push_line_items(
+    items: &mut Vec<PreparedItem>,
     x: f64,
     y: f64,
     width: f64,
@@ -567,14 +788,15 @@ fn push_line_quads(
     let top = y - thickness / 2.0;
     let cached_color = optional_item_color(color);
     if !dashed {
-        quads.push(CachedQuad {
+        items.push(PreparedItem::Quad(CachedQuad {
             x_em: x,
             y_em: top,
             w_em: width,
             h_em: thickness,
+            min_width_px: 0.0,
             min_height_px: 1.0,
             color: cached_color,
-        });
+        }));
         return;
     }
     let dash = thickness * 3.0;
@@ -587,14 +809,15 @@ fn push_line_quads(
     while offset < width && count < 10_000 {
         let dash_width = (width - offset).min(dash);
         if dash_width > 0.0 {
-            quads.push(CachedQuad {
+            items.push(PreparedItem::Quad(CachedQuad {
                 x_em: x + offset,
                 y_em: top,
                 w_em: dash_width,
                 h_em: thickness,
+                min_width_px: 0.0,
                 min_height_px: 1.0,
                 color: cached_color,
-            });
+            }));
         }
         offset += period;
         count += 1;
@@ -607,13 +830,21 @@ fn build_path_item(
     commands: &[PathCommand],
     fill: bool,
     font_size: f32,
-) -> Result<Path> {
+) -> Result<Option<Path>> {
+    if commands.is_empty() {
+        return Ok(None);
+    }
     let mut builder = if fill {
         PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
             fill_rule: FillRule::NonZero,
         }))
     } else {
-        PathBuilder::stroke(gpui::px(STROKE_WIDTH_EM * font_size))
+        PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: STROKE_WIDTH_EM * font_size,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        }))
     };
     let em = font_size as f64;
     let map = |px_x: f64, px_y: f64| {
@@ -642,7 +873,12 @@ fn build_path_item(
             PathCommand::Close => builder.close(),
         }
     }
-    builder.build().context("building RaTeX path")
+    let path = builder.build().context("building RaTeX path")?;
+    if path.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(path))
+    }
 }
 
 /// RaTeX SVG's default stroke is 1.5 user units at a 40-unit em.
@@ -999,70 +1235,300 @@ mod tests {
         gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem))
     }
 
+    struct RecordingTextSystem {
+        added_fonts: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl RecordingTextSystem {
+        fn new() -> Self {
+            Self {
+                added_fonts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_added_fonts(&self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut *self.added_fonts.lock().expect("font recording lock"))
+        }
+    }
+
+    impl gpui::PlatformTextSystem for RecordingTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.added_fonts
+                .lock()
+                .expect("font recording lock")
+                .extend(fonts.into_iter().map(|font| font.into_owned()));
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn font_id(&self, _descriptor: &gpui::Font) -> Result<gpui::FontId> {
+            anyhow::bail!("no fonts registered")
+        }
+
+        fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+            gpui::PlatformTextSystem::font_metrics(&gpui::NoopTextSystem::new(), font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: gpui::FontId,
+            glyph_id: gpui::GlyphId,
+        ) -> Result<gpui::Bounds<f32>> {
+            gpui::PlatformTextSystem::typographic_bounds(
+                &gpui::NoopTextSystem::new(),
+                font_id,
+                glyph_id,
+            )
+        }
+
+        fn advance(
+            &self,
+            font_id: gpui::FontId,
+            glyph_id: gpui::GlyphId,
+        ) -> Result<gpui::Size<f32>> {
+            gpui::PlatformTextSystem::advance(
+                &gpui::NoopTextSystem::new(),
+                font_id,
+                glyph_id,
+            )
+        }
+
+        fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+            gpui::PlatformTextSystem::glyph_for_char(&gpui::NoopTextSystem::new(), font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &gpui::RenderGlyphParams,
+        ) -> Result<gpui::Bounds<gpui::DevicePixels>> {
+            gpui::PlatformTextSystem::glyph_raster_bounds(&gpui::NoopTextSystem::new(), params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &gpui::RenderGlyphParams,
+            raster_bounds: gpui::Bounds<gpui::DevicePixels>,
+        ) -> Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+            gpui::PlatformTextSystem::rasterize_glyph(
+                &gpui::NoopTextSystem::new(),
+                params,
+                raster_bounds,
+            )
+        }
+
+        fn layout_line(
+            &self,
+            text: &str,
+            font_size: gpui::Pixels,
+            runs: &[gpui::FontRun],
+        ) -> gpui::LineLayout {
+            gpui::PlatformTextSystem::layout_line(
+                &gpui::NoopTextSystem::new(),
+                text,
+                font_size,
+                runs,
+            )
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: gpui::FontId,
+            font_size: gpui::Pixels,
+        ) -> gpui::TextRenderingMode {
+            gpui::PlatformTextSystem::recommended_rendering_mode(
+                &gpui::NoopTextSystem::new(),
+                font_id,
+                font_size,
+            )
+        }
+    }
+
+    #[test]
+    fn prepared_math_registers_only_needed_katex_fonts() {
+        let platform = Arc::new(RecordingTextSystem::new());
+        let text_system = gpui::TextSystem::new(platform.clone());
+        PreparedMath::compile("x", MathStyle::Inline, &text_system)
+            .expect("x should compile without registered fonts");
+        let expected = ratex_katex_fonts::ttf_bytes("KaTeX_Math-Italic.ttf")
+            .expect("KaTeX Math Italic should be embedded")
+            .into_owned();
+        assert_eq!(platform.take_added_fonts(), vec![expected]);
+
+        let platform = Arc::new(RecordingTextSystem::new());
+        let text_system = gpui::TextSystem::new(platform.clone());
+        PreparedMath::compile(r"\mathcal{A}", MathStyle::Inline, &text_system)
+            .expect("calligraphic A should compile without registered fonts");
+        let expected = ratex_katex_fonts::ttf_bytes("KaTeX_Caligraphic-Regular.ttf")
+            .expect("KaTeX Caligraphic should be embedded")
+            .into_owned();
+        assert_eq!(platform.take_added_fonts(), vec![expected]);
+    }
+
     #[test]
     fn prepared_math_caches_glyphs_quads_and_paths() {
         let text_system = test_text_system();
-        let theme = MathTheme {
-            text_color: gpui::black(),
-            font_size: 20.0,
-        };
+        let fraction = PreparedMath::compile(r"\frac{a}{b}", MathStyle::Display, &text_system)
+            .expect("fraction should prepare");
+        assert!(fraction.glyphs().next().is_some(), "fraction should have glyphs");
+        assert!(fraction.quads().next().is_some(), "fraction bar should be a quad");
 
-        let fraction = PreparedMath::prepare(
-            r"\frac{a}{b}",
-            MathStyle::Display,
-            &theme,
-            &text_system,
-        )
-        .expect("fraction should prepare");
-        assert!(!fraction.glyphs.is_empty(), "fraction should have glyphs");
-        assert!(!fraction.quads.is_empty(), "fraction bar should be a quad");
+        let braced = PreparedMath::compile(r"\overbrace{a+b}", MathStyle::Display, &text_system)
+            .expect("brace should prepare");
+        assert!(braced.paths().next().is_some(), "brace should build a GPUI path");
 
-        let braced = PreparedMath::prepare(
-            r"\overbrace{a+b}",
-            MathStyle::Display,
-            &theme,
-            &text_system,
-        )
-        .expect("brace should prepare");
-        assert!(!braced.paths.is_empty(), "brace should build a GPUI path");
-
-        let matrix = PreparedMath::prepare(
+        let matrix = PreparedMath::compile(
             r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}",
             MathStyle::Display,
-            &theme,
             &text_system,
         )
         .expect("matrix should prepare");
         assert!(
-            matrix.glyphs.len() >= 4,
+            matrix.glyphs().count() >= 4,
             "matrix should have glyphs for its entries, got {}",
-            matrix.glyphs.len()
+            matrix.glyphs().count()
         );
         assert!(matrix.width_em > 0.0 && matrix.total_height_em() > 0.0);
 
-        let colored = PreparedMath::prepare(
-            r"\color{red}{x}",
-            MathStyle::Inline,
-            &theme,
-            &text_system,
-        )
-        .expect("colored formula should prepare");
+        let colored = PreparedMath::compile(r"\color{red}{x}", MathStyle::Inline, &text_system)
+            .expect("colored formula should prepare");
         assert!(
-            colored.glyphs.iter().any(|glyph| glyph.color.is_some()),
+            colored.glyphs().any(|glyph| glyph.color.is_some()),
             "an explicit color should be cached"
         );
 
-        let dashed = PreparedMath::prepare(
+        let dashed = PreparedMath::compile(
             r"\begin{array}{c} a \\ \hdashline b \end{array}",
             MathStyle::Display,
-            &theme,
             &text_system,
         )
         .expect("dashed rule should prepare");
         assert!(
-            dashed.quads.iter().filter(|quad| quad.min_height_px > 0.0).count() >= 2,
+            dashed.quads().filter(|quad| quad.min_height_px > 0.0).count() >= 2,
             "a dashed rule should become several quads"
         );
+    }
+
+    #[test]
+    fn prepared_math_distinguishes_default_and_explicit_black_color() {
+        let text_system = test_text_system();
+        let default_x = PreparedMath::compile("x", MathStyle::Inline, &text_system)
+            .expect("default x should compile");
+        let black_x = PreparedMath::compile(r"\color{black}{x}", MathStyle::Inline, &text_system)
+            .expect("explicit black x should compile");
+
+        assert!(
+            default_x.glyphs().all(|glyph| glyph.color.is_none()),
+            "default-colored glyphs must inherit the live theme text color"
+        );
+        let explicit_color = black_x
+            .glyphs()
+            .find_map(|glyph| glyph.color)
+            .expect("explicit \\color{{black}} must be preserved as Some(black)");
+        assert_eq!(explicit_color, gpui::black());
+    }
+
+    #[test]
+    fn prepared_math_preserves_painters_order() {
+        let text_system = test_text_system();
+        let colorbox = PreparedMath::compile(r"\colorbox{yellow}{x}", MathStyle::Inline, &text_system)
+            .expect("colorbox should compile");
+        let first_quad = colorbox
+            .items
+            .iter()
+            .position(|item| matches!(item, PreparedItem::Quad(_)))
+            .expect("colorbox should emit background quad");
+        let first_glyph = colorbox
+            .items
+            .iter()
+            .position(|item| matches!(item, PreparedItem::Glyph(_)))
+            .expect("colorbox should emit glyph");
+        assert!(
+            first_quad < first_glyph,
+            "colorbox background quad must paint before its glyph"
+        );
+
+        let canceled = PreparedMath::compile(r"\cancel{x}", MathStyle::Inline, &text_system)
+            .expect("cancel should compile");
+        let nodes = ratex_parser::parse(r"\cancel{x}").expect("cancel should parse");
+        let display_list = to_display_list(&layout(
+            &nodes,
+            &LayoutOptions {
+                style: MathStyle::Inline.into(),
+                color: DEFAULT_COLOR_SENTINEL,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(canceled.items.len(), display_list.items.len());
+        for (prepared_item, raw_item) in canceled.items.iter().zip(&display_list.items) {
+            match (prepared_item, raw_item) {
+                (PreparedItem::Path(_), DisplayItem::Path { .. })
+                | (PreparedItem::Glyph(_), DisplayItem::GlyphPath { .. })
+                | (PreparedItem::Quad(_), DisplayItem::Line { .. } | DisplayItem::Rect { .. }) => {}
+                _ => panic!("item order diverged: {prepared_item:?} vs {raw_item:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_math_hairline_rects_clamp_both_axes_without_clamping_fills() {
+        let text_system = test_text_system();
+        let boxed = PreparedMath::compile(r"\boxed{x}", MathStyle::Display, &text_system)
+            .expect("boxed should compile");
+        assert!(
+            boxed.quads().any(|quad| quad.min_width_px == 1.0),
+            "vertical box border should keep at least 1 px width"
+        );
+        assert!(
+            boxed.quads().any(|quad| quad.min_height_px == 1.0),
+            "horizontal box border should keep at least 1 px height"
+        );
+
+        let colorbox = PreparedMath::compile(r"\colorbox{yellow}{x}", MathStyle::Inline, &text_system)
+            .expect("colorbox should compile");
+        let bg = colorbox
+            .quads()
+            .next()
+            .expect("colorbox should emit background rect");
+        assert_eq!(bg.min_width_px, 0.0);
+        assert_eq!(bg.min_height_px, 0.0);
+    }
+
+    #[test]
+    fn prepared_math_stroked_and_empty_paths_behave_cleanly() {
+        let empty = build_path_item(0.0, 0.0, &[], true, PATH_REFERENCE_EM)
+            .expect("empty path should not error");
+        assert!(empty.is_none());
+
+        let text_system = test_text_system();
+        let cancel = PreparedMath::compile(r"\cancel{x}", MathStyle::Inline, &text_system)
+            .expect("cancel should compile");
+        assert!(cancel.paths().all(|path| !path.path.is_empty()));
+        assert!(cancel.paths().next().is_some());
+    }
+
+    #[test]
+    fn prepared_math_resolves_cjk_fallback_glyphs() {
+        let text_system = test_text_system();
+        let cjk = PreparedMath::compile(r"\text{你好}", MathStyle::Inline, &text_system)
+            .expect("CJK text should compile");
+        assert!(
+            cjk.glyphs().count() >= 2,
+            "CJK characters should resolve through fallback glyphs, got {}",
+            cjk.glyphs().count()
+        );
+    }
+
+    #[test]
+    fn parse_error_helper_classifies_syntax_errors() {
+        let text_system = test_text_system();
+        let err = PreparedMath::compile(r"\frac{a}{", MathStyle::Inline, &text_system)
+            .expect_err("incomplete fraction should fail");
+        assert!(is_parse_error(&err));
+        let other = anyhow::anyhow!("unrelated error");
+        assert!(!is_parse_error(&other));
     }
 
     #[test]
@@ -1080,8 +1546,7 @@ mod tests {
         )
         .expect("fraction should prepare");
         let hairline = prepared
-            .quads
-            .iter()
+            .quads()
             .find(|quad| quad.min_height_px > 0.0)
             .expect("fraction bar should have a minimum height");
         assert_eq!(hairline.min_height_px, 1.0);
@@ -1114,26 +1579,30 @@ mod tests {
     }
 
     #[test]
-    fn prepared_math_rebuilds_on_size_and_color_changes() {
+    fn prepared_math_is_size_and_color_independent() {
         let text_system = test_text_system();
         let small = MathTheme {
             text_color: gpui::black(),
             font_size: 16.0,
         };
         let large = MathTheme {
-            text_color: gpui::black(),
+            text_color: gpui::red(),
             font_size: 32.0,
         };
-        let first = PreparedMath::prepare("x^2", MathStyle::Inline, &small, &text_system)
+        let first = PreparedMath::prepare(r"\sqrt{x} + \overbrace{a+b}", MathStyle::Display, &small, &text_system)
             .expect("small formula should prepare");
-        let second = PreparedMath::prepare("x^2", MathStyle::Inline, &large, &text_system)
+        let second = PreparedMath::prepare(r"\sqrt{x} + \overbrace{a+b}", MathStyle::Display, &large, &text_system)
             .expect("large formula should prepare");
-        assert!(first.needs_rebuild(32.0, gpui::black()));
-        assert!(second.needs_rebuild(16.0, gpui::black()));
-        assert!(!first.needs_rebuild(16.0, gpui::black()));
-        assert!(first.needs_rebuild(16.0, gpui::red()));
-        assert_eq!(first.glyphs.len(), second.glyphs.len());
-        assert_eq!(first.quads.len(), second.quads.len());
+        assert_eq!(first.built_at_font_size, PATH_REFERENCE_EM);
+        assert_eq!(second.built_at_font_size, PATH_REFERENCE_EM);
+        assert_eq!(first.glyphs().count(), second.glyphs().count());
+        assert_eq!(first.quads().count(), second.quads().count());
+        assert_eq!(first.paths().count(), second.paths().count());
+        assert!(first.paths().next().is_some());
+        for path in first.paths() {
+            let scaled = path.path.transformed(16.0 / first.built_at_font_size, gpui::point(gpui::px(4.0), gpui::px(8.0)));
+            assert!(!scaled.is_empty());
+        }
     }
 
     #[test]
@@ -1220,5 +1689,28 @@ mod tests {
             // Either outcome is fine; not unwinding is the point.
             drop(result);
         }
+    }
+
+    #[test]
+    fn explicit_dark_blue_lifts_on_dark_theme_and_stays_exact_on_light_theme() {
+        let pure_blue: Hsla = gpui::rgb(0x0000FF).into();
+        let dark_fg: Hsla = gpui::rgb(0xD4D4D4).into();
+        let light_fg: Hsla = gpui::rgb(0x1A1A1A).into();
+        let dark_surface_lum = relative_luminance(Hsla::from(gpui::rgb(0x1E1E1E)));
+
+        let on_dark = adjust_explicit_color_for_theme(pure_blue, dark_fg);
+        let contrast = wcag_contrast(relative_luminance(on_dark), dark_surface_lum);
+        assert!(
+            contrast >= 4.5,
+            "expected lifted dark-theme blue contrast >= 4.5, got {contrast:.2}"
+        );
+        assert_eq!(on_dark.h, pure_blue.h);
+        assert_eq!(on_dark.a, pure_blue.a);
+
+        let on_light = adjust_explicit_color_for_theme(pure_blue, light_fg);
+        assert_eq!(on_light, pure_blue);
+
+        let bright_red: Hsla = gpui::rgb(0xFF6B6B).into();
+        assert_eq!(adjust_explicit_color_for_theme(bright_red, dark_fg), bright_red);
     }
 }

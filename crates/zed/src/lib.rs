@@ -206,6 +206,22 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
         .detach();
     }
 }
+struct ZedMarkerApprovalRouter;
+
+impl agent::MarkerApprovalRouter for ZedMarkerApprovalRouter {
+    fn stage(
+        &self,
+        buffer: &gpui::Entity<language::Buffer>,
+        marker_id: &str,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        markdown_live_preview::queue_buffer_agent_edit(buffer, marker_id, range, replacement, cx)
+            .map_err(|error| error.to_string())
+    }
+}
+
 static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 
 pub fn main_entry() {
@@ -805,6 +821,7 @@ fn main_run(args: Args) {
             wrap_div_with_search_actions: search::buffer_search::register_pane_search_actions,
         });
         vim::init(cx);
+        #[cfg(feature = "tier2-wayland")]
         terminal_view::init(cx);
         journal::init(app_state.clone(), cx);
         encoding_selector::init(cx);
@@ -826,6 +843,7 @@ fn main_run(args: Args) {
         feedback::init(cx);
         markdown_preview::init(cx);
         markdown_live_preview::init(cx);
+        agent::set_marker_approval_router(cx, Arc::new(ZedMarkerApprovalRouter));
         citations::init(cx);
         markdown_export::init(cx);
         markdown_writing::init(cx);
@@ -834,7 +852,7 @@ fn main_run(args: Args) {
         suzuri_sync::init(cx);
         tabular_data_preview::init(cx);
         svg_preview::init(cx);
-        #[cfg(target_os = "android")]
+        #[cfg(all(feature = "tier2-wayland", target_os = "android"))]
         wayland_view::init(cx);
         onboarding::init(cx);
         settings_ui::init(cx);

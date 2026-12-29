@@ -340,6 +340,24 @@ pub(super) fn take_window_insets_update() -> Option<([i32; 4], [i32; 4])> {
     Some(*WINDOW_INSETS.lock())
 }
 
+static MEMORY_WARNING_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Reports memory pressure from the Java activity (`Activity.onTrimMemory`).
+///
+/// The Java thread cannot call the GPUI platform state directly, so the
+/// request is parked here and the run loop delivers it like a native
+/// `LowMemory` event.
+pub fn request_memory_warning() {
+    MEMORY_WARNING_PENDING.store(true, Ordering::Release);
+    if let Some(waker) = platform::dispatcher().and_then(|dispatcher| dispatcher.waker()) {
+        waker.wake();
+    }
+}
+
+pub(super) fn take_memory_warning() -> bool {
+    MEMORY_WARNING_PENDING.swap(false, Ordering::AcqRel)
+}
+
 /// Routes `log::*` output to logcat. Safe to call more than once.
 pub fn init_logger() {
     use std::sync::OnceLock;

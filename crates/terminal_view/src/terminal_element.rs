@@ -21,8 +21,10 @@ use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
     Range, SelectionSide, Terminal, TerminalBounds,
     is_app_chosen_exact_color as terminal_is_app_chosen_exact_color, is_default_background_color,
-    terminal_settings::{CompletionStyle, MathedSettings, MathMode, TerminalSettings},
+    terminal_settings::TerminalSettings,
 };
+#[cfg(feature = "math-mode")]
+use terminal::terminal_settings::{CompletionStyle, MathedSettings, MathMode};
 use theme::{ActiveTheme, Theme};
 use theme_settings::ThemeSettings;
 use ui::utils::ensure_minimum_contrast;
@@ -33,10 +35,9 @@ use workspace::Workspace;
 use std::mem;
 use std::{fmt::Debug, rc::Rc};
 
-use crate::{
-    BlockContext, BlockProperties, ContentMode, MathCompletionState, TerminalMode, TerminalView,
-    terminal_markdown,
-};
+use crate::{BlockContext, BlockProperties, ContentMode, RowTops, TerminalMode, TerminalView};
+#[cfg(feature = "math-mode")]
+use crate::{MathCompletionState, terminal_markdown};
 
 /// The information generated during layout that is necessary for painting.
 pub struct LayoutState {
@@ -56,11 +57,12 @@ pub struct LayoutState {
     markdown_overlays: Vec<RowOverlay>,
     /// Screen rows a selection runs across, which show their source instead of
     /// the overlay that would cover them.
+    #[cfg_attr(not(feature = "math-mode"), allow(dead_code))]
     selection_lines: Option<(i32, i32)>,
     /// The commands offered for the formula being typed at the prompt.
     math_completion_popup: Option<AnyElement>,
     /// Where each screen row sits, including rows a formula made taller.
-    row_tops: terminal_markdown::RowTops,
+    row_tops: RowTops,
     base_text_style: TextStyle,
     content_mode: ContentMode,
 }
@@ -68,6 +70,7 @@ pub struct LayoutState {
 /// A rendered overlay and the screen rows it hides.
 struct RowOverlay {
     bounds: Bounds<Pixels>,
+    #[cfg_attr(not(feature = "math-mode"), allow(dead_code))]
     lines: (i32, i32),
     element: AnyElement,
 }
@@ -451,6 +454,7 @@ pub struct TerminalElement {
     terminal: Entity<Terminal>,
     terminal_view: Entity<TerminalView>,
     workspace: WeakEntity<Workspace>,
+    #[cfg_attr(not(feature = "math-mode"), allow(dead_code))]
     project: WeakEntity<project::Project>,
     focus: FocusHandle,
     focused: bool,
@@ -703,7 +707,7 @@ impl TerminalElement {
     fn cursor_position(
         cursor_point: DisplayCursor,
         size: TerminalBounds,
-        rows: &terminal_markdown::RowTops,
+        rows: &RowTops,
     ) -> Option<GpuiPoint<Pixels>> {
         if cursor_point.line() < size.num_lines() as i32 {
             // When on pixel boundaries round the origin down
@@ -2105,17 +2109,24 @@ impl Element for TerminalElement {
                 // A formula can make its row taller, which moves everything
                 // after it, so the row geometry is settled before the cursor,
                 // the block and the overlays are placed.
+                #[cfg(feature = "math-mode")]
                 let math_mode = TerminalSettings::get_global(cx).math_mode;
-                let mut rows = terminal_markdown::RowTops::new(
+                #[cfg_attr(not(feature = "math-mode"), allow(unused_mut))]
+                let mut rows = RowTops::new(
                     dimensions.bounds.origin.y,
                     px(line_height_px),
                     Vec::new(),
                 );
+                #[cfg(feature = "math-mode")]
                 let mut row_math = Vec::new();
+                #[cfg(feature = "math-mode")]
                 let mut block_contents: Vec<(terminal_markdown::FencedBlock, AnyElement)> =
                     Vec::new();
+                #[cfg(feature = "math-mode")]
                 let mut block_style = None;
+                #[cfg(feature = "math-mode")]
                 let mut baseline = px(0.0);
+                #[cfg(feature = "math-mode")]
                 if math_mode != MathMode::Off {
                     if let Some(project) = self.project.upgrade() {
                         let bibliography = citations::Bibliography::global(cx);
@@ -2203,7 +2214,7 @@ impl Element for TerminalElement {
                         let content = terminal_markdown::block_content(&block, &style, cx);
                         block_contents.push((block, content));
                     }
-                    rows = terminal_markdown::RowTops::new(
+                    rows = RowTops::new(
                         dimensions.bounds.origin.y,
                         px(line_height_px),
                         growth,
@@ -2306,11 +2317,15 @@ impl Element for TerminalElement {
                     None
                 };
 
+                #[cfg_attr(not(feature = "math-mode"), allow(unused_mut))]
                 let mut markdown_overlays = Vec::new();
+                #[cfg_attr(not(feature = "math-mode"), allow(unused_mut))]
                 let mut math_completion_popup = None;
                 // The glyph preview is painted in the cursor's cell, so the
                 // block cursor would hide it if the two were both drawn.
+                #[cfg_attr(not(feature = "math-mode"), allow(unused_mut))]
                 let mut hide_cursor_for_glyph_preview = false;
+                #[cfg(feature = "math-mode")]
                 if let Some(style) = &block_style {
                     markdown_overlays.extend(block_contents.into_iter().map(|(block, content)| {
                         let top = rows.top_offset(block.first_line as i32);
@@ -2685,6 +2700,7 @@ impl Element for TerminalElement {
                         // A selection over these rows shows the source they hold,
                         // the way the caret row does, so the highlight and text
                         // stay visible instead of sitting under the overlay.
+                        #[cfg(feature = "math-mode")]
                         if terminal_markdown::selection_reveals(
                             layout.selection_lines,
                             overlay.lines.0,

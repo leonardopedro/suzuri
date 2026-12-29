@@ -429,6 +429,21 @@ impl TestAppContext {
         self.test_platform.did_prompt_for_paths()
     }
 
+    /// Simulates the platform reporting memory pressure, such as Android's
+    /// `Activity.onTrimMemory`.
+    pub fn simulate_memory_warning(&self) {
+        let Some(mut callback) = self
+            .test_platform
+            .memory_warning_callback
+            .borrow_mut()
+            .take()
+        else {
+            return;
+        };
+        callback();
+        *self.test_platform.memory_warning_callback.borrow_mut() = Some(callback);
+    }
+
     /// Simulates clicking a button in an platform-level alert dialog.
     #[track_caller]
     pub fn simulate_prompt_answer(&self, button: &str) {

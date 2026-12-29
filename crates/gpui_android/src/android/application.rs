@@ -84,6 +84,9 @@ pub(super) fn run(platform: &std::rc::Rc<AndroidPlatformState>, on_finish_launch
         if let Some((safe_area, ime)) = super::take_window_insets_update() {
             platform.update_insets(safe_area, ime);
         }
+        if super::take_memory_warning() {
+            platform.notify_memory_warning();
+        }
         while platform.dispatcher.run_foreground_tasks() {}
 
         let can_draw = platform.has_drawable_window();

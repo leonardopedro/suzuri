@@ -64,7 +64,7 @@ project = { workspace = true, features = ["test-support"] }
 lsp = { workspace = true, features = ["test-support"] }
 markdown_preview.workspace = true
 # SUZURI: begin. Exercise native headings through real Vim input without a runtime dependency.
-markdown_live_preview.workspace = true
+markdown_live_preview = { workspace = true, default-features = false }
 tree-sitter-md.workspace = true
 # SUZURI: end
 parking_lot.workspace = true

@@ -10,7 +10,7 @@ use std::{
 };
 use workspace::searchable::{SearchToken, SearchableItem as _};
 
-fn init_test(cx: &mut TestAppContext) {
+pub(crate) fn init_test(cx: &mut TestAppContext) {
     cx.update(|cx| {
         zlog::init_test();
         let settings = SettingsStore::test(cx);
@@ -3568,31 +3568,236 @@ async fn test_display_math_renders_as_block(cx: &mut TestAppContext) {
 async fn test_prepared_math_cache_fills_in_background(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
     let source = SharedString::from("\\frac{a}{b}");
-    let color = gpui::black();
     let font_size = 20.0;
     cx.update(|_, cx| {
         assert!(
-            prepared_math(&source, MathStyle::Display, font_size, color, cx).is_none(),
+            prepared_math(&source, MathStyle::Display, cx).is_none(),
             "the first request must not block on compile"
         );
     });
     cx.executor().run_until_parked();
     cx.update(|_, cx| {
-        let key = PreparedMathKey::new(source.clone(), MathStyle::Display, font_size, color);
+        let key = MathKey {
+            source: source.clone(),
+            style: MathStyle::Display,
+        };
         let cache = cx.global::<MathCache>();
         let Some(PreparedMathEntry::Ready(prepared)) = cache.prepared.get(&key) else {
             panic!("prepared math should be cached after the background compile");
         };
-        assert!(!prepared.quads.is_empty(), "fraction bar should be cached");
+        assert!(prepared.quads().next().is_some(), "fraction bar should be cached");
         assert_eq!(
             prepared.baseline_offset(font_size),
             gpui::px(prepared.height_em * font_size)
         );
-        let first = prepared_math(&source, MathStyle::Display, font_size, color, cx)
+        let first = prepared_math(&source, MathStyle::Display, cx)
             .expect("a ready entry should be returned");
-        let second = prepared_math(&source, MathStyle::Display, font_size, color, cx)
+        let second = prepared_math(&source, MathStyle::Display, cx)
             .expect("a cache hit should be returned");
-        assert!(Arc::ptr_eq(&first, &second), "prepared math should be reused");
+        assert!(Arc::ptr_eq(&first, &second), "prepared math should be reused across sizes and colors");
+    });
+}
+
+#[test]
+fn math_and_embed_caches_stay_bounded_and_trim() {
+    let math_key = |index: usize| MathKey {
+        source: SharedString::from(format!("x_{index}")),
+        style: MathStyle::Inline,
+    };
+    let mut cache = MathCache::default();
+    for index in 0..MAX_CACHED_MATH_RENDERS + 5 {
+        cache.insert_render(
+            math_key(index),
+            MathEntry::Failed {
+                message: "x".into(),
+            },
+        );
+    }
+    for index in 0..MAX_CACHED_PREPARED_MATH + 5 {
+        cache.insert_prepared(
+            math_key(index),
+            PreparedMathEntry::Failed {
+                message: "x".into(),
+            },
+        );
+    }
+    assert_eq!(cache.entries.len(), MAX_CACHED_MATH_RENDERS);
+    assert_eq!(cache.prepared.len(), MAX_CACHED_PREPARED_MATH);
+    assert!(!cache.entries.contains_key(&math_key(0)));
+    assert!(cache
+        .entries
+        .contains_key(&math_key(MAX_CACHED_MATH_RENDERS + 4)));
+    assert!(!cache.prepared.contains_key(&math_key(0)));
+    assert!(cache
+        .prepared
+        .contains_key(&math_key(MAX_CACHED_PREPARED_MATH + 4)));
+
+    let embed_key = |index: usize| EmbedKey {
+        source_directory: None,
+        target: format!("note_{index}"),
+        section: None,
+    };
+    let mut embeds = EmbedCache::default();
+    for index in 0..MAX_CACHED_EMBEDS + 3 {
+        embeds.insert(embed_key(index), EmbedEntry::Missing);
+    }
+    assert_eq!(embeds.entries.len(), MAX_CACHED_EMBEDS);
+    assert_eq!(embeds.order.borrow().len(), MAX_CACHED_EMBEDS);
+    assert!(!embeds.entries.contains_key(&embed_key(0)));
+    assert!(embeds.entries.contains_key(&embed_key(MAX_CACHED_EMBEDS + 2)));
+
+    cache.trim_memory();
+    assert!(cache.entries.is_empty() && cache.prepared.is_empty());
+    embeds.trim_memory();
+    assert!(embeds.entries.is_empty() && embeds.order.borrow().is_empty());
+}
+
+#[test]
+fn cache_hits_make_entries_most_recently_used() {
+    let math_key = |index: usize| MathKey {
+        source: SharedString::from(format!("x_{index}")),
+        style: MathStyle::Inline,
+    };
+    let mut cache = MathCache::default();
+    for index in 0..MAX_CACHED_MATH_RENDERS {
+        cache.insert_render(
+            math_key(index),
+            MathEntry::Failed {
+                message: "x".into(),
+            },
+        );
+    }
+    cache.touch_render(&math_key(0));
+    cache.insert_render(
+        math_key(MAX_CACHED_MATH_RENDERS),
+        MathEntry::Failed {
+            message: "x".into(),
+        },
+    );
+    assert!(cache.entries.contains_key(&math_key(0)));
+    assert!(!cache.entries.contains_key(&math_key(1)));
+
+    for index in 0..MAX_CACHED_PREPARED_MATH {
+        cache.insert_prepared(
+            math_key(index),
+            PreparedMathEntry::Failed {
+                message: "x".into(),
+            },
+        );
+    }
+    cache.touch_prepared(&math_key(0));
+    cache.insert_prepared(
+        math_key(MAX_CACHED_PREPARED_MATH),
+        PreparedMathEntry::Failed {
+            message: "x".into(),
+        },
+    );
+    assert!(cache.prepared.contains_key(&math_key(0)));
+    assert!(!cache.prepared.contains_key(&math_key(1)));
+
+    let embed_key = |index: usize| EmbedKey {
+        source_directory: None,
+        target: format!("note_{index}"),
+        section: None,
+    };
+    let mut embeds = EmbedCache::default();
+    for index in 0..MAX_CACHED_EMBEDS {
+        embeds.insert(embed_key(index), EmbedEntry::Missing);
+    }
+    embeds.touch(&embed_key(0));
+    embeds.insert(embed_key(MAX_CACHED_EMBEDS), EmbedEntry::Missing);
+    assert!(embeds.entries.contains_key(&embed_key(0)));
+    assert!(!embeds.entries.contains_key(&embed_key(1)));
+}
+
+#[gpui::test]
+fn trim_memory_clears_global_caches(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        let key = MathKey {
+            source: SharedString::from("x"),
+            style: MathStyle::Inline,
+        };
+        cx.default_global::<MathCache>().insert_render(
+            key,
+            MathEntry::Failed {
+                message: "x".into(),
+            },
+        );
+        cx.default_global::<EmbedCache>().insert(
+            EmbedKey {
+                source_directory: None,
+                target: "note".into(),
+                section: None,
+            },
+            EmbedEntry::Missing,
+        );
+        assert!(!cx.default_global::<MathCache>().entries.is_empty());
+        assert!(!cx.default_global::<EmbedCache>().entries.is_empty());
+
+        trim_memory(cx);
+
+        assert!(cx.default_global::<MathCache>().entries.is_empty());
+        assert!(cx.default_global::<EmbedCache>().entries.is_empty());
+    });
+}
+
+#[gpui::test]
+fn platform_memory_warning_clears_global_caches(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.default_global::<MathCache>().insert_render(
+            MathKey {
+                source: SharedString::from("x"),
+                style: MathStyle::Inline,
+            },
+            MathEntry::Failed {
+                message: "x".into(),
+            },
+        );
+        cx.default_global::<EmbedCache>().insert(
+            EmbedKey {
+                source_directory: None,
+                target: "note".into(),
+                section: None,
+            },
+            EmbedEntry::Missing,
+        );
+    });
+
+    cx.simulate_memory_warning();
+
+    cx.update(|cx| {
+        assert!(cx.default_global::<MathCache>().entries.is_empty());
+        assert!(cx.default_global::<EmbedCache>().entries.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn test_prepared_math_parse_error_skips_svg_fallback(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let source = SharedString::from(r"\frac{a}{");
+    cx.update(|_, cx| {
+        assert!(prepared_math(&source, MathStyle::Inline, cx).is_none());
+    });
+    cx.executor().run_until_parked();
+    cx.update(|_, cx| {
+        let key = MathKey {
+            source: source.clone(),
+            style: MathStyle::Inline,
+        };
+        let cache = cx.global::<MathCache>();
+        assert!(
+            matches!(
+                cache.prepared.get(&key),
+                Some(PreparedMathEntry::Failed { message }) if !message.is_empty()
+            ),
+            "parse failure should store diagnostic message"
+        );
+        assert!(
+            !cache.entries.contains_key(&key),
+            "parse errors must not spawn a redundant SVG fallback"
+        );
     });
 }
 
@@ -3643,21 +3848,26 @@ async fn test_failed_display_math_keeps_the_renderer_message(cx: &mut TestAppCon
     cx.executor().run_until_parked();
     assert_eq!(applied_block_count(&mut cx), 1);
 
-    let messages = cx.update(|_, cx| {
+    let (messages, svg_entries) = cx.update(|_, cx| {
         cx.try_global::<MathCache>()
             .map(|cache| {
-                cache
-                    .entries
+                let messages = cache
+                    .prepared
                     .values()
                     .filter_map(|entry| match entry {
-                        MathEntry::Failed { message } => Some(message.clone()),
+                        PreparedMathEntry::Failed { message } => Some(message.clone()),
                         _ => None,
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (messages, cache.entries.len())
             })
             .unwrap_or_default()
     });
     assert_eq!(messages.len(), 1, "expected one failed formula");
+    assert_eq!(
+        svg_entries, 0,
+        "syntax errors must not trigger a redundant SVG fallback"
+    );
     // The tooltip shows this, so it must be the parser's explanation rather
     // than the context label that only names the failing stage.
     assert!(
@@ -9644,6 +9854,7 @@ fn a_mathed_bash_task_runs_the_expanded_script() {
     assert_eq!(task.label, "Math Script");
 }
 
+#[cfg(feature = "tier2-wayland")]
 #[test]
 fn a_pty_figure_runs_its_command_through_a_shell() {
     let task = pty_figure_task("top -d 1 | head");
@@ -9694,14 +9905,572 @@ async fn a_figure_fence_becomes_a_figure_block(cx: &mut TestAppContext) {
         assert_eq!(figures[0].app_id, "foot*");
         assert_eq!(figures[0].launch, "foot");
         assert_eq!((figures[0].width, figures[0].height), (640.0, 360.0));
-        // The block reserves the figure's own height plus its resize grip,
-        // not the fence's rows: 360 + 24 px over a 20px row.
+        // The block reserves the tab, the figure's own height and its resize
+        // grip, not the fence's rows: 28 + 360 + 24 px over a 20px row.
         let height_estimate = markers
             .blocks
             .iter()
             .find(|block| matches!(block.kind, BlockRenderKind::Figure { .. }))
             .map(|block| block.height_estimate);
-        assert_eq!(height_estimate, Some(20));
+        assert_eq!(height_estimate, Some(21));
+    });
+}
+
+#[gpui::test]
+async fn a_figure_stays_block_level_next_to_text_without_blank_lines(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"ˇBefore
+```figure launch=top w=640 h=360
+```
+After"#});
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let markers = extract_markers(editor, cx).expect("markdown markers");
+        let figure = markers
+            .blocks
+            .iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::Figure { .. }))
+            .expect("a figure block");
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let start = figure.range.start.to_point(&snapshot);
+        let end = figure.range.end.to_point(&snapshot);
+        assert_eq!(start, Point::new(1, 0), "figure starts at the fence row start");
+        assert_eq!(
+            end,
+            Point::new(2, snapshot.line_len(MultiBufferRow(2))),
+            "figure ends at the closing fence row end and never shares a line with prose"
+        );
+    });
+}
+
+#[test]
+fn figure_rolled_up_option_round_trips() {
+    let shaded = parse_figure_info("figure launch=top w=640 h=360 rolled_up=true")
+        .expect("a shaded directive");
+    assert!(shaded.rolled_up);
+    let expanded = parse_figure_info("figure launch=top rolled_up=false")
+        .expect("an expanded directive");
+    assert!(!expanded.rolled_up);
+    assert!(!parse_figure_info("figure launch=top").unwrap().rolled_up);
+    assert!(parse_figure_info("figure launch=top rolled_up=maybe").is_none());
+
+    assert_eq!(
+        with_figure_rolled_up(r#"figure app_id="foot*" launch="foot" w=640 h=360"#, true),
+        r#"figure app_id="foot*" launch="foot" w=640 h=360 rolled_up=true"#
+    );
+    assert_eq!(
+        with_figure_rolled_up(
+            r#"figure app_id="foot*" launch="foot" rolled_up=true w=640 h=360"#,
+            false
+        ),
+        r#"figure app_id="foot*" launch="foot" rolled_up=false w=640 h=360"#
+    );
+}
+
+#[gpui::test]
+async fn shading_a_figure_rewrites_its_fence_and_collapses_its_rows(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇBefore
+
+        ```figure launch=top w=640 h=360
+        ```
+    "#});
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let marker = extract_markers(editor, cx)
+            .expect("markdown markers")
+            .blocks
+            .into_iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::Figure { .. }))
+            .expect("a figure block");
+        let range = marker.range;
+        toggle_figure_rolled_up(editor, &range, cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let text = snapshot.text();
+        assert!(text.contains("rolled_up=true"), "fence was: {text}");
+    });
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let marker = extract_markers(editor, cx)
+            .expect("markers after shading")
+            .blocks
+            .into_iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::Figure { .. }))
+            .expect("a shaded figure block");
+        match &marker.kind {
+            BlockRenderKind::Figure { spec } => assert!(spec.rolled_up),
+            _ => unreachable!(),
+        }
+        assert_eq!(marker.height_estimate, 2, "a shaded figure keeps only its tab strip");
+        let range = marker.range;
+        toggle_figure_rolled_up(editor, &range, cx);
+    });
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        assert!(snapshot.text().contains("rolled_up=false"));
+    });
+}
+
+#[test]
+fn offscreen_figures_pause_outside_the_viewport_margin() {
+    assert!(display_rows_touch_viewport(0.0, 20, 0, 5));
+    assert!(display_rows_touch_viewport(100.0, 20, 105, 120));
+    // Two rows of margin wake a block just before it scrolls in.
+    assert!(display_rows_touch_viewport(100.0, 20, 122, 140));
+    assert!(!display_rows_touch_viewport(100.0, 20, 125, 140));
+    assert!(!display_rows_touch_viewport(100.0, 20, 0, 40));
+    assert!(!display_rows_touch_viewport(100.0, 20, 200, 220));
+}
+
+#[test]
+fn diagram_rolled_up_option_round_trips() {
+    assert_eq!(parse_diagram_info("mermaid"), Some(false));
+    assert_eq!(parse_diagram_info("mermaid 150"), Some(false));
+    assert_eq!(parse_diagram_info("mermaid rolled_up=true"), Some(true));
+    assert_eq!(parse_diagram_info("mermaid 150 rolled_up=false"), Some(false));
+    assert_eq!(parse_diagram_info("mermaid rolled_up=maybe"), None);
+    assert_eq!(parse_diagram_info("mermaidish"), None);
+    assert_eq!(parse_diagram_info("rust"), None);
+
+    assert_eq!(
+        with_figure_rolled_up("mermaid 150", true),
+        "mermaid 150 rolled_up=true"
+    );
+    assert_eq!(
+        with_figure_rolled_up("mermaid rolled_up=true 150", false),
+        "mermaid rolled_up=false 150"
+    );
+}
+
+#[gpui::test]
+async fn shading_a_diagram_rewrites_its_fence_and_collapses_its_rows(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇBefore
+
+        ```mermaid
+        flowchart LR
+          A --> B
+        ```
+    "#});
+    settle_mermaid(&mut cx);
+    assert!(
+        cx.cx.debug_bounds("mdlp-prose-block").is_some(),
+        "an expanded diagram renders its body"
+    );
+    cx.update_editor(|editor, _, cx| {
+        let marker = extract_markers(editor, cx)
+            .expect("markdown markers")
+            .blocks
+            .into_iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::Markdown) && block.height_estimate > 2)
+            .expect("the diagram block");
+        let range = marker.range;
+        toggle_figure_rolled_up(editor, &range, cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let text = snapshot.text();
+        assert!(text.contains("rolled_up=true"), "fence was: {text}");
+    });
+    cx.executor().run_until_parked();
+    assert!(
+        cx.cx.debug_bounds("mdlp-prose-block").is_none(),
+        "a shaded diagram collapses to its tab strip"
+    );
+    cx.update_editor(|editor, _, cx| {
+        let marker = extract_markers(editor, cx)
+            .expect("markers after shading")
+            .blocks
+            .into_iter()
+            .find(|block| {
+                matches!(block.kind, BlockRenderKind::Markdown) && block.height_estimate == 2
+            })
+            .expect("the shaded diagram block");
+        let range = marker.range;
+        toggle_figure_rolled_up(editor, &range, cx);
+    });
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        assert!(snapshot.text().contains("rolled_up=false"));
+    });
+}
+
+#[test]
+fn l10_fences_parse_module_and_content_table() {
+    assert_eq!(
+        parse_l10_info("l10"),
+        Some(L10Spec {
+            module: String::new(),
+            rolled_up: false,
+        })
+    );
+    assert_eq!(
+        parse_l10_info(r#"l10 module="plot""#),
+        Some(L10Spec {
+            module: "plot".to_string(),
+            rolled_up: false,
+        })
+    );
+    assert!(parse_l10_info("l10x").is_none());
+    assert!(parse_l10_info("figure launch=top").is_none());
+    assert!(parse_l10_info(r#"l10 module="unterminated"#).is_none());
+    assert!(parse_l10_info("l10 module=plot other=1").is_none());
+
+    let content = parse_l10_content(
+        "label 1 = Status\nmath 2 = \\frac{a}{b}\nnot a rule\nlabel nope = ignored\n",
+    );
+    assert_eq!(content.label(1), "Status");
+    assert_eq!(content.math(2), "\\frac{a}{b}");
+    assert_eq!(content.label(9), "");
+}
+
+#[test]
+fn l10_rolled_up_option_round_trips() {
+    let info = r#"l10 module="plot""#;
+    let shaded = with_figure_rolled_up(info, true);
+    assert_eq!(
+        parse_l10_info(&shaded),
+        Some(L10Spec {
+            module: "plot".to_string(),
+            rolled_up: true,
+        })
+    );
+    let unfolded = with_figure_rolled_up(&shaded, false);
+    assert_eq!(
+        parse_l10_info(&unfolded),
+        Some(L10Spec {
+            module: "plot".to_string(),
+            rolled_up: false,
+        })
+    );
+    assert!(parse_l10_info("l10 rolled_up=maybe").is_none());
+}
+
+#[gpui::test]
+async fn an_l10_fence_becomes_a_mount_block(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇBefore
+
+        ```l10 module="plot"
+        label 1 = Status
+        math 2 = \frac{a}{b}
+        ```
+    "#});
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let markers = extract_markers(editor, cx).expect("markdown markers");
+        let blocks: Vec<_> = markers
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.kind, BlockRenderKind::L10 { .. }))
+            .collect();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].height_estimate, L10_BLOCK_ROWS);
+        match &blocks[0].kind {
+            BlockRenderKind::L10 {
+                module,
+                content,
+                rolled_up,
+            } => {
+                assert_eq!(module, "plot");
+                assert!(!rolled_up);
+                assert_eq!(content.label(1), "Status");
+                assert_eq!(content.math(2), "\\frac{a}{b}");
+            }
+            _ => unreachable!(),
+        }
+    });
+}
+
+#[gpui::test]
+async fn feeding_l10_frames_mounts_patches_and_refuses(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇBefore
+
+        ```l10 module="plot"
+        label 1 = Status
+        math 2 = \frac{a}{b}
+        ```
+    "#});
+    cx.executor().run_until_parked();
+    let tree = l10_host::Element::new(l10_host::Kind::Panel)
+        .set("gap", 8)
+        .child(l10_host::Element::new(l10_host::Kind::Label).set("content", 1))
+        .child(l10_host::Element::new(l10_host::Kind::Math).set("content", 2));
+    cx.update_editor(|editor, _, cx| {
+        let marker = extract_markers(editor, cx)
+            .expect("markdown markers")
+            .blocks
+            .into_iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::L10 { .. }))
+            .expect("an L10 block");
+        let key = marker.range.start;
+
+        feed_l10_message(editor, &key, &l10_host::describe_message(&tree), cx);
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l10_blocks.get(&key).expect("L10 block state");
+            let mount = state.mount.as_ref().expect("a mounted tree");
+            assert!(state.refusal.is_none());
+            assert_eq!(mount.root().map(|root| root.kind), Some(l10_host::Kind::Panel));
+            assert_eq!(mount.root().and_then(|root| root.style.get("gap")), Some(&8));
+            assert_eq!(mount.root().and_then(|root| root.style.get("fg")), Some(&0));
+        }
+
+        let patch = l10_host::Patch {
+            id: 1,
+            set: vec![("content".to_string(), 9)],
+        };
+        feed_l10_message(editor, &key, &l10_host::patch_message(&patch), cx);
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l10_blocks.get(&key).expect("L10 block state");
+            let mount = state.mount.as_ref().expect("a mounted tree");
+            assert!(state.refusal.is_none());
+            assert_eq!(mount.get(1).and_then(|node| node.style.get("content")), Some(&9));
+        }
+
+        let bad = l10_host::Patch {
+            id: 1,
+            set: vec![("font_face".to_string(), 1)],
+        };
+        feed_l10_message(editor, &key, &l10_host::patch_message(&bad), cx);
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l10_blocks.get(&key).expect("L10 block state");
+            let mount = state.mount.as_ref().expect("the previous tree stays");
+            assert_eq!(mount.get(1).and_then(|node| node.style.get("content")), Some(&9));
+            assert!(
+                state
+                    .refusal
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with(l10_host::LFI_UI_TOKEN)),
+                "refusal was: {:?}",
+                state.refusal
+            );
+        }
+    });
+}
+
+#[gpui::test]
+async fn framed_l10_bytes_mount_and_refuse_in_a_document_block(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇBefore
+
+        ```l10 module="plot"
+        label 1 = Status
+        ```
+    "#});
+    cx.executor().run_until_parked();
+    let tree = l10_host::Element::new(l10_host::Kind::Panel)
+        .set("gap", 8)
+        .child(l10_host::Element::new(l10_host::Kind::Label).set("content", 1));
+    cx.update_editor(|editor, _, cx| {
+        let marker = extract_markers(editor, cx)
+            .expect("markdown markers")
+            .blocks
+            .into_iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::L10 { .. }))
+            .expect("an L10 block");
+        let key = marker.range.start;
+
+        let describe = l10_host::describe_message(&tree)
+            .encode()
+            .expect("a framed description");
+        feed_l10_bytes(editor, &key, &describe, cx);
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l10_blocks.get(&key).expect("L10 block state");
+            let mount = state.mount.as_ref().expect("a mounted tree");
+            assert!(state.refusal.is_none());
+            assert_eq!(mount.root().map(|root| root.kind), Some(l10_host::Kind::Panel));
+        }
+
+        let patch = l10_host::patch_message(&l10_host::Patch {
+            id: 1,
+            set: vec![("content".to_string(), 9)],
+        })
+        .encode()
+        .expect("a framed patch");
+        feed_l10_bytes(editor, &key, &patch, cx);
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l10_blocks.get(&key).expect("L10 block state");
+            let mount = state.mount.as_ref().expect("a mounted tree");
+            assert!(state.refusal.is_none());
+            assert_eq!(mount.get(1).and_then(|node| node.style.get("content")), Some(&9));
+        }
+
+        // A truncated frame is refused by the transport, preserving the tree.
+        feed_l10_bytes(editor, &key, &patch[..patch.len() - 1], cx);
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l10_blocks.get(&key).expect("L10 block state");
+            let mount = state.mount.as_ref().expect("the previous tree stays");
+            assert_eq!(mount.get(1).and_then(|node| node.style.get("content")), Some(&9));
+            assert!(
+                state
+                    .refusal
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with(l10_host::LFI_MESSAGE)),
+                "refusal was: {:?}",
+                state.refusal
+            );
+        }
+    });
+}
+
+#[gpui::test]
+async fn ring_l10_frames_drain_into_a_document_block(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇBefore
+
+        ```l10 module="plot"
+        label 1 = Status
+        ```
+    "#});
+    cx.executor().run_until_parked();
+    let layout = l10_host::RingLayout::new(4, 4096);
+    let mut arena = vec![0u8; layout.span()];
+    l10_host::ring_init(&mut arena, layout, 5).expect("a ring page");
+    let tree = l10_host::Element::new(l10_host::Kind::Panel)
+        .set("gap", 8)
+        .child(l10_host::Element::new(l10_host::Kind::Label).set("content", 1));
+    l10_host::ring_push(&mut arena, layout, &l10_host::describe_message(&tree))
+        .expect("push describe");
+    let patch = l10_host::Patch {
+        id: 1,
+        set: vec![("content".to_string(), 9)],
+    };
+    l10_host::ring_push(&mut arena, layout, &l10_host::patch_message(&patch))
+        .expect("push patch");
+
+    cx.update_editor(|editor, _, cx| {
+        let marker = extract_markers(editor, cx)
+            .expect("markdown markers")
+            .blocks
+            .into_iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::L10 { .. }))
+            .expect("an L10 block");
+        let key = marker.range.start;
+
+        let applied = feed_l10_ring(editor, &key, &mut arena, layout, 5, cx)
+            .expect("a clean ring drain");
+        assert_eq!(applied, 2);
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l10_blocks.get(&key).expect("L10 block state");
+            let mount = state.mount.as_ref().expect("a mounted tree");
+            assert!(state.refusal.is_none());
+            assert_eq!(mount.root().map(|root| root.kind), Some(l10_host::Kind::Panel));
+            assert_eq!(mount.get(1).and_then(|node| node.style.get("content")), Some(&9));
+        }
+
+        // Draining again with the wrong run generation is refused and keeps
+        // the tree the previous drain mounted.
+        let error = feed_l10_ring(editor, &key, &mut arena, layout, 4, cx)
+            .expect_err("a foreign generation");
+        assert!(error.starts_with(l10_host::LFI_RING_GENERATION), "{error}");
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l10_blocks.get(&key).expect("L10 block state");
+            let mount = state.mount.as_ref().expect("the previous tree stays");
+            assert_eq!(mount.get(1).and_then(|node| node.style.get("content")), Some(&9));
+            assert!(state
+                .refusal
+                .as_deref()
+                .is_some_and(|error| error.starts_with(l10_host::LFI_RING_GENERATION)));
+        }
+    });
+}
+
+#[gpui::test]
+async fn l12_response_mounts_a_texture_and_refuses_a_bad_frame(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇBefore
+
+        ```l12 module="plot" w=2 h=1
+        ```
+    "#});
+    cx.executor().run_until_parked();
+
+    let pixel_words: [u32; 2] = [0x0403_0201, 0x0807_0605];
+    let mut output = Vec::new();
+    for pixel in pixel_words {
+        output.extend_from_slice(&pixel.to_le_bytes());
+    }
+    let mut frame = Vec::new();
+    frame.push(crate::l12_host::REPLAY_VERSION);
+    frame.extend_from_slice(&crate::l12_host::REPLAY_DONE.to_le_bytes());
+    frame.extend_from_slice(&(output.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&output);
+
+    cx.update_editor(|editor, _, cx| {
+        let marker = extract_markers(editor, cx)
+            .expect("markdown markers")
+            .blocks
+            .into_iter()
+            .find(|block| matches!(block.kind, BlockRenderKind::L12 { .. }))
+            .expect("an L12 block");
+        let key = marker.range.start;
+        assert!(
+            matches!(
+                marker.kind,
+                BlockRenderKind::L12 {
+                    width: 2,
+                    height: 1,
+                    ..
+                }
+            ),
+            "the fence declares the pixel size"
+        );
+
+        feed_l12_frame(editor, &key, &frame, cx).expect("a validated frame");
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l12_blocks.get(&key).expect("L12 block state");
+            let texture = state.texture.as_ref().expect("a mounted texture");
+            assert!(state.refusal.is_none());
+            assert_eq!((texture.width(), texture.height()), (2, 1));
+            assert_eq!(
+                texture.bgra_bytes().expect("one frame"),
+                &[3, 2, 1, 4, 7, 6, 5, 8]
+            );
+        }
+
+        // A failed GPU status stores a refusal and keeps the texture.
+        let mut failed = frame.clone();
+        failed[1..9].copy_from_slice(&(-9i64).to_le_bytes());
+        let error = feed_l12_frame(editor, &key, &failed, cx).expect_err("device lost");
+        assert!(error.starts_with(crate::l12_host::LFI_GPU_TEXTURE), "{error}");
+        {
+            let addon = editor.addon::<LivePreviewAddon>().expect("live preview addon");
+            let state = addon.l12_blocks.get(&key).expect("L12 block state");
+            let texture = state.texture.as_ref().expect("the previous texture stays");
+            assert_eq!((texture.width(), texture.height()), (2, 1));
+            assert!(
+                state
+                    .refusal
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with(crate::l12_host::LFI_GPU_TEXTURE)),
+                "refusal was: {:?}",
+                state.refusal
+            );
+        }
+
+        // A truncated response is refused by the frame grammar.
+        let truncated = &frame[..frame.len() - 1];
+        let error = feed_l12_frame(editor, &key, truncated, cx).expect_err("truncated");
+        assert!(error.starts_with(crate::l12_host::LFI_GPU_REPLAY), "{error}");
     });
 }
 
@@ -9740,6 +10509,7 @@ fn formal_output_lines_describe_verdicts() {
     let led = mathed_code_tree::FormalVerdict::Ledger {
         module: "Demo".to_string(),
         outcome: "proved".to_string(),
+        verdict_class: mathed_code_tree::VerdictClass::Proved,
         solver: "why3".to_string(),
         edges: 1,
         axioms: 2,
@@ -9756,6 +10526,7 @@ fn formal_output_lines_describe_verdicts() {
     let refused = mathed_code_tree::FormalVerdict::Ledger {
         module: "Demo".to_string(),
         outcome: "refused".to_string(),
+        verdict_class: mathed_code_tree::VerdictClass::Unknown,
         solver: "why3".to_string(),
         edges: 1,
         axioms: 0,
@@ -9769,6 +10540,44 @@ fn formal_output_lines_describe_verdicts() {
     );
     assert!(!refused.is_verified());
     assert_eq!(refused.mark(), "✗");
+    let bounded = mathed_code_tree::FormalVerdict::Ledger {
+        module: "Demo".to_string(),
+        outcome: "admitted".to_string(),
+        verdict_class: mathed_code_tree::VerdictClass::Bounded,
+        solver: "hardware-gate".to_string(),
+        edges: 0,
+        axioms: 0,
+    };
+    assert_eq!(
+        formal_output_lines(&bounded),
+        (
+            "✓ Formal ledger admitted: Demo (admitted, class bounded)".to_string(),
+            "hardware-gate · 0 edge(s) · 0 axiom(s)".to_string()
+        )
+    );
+    assert!(bounded.is_verified());
+    assert_eq!(bounded.mark(), "≈");
+}
+
+#[test]
+fn formal_output_lines_sanitize_control_and_bidi_hazards() {
+    let refused = mathed_code_tree::FormalVerdict::Ledger {
+        module: "De\u{202e}mo".to_string(),
+        outcome: "refused".to_string(),
+        verdict_class: mathed_code_tree::VerdictClass::Unknown,
+        solver: "why\u{001b}3".to_string(),
+        edges: 1,
+        axioms: 0,
+    };
+    assert_eq!(
+        formal_output_lines(&refused),
+        (
+            "✗ Formal ledger not admitted: De mo (refused)".to_string(),
+            "why 3 · 1 edge(s) · 0 axiom(s)".to_string()
+        )
+    );
+    let failed = mathed_code_tree::FormalVerdict::Failed("bad\u{200f} input".to_string());
+    assert_eq!(formal_output_lines(&failed).1, "bad  input");
 }
 
 #[test]
@@ -10130,6 +10939,239 @@ async fn test_live_buffer_edits_write_no_sidecar_when_off(cx: &mut TestAppContex
     cx.executor().run_until_parked();
 
     assert!(!mathed_code_tree::sidecar_path(data_dir.path(), &document).exists());
+}
+
+#[gpui::test]
+async fn marker_scoped_agent_edit_accepts_with_agent_origin_and_reject_keeps_bytes(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = markdown_test_context(cx).await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    cx.update_editor(|editor, _, _| {
+        crate::mathed_bridge::set_data_dir_override(editor, data_dir.path().to_path_buf());
+    });
+    enable_loro_sync(&mut cx);
+    let document = live_buffer_document_path(&mut cx);
+    cx.set_state("ˇ#sec Hello #end");
+    cx.executor().run_until_parked();
+
+    let original = cx.buffer_text();
+    assert_eq!(original, "#sec Hello #end");
+    let editor = cx.editor.clone();
+    let sidecar_path = mathed_code_tree::sidecar_path(data_dir.path(), &document);
+
+    // Out-of-span edits are refused before they reach the buffer.
+    let refused = cx.update(|_, cx| crate::propose_agent_edit(&editor, "sec", 0..4, "x", cx));
+    assert!(
+        matches!(
+            refused,
+            Err(crate::composer_approval::ApprovalError::OutOfSpan { .. })
+        ),
+        "editing the marker anchor must be refused: {refused:?}"
+    );
+
+    // Reject leaves the canonical `.md` and `.loro` bytes untouched.
+    let proposed = cx.update(|_, cx| crate::propose_agent_edit(&editor, "sec", 5..10, "No", cx));
+    assert!(proposed.is_ok(), "proposal failed: {proposed:?}");
+    assert_eq!(cx.buffer_text(), original);
+    let buffer_id = cx.update_editor(|editor, _, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .map(|buffer| buffer.entity_id())
+            .expect("singleton buffer")
+    });
+    let pending = cx.update(|_, cx| {
+        crate::composer_approval::pending_edit(buffer_id, "sec", cx).is_some()
+    });
+    assert!(pending, "proposal must wait for approval");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.executor().run_until_parked();
+    let loro_before = std::fs::read(&sidecar_path).expect("sidecar exists before reject");
+    let rejected = cx.update(|_, cx| crate::reject_pending_agent_edit(&editor, "sec", cx));
+    assert!(rejected, "reject must resolve the pending proposal");
+    assert_eq!(cx.buffer_text(), original);
+    assert_eq!(
+        std::fs::read(&sidecar_path).expect("sidecar exists after reject"),
+        loro_before,
+        "reject must not change the `.loro` sidecar bytes"
+    );
+
+    // Accept lands one agent transaction and one Loro commit with agent origin.
+    let proposed = cx.update(|_, cx| crate::propose_agent_edit(&editor, "sec", 5..10, "Hi", cx));
+    assert!(proposed.is_ok(), "proposal failed: {proposed:?}");
+    let accepted = cx.update(|_, cx| crate::accept_pending_agent_edit(&editor, "sec", cx));
+    assert!(
+        matches!(accepted, Ok(true)),
+        "accept failed: {accepted:?}"
+    );
+    cx.executor().run_until_parked();
+    assert_eq!(cx.buffer_text(), "#sec Hi #end");
+    let stored = mathed_code_tree::load_sidecar(data_dir.path(), &document)
+        .expect("load sidecar")
+        .expect("sidecar exists after accept");
+    assert_eq!(stored.text(), "#sec Hi #end");
+    let history = stored.history().expect("history");
+    let latest = history.last().expect("agent commit");
+    assert_eq!(latest.owner, "agent");
+    let still_pending = cx.update(|_, cx| {
+        crate::composer_approval::pending_edit(buffer_id, "sec", cx).is_some()
+    });
+    assert!(!still_pending, "accept must clear the pending proposal");
+
+    // The accepted edit is one undoable step.
+    let undone = cx.update_buffer(|buffer, cx| buffer.undo(cx));
+    assert!(undone.is_some(), "agent edit must undo in one step");
+    cx.executor().run_until_parked();
+    assert_eq!(cx.buffer_text(), original);
+}
+
+#[gpui::test]
+async fn buffer_staged_agent_edit_waits_for_approval(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state("ˇ#sec Hello #end");
+    cx.executor().run_until_parked();
+    let buffer = cx.update_editor(|editor, _, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer")
+    });
+    let original = cx.buffer_text();
+
+    let staged = cx.update(|_, cx| crate::queue_buffer_agent_edit(&buffer, "sec", 5..10, "Hi", cx));
+    assert!(staged.is_ok(), "stage failed: {staged:?}");
+    assert_eq!(cx.buffer_text(), original);
+    let duplicate = cx.update(|_, cx| crate::queue_buffer_agent_edit(&buffer, "sec", 5..10, "No", cx));
+    assert!(
+        matches!(
+            duplicate,
+            Err(crate::composer_approval::ApprovalError::AlreadyPending(_))
+        ),
+        "a second pending edit for the same marker must be refused: {duplicate:?}"
+    );
+    assert!(cx.update(|_, cx| crate::reject_buffer_agent_edit(&buffer, "sec", cx)));
+    assert_eq!(cx.buffer_text(), original);
+
+    let staged = cx.update(|_, cx| crate::queue_buffer_agent_edit(&buffer, "sec", 5..10, "Hi", cx));
+    assert!(staged.is_ok(), "stage failed: {staged:?}");
+    let accepted = cx.update(|_, cx| crate::accept_buffer_agent_edit(&buffer, "sec", cx));
+    assert!(matches!(accepted, Ok(true)), "accept failed: {accepted:?}");
+    cx.executor().run_until_parked();
+    assert_eq!(cx.buffer_text(), "#sec Hi #end");
+}
+
+#[gpui::test]
+async fn pending_approval_mounts_standalone_strip_when_source_is_revealed(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state("ˇ#sec Hello #end");
+    cx.executor().run_until_parked();
+    let buffer = cx.update_editor(|editor, _, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer")
+    });
+    let staged = cx.update(|_, cx| crate::queue_buffer_agent_edit(&buffer, "sec", 5..10, "Hi", cx));
+    assert!(staged.is_ok(), "stage failed: {staged:?}");
+    cx.executor().run_until_parked();
+
+    let count_pending = cx.update_editor(|editor, _, _| {
+        editor
+            .addon::<LivePreviewAddon>()
+            .expect("live preview addon")
+            .standalone_approval_blocks
+            .len()
+    });
+    assert_eq!(
+        count_pending, 1,
+        "cursor-revealed marker span must still mount a standalone approval strip"
+    );
+
+    assert!(cx.update(|_, cx| crate::reject_buffer_agent_edit(&buffer, "sec", cx)));
+    cx.executor().run_until_parked();
+    let count_after = cx.update_editor(|editor, _, _| {
+        editor
+            .addon::<LivePreviewAddon>()
+            .expect("live preview addon")
+            .standalone_approval_blocks
+            .len()
+    });
+    assert_eq!(
+        count_after, 0,
+        "resolving the proposal must remove the standalone approval strip"
+    );
+}
+
+#[gpui::test]
+async fn marker_scoped_agent_edit_composes_with_acp_diff_and_buffer_diff(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state("ˇ#sec Hello #end");
+    cx.executor().run_until_parked();
+
+    let editor = cx.editor.clone();
+    let buffer = cx.update_editor(|editor, _, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("singleton buffer")
+    });
+    let diff = cx.update(|_, cx| cx.new(|cx| acp_thread::Diff::new(buffer.clone(), cx)));
+    cx.executor().run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| diff.read(cx).base_text().to_string()),
+        "#sec Hello #end"
+    );
+
+    let proposed = cx.update(|_, cx| crate::propose_agent_edit(&editor, "sec", 5..10, "Hi", cx));
+    assert!(proposed.is_ok(), "proposal failed: {proposed:?}");
+    let summary = cx.update(|_, cx| {
+        crate::composer_approval::pending_edit(buffer.entity_id(), "sec", cx)
+            .map(|proposal| proposal.summary())
+    });
+    assert_eq!(summary.as_deref(), Some("+1 -4"));
+    assert!(
+        !cx.update(|_, cx| diff.read_with(cx, |diff, cx| diff.has_changes(cx))),
+        "a pending proposal must not reach the ACP diff before acceptance"
+    );
+
+    let accepted = cx.update(|_, cx| crate::accept_pending_agent_edit(&editor, "sec", cx));
+    assert!(
+        matches!(accepted, Ok(true)),
+        "accept failed: {accepted:?}"
+    );
+    cx.executor().run_until_parked();
+    assert_eq!(cx.buffer_text(), "#sec Hi #end");
+
+    let multibuffer_text = cx.update(|_, cx| {
+        let multibuffer = diff.update(cx, |diff, cx| diff.multibuffer(cx));
+        multibuffer.read_with(cx, |multibuffer, cx| {
+            multibuffer
+                .all_buffers()
+                .iter()
+                .map(|buffer| buffer.read(cx).text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    });
+    assert!(
+        multibuffer_text.contains("Hi"),
+        "the accepted agent edit should appear in the ACP diff: {multibuffer_text:?}"
+    );
+    assert!(cx.update(|_, cx| diff.read_with(cx, |diff, cx| diff.has_changes(cx))));
+
+    let changed = buffer_diff::changed_row_ranges("#sec Hello #end", &cx.buffer_text());
+    assert_eq!(changed.len(), 1, "one marker-scoped row changes: {changed:?}");
 }
 
 #[gpui::test]

@@ -2,7 +2,9 @@ mod reindent;
 mod streaming_fuzzy_matcher;
 mod streaming_parser;
 
-use crate::{GlobalSkillFiles, Thread, ToolCallEventStream};
+use crate::{
+    GlobalSkillFiles, MarkerEditTarget, Thread, ToolCallEventStream, marker_approval,
+};
 use acp_thread::Diff;
 use action_log::ActionLog;
 use agent_client_protocol::v2::schema as acp;
@@ -72,6 +74,8 @@ pub enum EditSessionOutput {
         old_text: Arc<String>,
         #[serde(default)]
         diff: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_markers: Vec<String>,
     },
     Error {
         error: String,
@@ -96,9 +100,31 @@ impl std::fmt::Display for EditSessionOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EditSessionOutput::Success {
-                diff, input_path, ..
+                diff,
+                input_path,
+                pending_markers,
+                ..
             } => {
-                if diff.is_empty() {
+                if !pending_markers.is_empty() {
+                    let markers = pending_markers
+                        .iter()
+                        .map(|marker| format!("#{marker}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if diff.is_empty() {
+                        write!(
+                            f,
+                            "Staged edit for user approval in {markers}; \
+                             no buffer change until the user accepts."
+                        )
+                    } else {
+                        write!(
+                            f,
+                            "Edited {}; staged approval for {markers}.",
+                            input_path.display()
+                        )
+                    }
+                } else if diff.is_empty() {
                     write!(f, "No edits were made.")
                 } else {
                     write!(f, "Edited {} successfully", input_path.display())
@@ -282,11 +308,13 @@ pub(crate) async fn run_session(
                 .ensure_buffer_saved(&session.buffer, cx)
                 .await;
             let (new_text, diff) = session.compute_new_text_and_diff(cx).await;
+            let pending_markers = session.pending_markers();
             Ok(EditSessionOutput::Success {
                 old_text: session.old_text.clone(),
                 new_text,
                 input_path: session.input_path,
                 diff,
+                pending_markers,
             })
         }
         EditSessionResult::Failed {
@@ -354,6 +382,15 @@ pub(crate) struct EditSession {
     _finalize_diff_guard: Deferred<Box<dyn FnOnce()>>,
 }
 
+impl EditSession {
+    fn pending_markers(&self) -> Vec<String> {
+        match &self.pipeline {
+            Pipeline::Edit(edit) => edit.pending_markers.clone(),
+            Pipeline::Write(_) => Vec::new(),
+        }
+    }
+}
+
 /// The destination of an edit session, identified by its absolute path on
 /// disk. `project_path` is `Some` for files that live inside one of the
 /// project's worktrees (i.e. that the standard project-path machinery can
@@ -376,6 +413,7 @@ struct WritePipeline {
 struct EditPipeline {
     current_edit: Option<EditPipelineEntry>,
     file_changed_since_last_read: bool,
+    pending_markers: Vec<String>,
 }
 
 enum EditPipelineEntry {
@@ -388,7 +426,16 @@ enum EditPipelineEntry {
         reindenter: Reindenter,
         original_snapshot: text::BufferSnapshot,
         strip_trailing_newline: bool,
+        approval: Option<PendingEditAccumulator>,
     },
+}
+
+/// A marker-scoped edit that is collected until the new text is complete, then
+/// staged for user approval instead of changing the buffer.
+struct PendingEditAccumulator {
+    marker_id: String,
+    range: Range<usize>,
+    deferred_text: String,
 }
 
 impl Pipeline {
@@ -400,6 +447,7 @@ impl Pipeline {
             EditSessionMode::Edit => Self::Edit(EditPipeline {
                 current_edit: None,
                 file_changed_since_last_read,
+                pending_markers: Vec::new(),
             }),
         }
     }
@@ -412,7 +460,7 @@ impl WritePipeline {
         buffer: &Entity<Buffer>,
         context: &EditSessionContext,
         cx: &mut AsyncApp,
-    ) {
+    ) -> Result<(), String> {
         let WriteEvent::ContentChunk { chunk } = event;
 
         let (buffer_id, buffer_len) =
@@ -422,6 +470,15 @@ impl WritePipeline {
         } else {
             0..buffer_len
         };
+        match cx.update(|cx| marker_approval::marker_edit_target(buffer, edit_range.clone(), cx)) {
+            Ok(MarkerEditTarget::Unscoped) => {}
+            Ok(MarkerEditTarget::Marker(marker_id)) => {
+                return Err(format!(
+                    "a whole-file write cannot replace the span of marker #{marker_id}"
+                ));
+            }
+            Err(error) => return Err(error),
+        }
 
         agent_edit_buffer(
             buffer,
@@ -437,6 +494,7 @@ impl WritePipeline {
             );
         });
         self.content_written = true;
+        Ok(())
     }
 }
 
@@ -578,6 +636,19 @@ impl EditPipeline {
                     old_text_in_buffer,
                 );
 
+                let edit_range = range.clone();
+                let approval = match cx.update(|cx| {
+                    marker_approval::marker_edit_target(buffer, edit_range.clone(), cx)
+                }) {
+                    Ok(MarkerEditTarget::Unscoped) => None,
+                    Ok(MarkerEditTarget::Marker(marker_id)) => Some(PendingEditAccumulator {
+                        marker_id,
+                        range: edit_range,
+                        deferred_text: String::new(),
+                    }),
+                    Err(error) => return Err(error),
+                };
+
                 let text_snapshot = buffer.read_with(cx, |buffer, _cx| buffer.text_snapshot());
                 self.current_edit = Some(EditPipelineEntry::StreamingNewText {
                     streaming_diff: StreamingDiff::new(old_text_in_buffer),
@@ -585,6 +656,7 @@ impl EditPipeline {
                     reindenter: Reindenter::with_deltas(first_line_delta, rest_delta),
                     original_snapshot: text_snapshot,
                     strip_trailing_newline,
+                    approval,
                 });
 
                 cx.update(|cx| {
@@ -602,6 +674,7 @@ impl EditPipeline {
                     edit_cursor,
                     reindenter,
                     original_snapshot,
+                    approval,
                     ..
                 }) = &mut self.current_edit
                 else {
@@ -610,6 +683,10 @@ impl EditPipeline {
 
                 let reindented = reindenter.push(chunk);
                 if reindented.is_empty() {
+                    return Ok(());
+                }
+                if let Some(pending) = approval.as_mut() {
+                    pending.deferred_text.push_str(&reindented);
                     return Ok(());
                 }
 
@@ -639,6 +716,7 @@ impl EditPipeline {
                     mut reindenter,
                     original_snapshot,
                     strip_trailing_newline,
+                    approval,
                 }) = self.current_edit.take()
                 else {
                     return Ok(());
@@ -653,6 +731,26 @@ impl EditPipeline {
                 final_text.push_str(&reindenter.finish());
 
                 log::debug!("new_text_chunk: done=true, final_text='{}'", final_text);
+
+                if let Some(mut pending) = approval {
+                    pending.deferred_text.push_str(&final_text);
+                    let staged = cx.update(|cx| {
+                        marker_approval::stage_marker_edit(
+                            buffer,
+                            &pending.marker_id,
+                            pending.range.clone(),
+                            &pending.deferred_text,
+                            cx,
+                        )
+                    });
+                    staged?;
+                    self.pending_markers.push(pending.marker_id);
+                    let position = original_snapshot.anchor_before(pending.range.start);
+                    cx.update(|cx| {
+                        context.set_agent_location(buffer.downgrade(), position, cx);
+                    });
+                    return Ok(());
+                }
 
                 let mut char_ops = if final_text.is_empty() {
                     Vec::new()
@@ -840,7 +938,7 @@ impl EditSession {
         };
 
         for event in &parser.finalize_content(content) {
-            write.process_event(event, buffer, context, cx);
+            write.process_event(event, buffer, context, cx)?;
         }
         Ok(())
     }
@@ -915,7 +1013,7 @@ impl EditSession {
             return Ok(());
         };
         for event in &parser.push_content(content) {
-            write.process_event(event, buffer, context, cx);
+            write.process_event(event, buffer, context, cx)?;
         }
         Ok(())
     }

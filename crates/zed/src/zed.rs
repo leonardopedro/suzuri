@@ -87,6 +87,7 @@ use std::{
     sync::Arc,
     sync::atomic::{self, AtomicBool},
 };
+#[cfg(feature = "tier2-wayland")]
 use terminal_view::terminal_panel::{self, TerminalPanel};
 use theme::{ActiveTheme, SystemAppearance, ThemeRegistry};
 use theme_settings::{ThemeSettings, load_user_theme};
@@ -782,6 +783,18 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
     cx.spawn_in(window, async move |workspace_handle, cx| {
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
+        #[cfg(feature = "tier3-ide")]
+        let composer_helm_panel =
+            markdown_live_preview::composer_helm::ComposerHelmPanel::load(
+                workspace_handle.clone(),
+                cx.clone(),
+            );
+        #[cfg(feature = "tier3-ide")]
+        let load_composer_helm_panel =
+            add_panel_when_ready(composer_helm_panel, workspace_handle.clone(), cx.clone());
+        #[cfg(not(feature = "tier3-ide"))]
+        let load_composer_helm_panel = std::future::ready(());
+        #[cfg(feature = "tier2-wayland")]
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
         #[cfg(not(target_os = "android"))]
@@ -792,6 +805,11 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         );
         #[cfg(target_os = "android")]
         let load_channels_panel = std::future::ready(());
+        #[cfg(feature = "tier2-wayland")]
+        let load_terminal_panel =
+            add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone());
+        #[cfg(not(feature = "tier2-wayland"))]
+        let load_terminal_panel = std::future::ready(());
         let debug_panel = DebugPanel::load(workspace_handle.clone(), cx);
 
         async fn add_panel_when_ready(
@@ -812,7 +830,8 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         futures::join!(
             add_panel_when_ready(project_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
-            add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
+            load_composer_helm_panel,
+            load_terminal_panel,
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             load_channels_panel,
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
@@ -1348,15 +1367,32 @@ fn register_actions(
              cx: &mut Context<Workspace>| {
                 workspace.toggle_panel_focus::<OutlinePanel>(window, cx);
             },
-        )
-        .register_action(
-            |workspace: &mut Workspace,
-             _: &terminal_panel::ToggleFocus,
-             window: &mut Window,
-             cx: &mut Context<Workspace>| {
-                workspace.toggle_panel_focus::<TerminalPanel>(window, cx);
-            },
-        )
+        );
+
+    #[cfg(feature = "tier3-ide")]
+    workspace.register_action(
+        |workspace: &mut Workspace,
+         _: &markdown_live_preview::composer_helm::ToggleFocus,
+         window: &mut Window,
+         cx: &mut Context<Workspace>| {
+            workspace.toggle_panel_focus::<markdown_live_preview::composer_helm::ComposerHelmPanel>(
+                window,
+                cx,
+            );
+        },
+    );
+
+    #[cfg(feature = "tier2-wayland")]
+    workspace.register_action(
+        |workspace: &mut Workspace,
+         _: &terminal_panel::ToggleFocus,
+         window: &mut Window,
+         cx: &mut Context<Workspace>| {
+            workspace.toggle_panel_focus::<TerminalPanel>(window, cx);
+        },
+    );
+
+    workspace
         .register_action({
             let app_state = app_state.clone();
             move |_, _: &NewWindow, _, cx| {
@@ -6635,6 +6671,7 @@ mod tests {
             git_ui::init(cx);
             project_panel::init(cx);
             outline_panel::init(cx);
+            #[cfg(feature = "tier2-wayland")]
             terminal_view::init(cx);
             let credentials_provider = zed_credentials_provider::global(cx);
             copilot_chat::init(

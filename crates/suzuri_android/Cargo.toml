@@ -8,6 +8,30 @@ license = "GPL-3.0-or-later"
 [lints]
 workspace = true
 
+[features]
+default = ["zed-app", "tier2-wayland", "tier3-ide"]
+# Tier 0 slim entry: `suzuri_composer` runs the document host directly with
+# the CPU framebuffer and `ANativeWindow` blit. Build it with
+# `--no-default-features --features tier0-composer`; it links no GPUI,
+# Wayland, or full editor crate. If both entries are enabled, this one wins.
+tier0-composer = ["dep:suzuri_composer"]
+# The full GPUI/Zed editor entry (`crates/zed`).
+zed-app = [
+    "dep:anyhow",
+    "dep:futures",
+    "dep:gpui_android",
+    "dep:rustls-platform-verifier",
+    "dep:util",
+    "dep:zed_app",
+]
+# The tier-2 embedded Wayland compositor, terminal panel, and
+# `terminal.math_mode`. Higher Android tiers include it; a tier-0/1 build turns
+# it off with `--no-default-features`.
+tier2-wayland = ["zed-app", "zed_app/tier2-wayland"]
+# The tier-3 Composer Helm strip. It opens only on viewports at or above the
+# wide-screen threshold, so phones keep the single-column flow.
+tier3-ide = ["zed-app", "zed_app/tier3-ide"]
+
 [lib]
 # `android.app.lib_name` in crates/zed/android/AndroidManifest.xml must match.
 name = "suzuri"
@@ -17,14 +41,15 @@ doctest = false
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
-anyhow.workspace = true
-futures.workspace = true
+anyhow = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 # Must match the `jni` that android-activity and rustls-platform-verifier use.
 jni = "0.22"
-rustls-platform-verifier.workspace = true
-gpui_android.workspace = true
 log.workspace = true
+rustls-platform-verifier = { workspace = true, optional = true }
+gpui_android = { workspace = true, optional = true }
+suzuri_composer = { workspace = true, optional = true }
 # Debug builds normally read `fs_embed!` assets from the checkout, which does
 # not exist on a device; embedding them is what makes a debug APK launch.
-util = { workspace = true, features = ["debug-embed"] }
-zed_app.workspace = true
+util = { workspace = true, optional = true, features = ["debug-embed"] }
+zed_app = { workspace = true, optional = true, default-features = false }

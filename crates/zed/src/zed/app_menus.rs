@@ -4,6 +4,7 @@ use gpui::{App, Menu, MenuItem, OsAction};
 use project::DisableAiSettings;
 use release_channel::ReleaseChannel;
 use settings::Settings;
+#[cfg(feature = "tier2-wayland")]
 use terminal_view::terminal_panel;
 use zed_actions::{Quit, assistant, debug_panel, dev, git_panel, project_panel};
 
@@ -48,6 +49,12 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::action("Outline Panel", outline_panel::ToggleFocus),
         #[cfg(not(target_os = "android"))]
         MenuItem::action("Collab Panel", collab_panel::ToggleFocus),
+        #[cfg(feature = "tier3-ide")]
+        MenuItem::action(
+            "Composer Helm",
+            markdown_live_preview::composer_helm::ToggleFocus,
+        ),
+        #[cfg(feature = "tier2-wayland")]
         MenuItem::action("Terminal Panel", terminal_panel::Toggle),
         MenuItem::action("Debugger Panel", debug_panel::ToggleFocus),
     ];
