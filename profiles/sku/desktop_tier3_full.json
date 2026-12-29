@@ -1,0 +1,38 @@
+{
+  "name": "desktop_tier3_full",
+  "topology": {
+    "levels": [{ "kind": "blocks", "max": 1 }],
+    "dtypes": ["i8", "f32", "f64"]
+  },
+  "spaces": [
+    {
+      "space": "cpu_dram",
+      "capacity": 1073741824,
+      "alignment": 8,
+      "granule": 8,
+      "replicas": 1,
+      "scope": "host",
+      "visible_from": ["host"],
+      "within": null,
+      "provenance": {
+        "kind": "spec",
+        "source": "Suzuri Composer C0 provisional tier-3 cell budget (1 GiB); not a measured host figure"
+      }
+    },
+    {
+      "space": "reg",
+      "capacity": 256,
+      "alignment": 4,
+      "granule": 4,
+      "replicas": 1,
+      "scope": "thread",
+      "visible_from": ["thread"],
+      "within": null,
+      "provenance": {
+        "kind": "spec",
+        "source": "Suzuri Composer C0 register tile budget"
+      }
+    }
+  ],
+  "transfers": []
+}

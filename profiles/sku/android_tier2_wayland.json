@@ -1,0 +1,38 @@
+{
+  "name": "android_tier2_wayland",
+  "topology": {
+    "levels": [{ "kind": "blocks", "max": 1 }],
+    "dtypes": ["i8", "f32", "f64"]
+  },
+  "spaces": [
+    {
+      "space": "cpu_dram",
+      "capacity": 268435456,
+      "alignment": 8,
+      "granule": 8,
+      "replicas": 1,
+      "scope": "host",
+      "visible_from": ["host"],
+      "within": null,
+      "provenance": {
+        "kind": "spec",
+        "source": "Suzuri Composer C0 provisional tier-2 cell budget (256 MiB) on unified Android memory; not a measured device figure"
+      }
+    },
+    {
+      "space": "reg",
+      "capacity": 256,
+      "alignment": 4,
+      "granule": 4,
+      "replicas": 1,
+      "scope": "thread",
+      "visible_from": ["thread"],
+      "within": null,
+      "provenance": {
+        "kind": "spec",
+        "source": "Suzuri Composer C0 register tile budget"
+      }
+    }
+  ],
+  "transfers": []
+}

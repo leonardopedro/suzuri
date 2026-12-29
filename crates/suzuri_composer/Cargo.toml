@@ -1,0 +1,49 @@
+[package]
+name = "suzuri_composer"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[features]
+default = ["tier0-hwc"]
+# Tier 0 base: host-owned HWC composition with CPU-blit fallback and
+# damage-tracked CPU tiles. No GPU, Wayland, or full editor crates are linked;
+# host-side dependencies are the MIT `fux-vt` terminal grid, the shared
+# `host_protocol` wire grammar, and RaTeX/resvg CPU formula rasterization.
+tier0-hwc = []
+# Tier 1: optional GPUI host renderer (`markdown_live_preview`: live preview,
+# `PreparedMath`, L10 and L12 blocks). The Android platform crates
+# (`gpui_android`, `gpui_wgpu`) are linked by the Android entry crate.
+tier1-gpu = ["dep:markdown_live_preview"]
+# Tier 2: block-only Wayland/PTY figure embedding (`wayland_view` and
+# `terminal_view` with `math-mode`).
+tier2-wayland = ["tier1-gpu", "markdown_live_preview/tier2-wayland"]
+# Tier 3: wide-screen Helm strip, agent diffs, and marker approvals.
+tier3-ide = ["tier2-wayland", "markdown_live_preview/tier3-ide"]
+
+[lib]
+path = "src/suzuri_composer.rs"
+doctest = false
+
+[dependencies]
+fux-vt.workspace = true
+host_protocol.workspace = true
+log.workspace = true
+markdown_live_preview = { workspace = true, optional = true, default-features = false }
+mathed_code_tree = { workspace = true, features = ["mathed-sync"] }
+ratex-layout.workspace = true
+ratex-parser.workspace = true
+ratex-svg = { workspace = true, features = ["embed-fonts"] }
+ratex-types.workspace = true
+resvg.workspace = true
+usvg.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
